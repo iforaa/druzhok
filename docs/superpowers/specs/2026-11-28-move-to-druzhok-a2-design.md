@@ -202,6 +202,34 @@ both needed:
    - only then remove the egress block.
    The rehearsal data is overwritten in C3.
 
+### B results (2026-11-28, passed)
+- Snapshot: druzhok.db + 98 tenant DBs through sqlite-copy in 15 s, tenant
+  tree 21 s, DBs 3 s: 39 s in all. A dry-run re-sync of an unchanged tree
+  takes 1.8 s. Tenant tree owners/modes hash the same on both boxes.
+- DB copy: 19 instances, 16 active before; 0 after, superbot token cleared,
+  integrity ok. No `hermes@*` started on its own.
+- druzhok: migrations already up; `/internal/status` answers (401 without
+  the secret) with `druzhok-a2`, 4 CPUs, both disks, 19 bots, queue slots 3.
+  Caddy: `/app/` 200 "Кабинет бота", `/internal/status` 404, certificate
+  valid to 2027-01-29.
+- **Disk limits do not move with the data**: they live in the old disk's
+  quota file. DiskCheck flagged all 16 bots; `sudo ops/druzhok disk-apply`
+  set them (1024 MB / 100000 files), and they stay in druzhok-a2's quota
+  file. C5 runs `disk-apply` again for any change since.
+- Stub bot `rstub` (copy of igorhermes, fake token, Telegram stub on
+  127.0.0.1:18999, reached through a temporary accept rule in
+  `inet druzhok bot_egress` for its uid only): READY in 7.1 s (prod 11–15 s),
+  of which ~4 s is the blocked DoH lookup.
+- smoke.sh minus its Telegram steps passed as `rstub` (awake: unit, nft,
+  webhook port, listener owner, panel-save, documents, tenant-fs, view probe,
+  sqlite-copy, mnemosyne patch) and as `igorhermes` (inactive: the same plus
+  the Cyrillic .docx → PDF conversion). The unit view probe says "old unit"
+  for the stub: only igorhermes has the sandbox drop-in, as on prod.
+- Cleanup: stub destroyed and purged, rule removed, no unit active, 4000/443
+  closed, `bot-*` users and the `bot_uids` set hash the same as cleo-demo,
+  then the egress block was removed. `quotaon.service` fails the same
+  harmless way on both boxes.
+
 ## C. Cutover window (~15 minutes, a quiet hour)
 
 Before: confirm in the ps.kz console that the floating IP can be detached
