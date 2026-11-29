@@ -1,0 +1,7 @@
+# The bots' gateway (gVisor phase 1, a private network for each bot): a dummy
+# interface holding 10.77.0.1, the one host address an isolated bot can reach.
+# druzhok (0.0.0.0:4000) and systemd-resolved (DNSStubListenerExtra) answer
+# there; ops/nftables-druzhok.nft decides what else a bot gets.
+[NetDev]
+Name=druzhok0
+Kind=dummy

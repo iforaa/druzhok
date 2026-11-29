@@ -15,7 +15,10 @@ WorkingDirectory=/data/druzhok-app
 # All prod env (MIX_ENV, DATABASE_PATH, DRUZHOK_HOST, HEX/MIX homes, secrets)
 # lives in druzhok.env, shared with ops/druzhok-run.sh and ops/smoke.sh.
 EnvironmentFile=/etc/druzhok/druzhok.env
-Environment=PHX_SERVER=true PORT=4000
+# PHX_BIND_ALL: 0.0.0.0:4000, so bots in their own netns reach druzhok on the
+# gateway 10.77.0.1. Closed from outside: host_input drops it, so does the
+# cloud security group.
+Environment=PHX_SERVER=true PORT=4000 PHX_BIND_ALL=1
 ExecStart=/bin/bash -c '. ops/runtime-env.sh && exec mix phx.server --no-compile --no-deps-check'
 Restart=always
 RestartSec=5

@@ -135,6 +135,23 @@ python3 -m venv /opt/druzhok-fetch/.venv
 mkdir -p /etc/druzhok
 grep -q '^FETCH_WORKER_BIN=' /etc/druzhok/druzhok.env 2>/dev/null || echo 'FETCH_WORKER_BIN=/opt/druzhok-fetch/.venv/bin/python' >> /etc/druzhok/druzhok.env
 
+step "bot network (a private netns per bot, gateway 10.77.0.1 on druzhok0)"
+# Before hermes@.service: every bot binds the resolv file below, and an
+# isolated bot's unit pulls in bot-netns@.service.
+install -m 0644 "$OPS/systemd-network/50-druzhok0.netdev" /etc/systemd/network/50-druzhok0.netdev
+install -m 0644 "$OPS/systemd-network/50-druzhok0.network" /etc/systemd/network/50-druzhok0.network
+networkctl reload
+for _ in $(seq 1 20); do ip -4 addr show dev druzhok0 2>/dev/null | grep -q 'inet 10\.77\.0\.1/32' && break; sleep 0.5; done
+ip -4 addr show dev druzhok0 | grep -q 'inet 10\.77\.0\.1/32' || { echo "!! druzhok0 has no 10.77.0.1"; exit 1; }
+# resolved binds its extra stub only to an address that exists: after druzhok0.
+install -d -m 0755 /etc/systemd/resolved.conf.d
+install -m 0644 "$OPS/bot-net/resolved-bot-net.conf" /etc/systemd/resolved.conf.d/bot-net.conf
+systemctl restart systemd-resolved
+install -d -m 0755 /usr/local/share/bot-net
+install -m 0644 -o root -g root "$OPS/bot-net/resolv.conf" /usr/local/share/bot-net/resolv.conf
+install -m 0644 "$OPS/bot-netns@.service" /etc/systemd/system/bot-netns@.service
+install -m 0755 -o root -g root "$OPS/nft-apply-confirm.sh" /usr/local/sbin/nft-apply-confirm
+
 step "druzhok-ctl + units + sudoers + nftables"
 install -m 0755 "$OPS/druzhok-ctl" /usr/local/sbin/druzhok-ctl
 install -m 0644 "$OPS/hermes@.service" /etc/systemd/system/hermes@.service
@@ -146,24 +163,15 @@ mkdir -p /etc/nftables.d
 install -m 0644 "$OPS/nftables-druzhok.nft" /etc/nftables.d/druzhok.nft
 grep -q 'include "/etc/nftables.d/\*.nft"' /etc/nftables.conf || echo 'include "/etc/nftables.d/*.nft"' >> /etc/nftables.conf
 systemctl enable --now nftables
-nft list table inet druzhok >/dev/null 2>&1 && nft delete table inet druzhok
-nft -f /etc/nftables.d/druzhok.nft
-# A reloaded table starts with an empty set, which means open egress: put
-# every existing bot uid back before anything else runs.
-for uid in $(getent passwd | awk -F: '/^bot-/ {print $3}'); do
-  nft add element inet druzhok bot_uids "{ $uid }"
-done
-# ...and each bot's { uid . webhook port }, from the env file druzhok wrote.
-for envf in /etc/druzhok/*.env; do
-  name=$(basename "$envf" .env)
-  uid=$(id -u "bot-$name" 2>/dev/null) || continue
-  port=$(sed -n 's/^TELEGRAM_WEBHOOK_PORT="\([0-9]\{1,5\}\)"$/\1/p' "$envf" | head -n 1)
-  if [ -n "$port" ]; then nft add element inet druzhok bot_webhook "{ $uid . $port }"; fi
-done
-# ...and save them where /etc/nftables.conf includes them, so a reload keeps them.
-/usr/local/sbin/druzhok-ctl sync-nft
+# The table and every existing bot's set members in one transaction, then
+# checked: the file alone has empty sets, which means open egress. It also
+# saves the members where /etc/nftables.conf includes them.
+/usr/local/sbin/druzhok-ctl nft-reload
+# Forwarding is for the isolated bots, whose chain bot_fwd is loaded now.
+install -m 0644 "$OPS/sysctl/60-bot-net.conf" /etc/sysctl.d/60-bot-net.conf
+sysctl -q -p /etc/sysctl.d/60-bot-net.conf
 systemctl daemon-reload
-systemd-analyze verify /etc/systemd/system/hermes@.service /etc/systemd/system/druzhok.service || true
+systemd-analyze verify /etc/systemd/system/hermes@.service /etc/systemd/system/bot-netns@.service /etc/systemd/system/druzhok.service || true
 
 step "panel save script"
 # Runs as each bot's uid (Druzhok.Panel.Editor): root's, so no bot can change it.

@@ -1,0 +1,14 @@
+[Unit]
+Description=Network namespace of bot %i
+# druzhok0 holds the gateway address the host route names as its source.
+After=systemd-networkd.service network-online.target
+Wants=network-online.target
+# Pulled in by hermes@<name>'s netns.conf drop-in (druzhok-ctl), which joins
+# /run/netns/<name>. It stays up across the bot's stops and sleeps, so
+# `druzhok-ctl exec` works asleep too; stopping it stops hermes@<name>.
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/druzhok-ctl netns-up %i
+ExecStop=/usr/local/sbin/druzhok-ctl netns-down %i

@@ -31,6 +31,13 @@ echo "$me" | grep -o '"username":"[^"]*"'
 uid=$(id -u "bot-$name")
 envf=/etc/druzhok/$name.env
 port=$(sed -n 's/^TELEGRAM_WEBHOOK_PORT="\([0-9]\{1,5\}\)"$/\1/p' "$envf" | head -n 1)
+# A bot started in its own netns (gVisor phase 1): its address, from the env
+# file the running bot was started with.
+netaddr=$(sed -n 's/^BOT_NET_ADDR="\(.*\)"$/\1/p' "$envf" | head -n 1)
+started_iso=$(sqlite3 "$db" "select started_net_isolated from instances where name='$name'")
+if [ -n "$netaddr" ] && [ "$started_iso" != 1 ]; then
+  echo "BOT_NET_ADDR is set but the bot was not started isolated: restart it"; exit 1
+fi
 
 echo "== egress locked"
 if [ "$asleep" = 1 ]; then
@@ -72,7 +79,14 @@ if [ "$mode" = webhook ]; then
     [ -z "$paused" ] || { echo "relay paused: $paused"; exit 1; }
     echo "webhook registered to druzhok, nothing stuck in the queue"
   else
-    owners=$(ss -ltnHe "sport = :$port" | grep -o 'uid:[0-9]*' | sort -u || true)
+    # An isolated bot's listener is in its netns, on its own address.
+    if [ -n "$netaddr" ]; then
+      owners=$(ip netns exec "$name" ss -ltnHe "sport = :$port" | grep -o 'uid:[0-9]*' | sort -u || true)
+      ip netns exec "$name" ss -ltnH "sport = :$port" | awk '{print $4}' | grep -qx "$netaddr:$port" ||
+        { echo "no listener on $netaddr:$port in netns $name"; exit 1; }
+    else
+      owners=$(ss -ltnHe "sport = :$port" | grep -o 'uid:[0-9]*' | sort -u || true)
+    fi
     [ "$owners" = "uid:$uid" ] || { echo "listener on $port owned by '${owners:-nobody}', expected uid:$uid"; exit 1; }
     stale=$(sqlite3 "$db" "select count(*) from telegram_updates u join instances i on i.id = u.instance_id where i.name='$name' and u.acked_at is null and u.received_at < strftime('%Y-%m-%dT%H:%M:%f', 'now', '-60 seconds')")
     [ "$stale" = 0 ] || { echo "$stale update(s) pending for more than 60 s"; exit 1; }
@@ -180,6 +194,73 @@ if [ "$asleep" != 1 ]; then
   fi
 fi
 
+# A bot in its own netns (gVisor phase 1, Druzhok.BotNet): from inside it,
+# DNS and the proxy on the gateway and Telegram on 443, and nothing else of
+# the host, the LAN, the metadata address, the web or the other bots. The
+# connections run as the bot in its unit's namespaces (exec when asleep); what
+# only the kernel can tell (neighbours, addresses, sockets) is read with ip -n.
+echo "== private network"
+if [ -z "$netaddr" ]; then
+  echo "host netns (net_isolated off or not started with it)"
+else
+  [ -e "/run/netns/$name" ] || { echo "no /run/netns/$name"; exit 1; }
+  lan_ip=$(ip -4 route get 1.1.1.1 | sed -n 's/.* src \([0-9.]*\).*/\1/p')
+  lan_gw=$(ip -4 route show default | sed -n 's/^default via \([0-9.]*\).*/\1/p' | head -n 1)
+  closed="10.77.0.1:22 ${lan_ip:-192.168.0.190}:22 ${lan_gw:-192.168.0.1}:53 169.254.169.254:80 1.1.1.1:443"
+  # Another isolated bot's webhook listener, if there is one.
+  other=$(sqlite3 "$db" "select id from instances where started_net_isolated = 1 and name != '$name' and id between 1 and 65534 limit 1")
+  if [ -n "$other" ]; then closed="$closed 10.78.$((other / 256)).$((other % 256)):$((20000 + other))"; fi
+  netprobe='
+import json, socket, sys
+out = {}
+try:
+    tg = socket.gethostbyname("api.telegram.org"); out["dns"] = "ok"
+except OSError:
+    tg = "149.154.167.220"; out["dns"] = "failed"
+for spec in ["10.77.0.1:4000", tg + ":443"] + sys.argv[1:]:
+    host, p = spec.rsplit(":", 1)
+    s = socket.socket(); s.settimeout(4)
+    try:
+        s.connect((host, int(p))); out[spec] = "open"
+    except socket.timeout:
+        out[spec] = "timeout"
+    except OSError as e:
+        out[spec] = "refused" if e.errno == 111 else "unreachable"
+    finally:
+        s.close()
+out["_tg"] = tg
+print(json.dumps(out))'
+  if [ "$asleep" = 1 ]; then
+    # shellcheck disable=SC2086
+    res=$(druzhok-ctl exec "$name" "$venv_bin/python" -I -c "$netprobe" $closed || true)
+  else
+    pid=$(systemctl show -p MainPID --value "hermes@$name.service")
+    [ "$(readlink "/proc/$pid/ns/net")" = "$(readlink /proc/self/ns/net)" ] && { echo "hermes runs in the host netns"; exit 1; }
+    # shellcheck disable=SC2086
+    res=$(nsenter -t "$pid" -n -m -S "$uid" -G "$(id -g "bot-$name")" -- "$venv_bin/python" -I -c "$netprobe" $closed || true)
+  fi
+  echo "$res"
+  field() { printf '%s' "$res" | "$venv_bin/python" -I -c 'import json, sys; print(json.load(sys.stdin).get(sys.argv[1], "missing"))' "$1"; }
+  [ "$(field dns)" = ok ] || { echo "DNS does not resolve in the netns"; exit 1; }
+  [ "$(field 10.77.0.1:4000)" = open ] || { echo "the proxy on 10.77.0.1:4000 is not reachable"; exit 1; }
+  [ "$(field "$(field _tg):443")" = open ] || { echo "Telegram 443 is not reachable"; exit 1; }
+  for spec in $closed; do
+    v=$(field "$spec")
+    [ "$v" != open ] && [ "$v" != missing ] || { echo "$spec is reachable from the bot ($v)"; exit 1; }
+  done
+  # Only its own sockets: the host's journal socket is not in its table.
+  ! ip netns exec "$name" grep -q '/run/systemd/journal' /proc/net/unix || { echo "/proc/net/unix shows the host's sockets"; exit 1; }
+  others=$(ip netns exec "$name" cat /proc/net/unix | grep -o '/data/tenants/[^/ ]*' | sort -u | grep -vx "/data/tenants/$name" || true)
+  [ -z "$others" ] || { echo "/proc/net/unix shows other bots' sockets: $others"; exit 1; }
+  neigh=$(ip -n "$name" -4 neigh show | awk '$1 != "" {print $1}' | sort -u | tr '\n' ' ')
+  [ -z "$neigh" ] || [ "$neigh" = "10.77.0.1 " ] || { echo "ARP holds more than the gateway: $neigh"; exit 1; }
+  [ -z "$(ip -n "$name" -6 addr show scope global)" ] || { echo "the netns has a global IPv6 address"; exit 1; }
+  [ "$(ip netns exec "$name" sysctl -n net.ipv6.conf.all.disable_ipv6)" = 1 ] || { echo "IPv6 is on in the netns"; exit 1; }
+  cfg=$(druzhok-ctl exec "$name" /bin/grep -c '127\.0\.0\.1:4000' "/data/tenants/$name/config.yaml" || true)
+  [ "${cfg:-0}" = 0 ] || { echo "config.yaml still names 127.0.0.1:4000 ($cfg line(s)): restart the bot"; exit 1; }
+  echo "netns $name: $netaddr, gateway and Telegram only"
+fi
+
 # The backup copies a bot's databases with this helper, as the bot and
 # non-dumpable (ops/druzhok-backup). One real copy, shaped like stage_db: into
 # a dir the bot owns, then checked by root without trusting that dir.
@@ -204,7 +285,7 @@ else
 fi
 
 # Without ops/patch-mnemosyne.py recall silently drops to keyword-only.
-echo "== mnemosyne embeddings allowed on loopback"
+echo "== mnemosyne embeddings allowed on loopback and the bots' gateway"
 "$venv_bin/python" "$ops/patch-mnemosyne.py" --verify "$hermes_tree" || exit 1
 
 echo "== page fetch (/v2/scrape via ruoc)"

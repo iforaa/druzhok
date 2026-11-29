@@ -12,6 +12,14 @@
 #   exec <name> <cmd> [args…]                run as the bot user (stdin is passed on)
 #   purge <name>                             remove a destroyed bot's tenant dir
 #   sync-nft                                 rewrite the saved nft set members (no name)
+#   nft-reload [--confirm-timer]             load the druzhok table with its members as one
+#                                            transaction, then check them (no name): from
+#                                            /etc/nftables.d/druzhok.nft, or with the timer from
+#                                            druzhok.nft.new, saved over druzhok.nft on confirm
+#                                            (nft-apply-confirm confirm inet druzhok)
+#   nft-members                              save the set members, then print them (no name;
+#                                            the timer's rollback adds them to the old table)
+#   netns-up|netns-down <name>               the bot's network namespace (bot-netns@.service)
 #   quota <name> <disk_mb> <files>           set the bot user's hard disk limits
 #   quota <name> off                         clear them; exit 3 when the bot's user
 #                                            does not exist yet (never started: its
@@ -20,6 +28,11 @@
 #   disk <name>        → <used_kb>|<limit_kb>|<files>|<file_limit>, or - when quotas are off
 #   disk-all           → <name>|<used_kb>|<limit_kb>|<files>|<file_limit> per bot user
 #                        (no name), or - when quotas are off
+# A bot whose env file has BOT_NET_ADDR runs in its own network namespace
+# (/run/netns/<name>, veth vb<id> to the host, gVisor phase 1): hermes@<name>
+# joins it through the drop-in netns.conf, `exec` joins it too. Without it the
+# bot runs in the host netns, as before.
+#
 # Disk limits are ext4 user quotas on the filesystem that holds $TENANTS
 # (docs/superpowers/specs/2026-11-21-bot-disk-limit-design.md); `quotas_on`
 # alone decides whether they are on, and every quota command does nothing
@@ -38,17 +51,26 @@ CGROUP_ROOT=/sys/fs/cgroup
 # The set members, saved where /etc/nftables.conf includes them. The name sorts
 # after druzhok.nft (which declares the sets) in the include glob.
 NFT_MEMBERS=/etc/nftables.d/druzhok.zz-members.nft
+# The table's rules, as bootstrap installs them, and a new version waiting for
+# `nft-reload --confirm-timer` (its name is not matched by the include glob).
+NFT_RULES=/etc/nftables.d/druzhok.nft
+NFT_STAGED=/etc/nftables.d/druzhok.nft.new
+NFT_APPLY_CONFIRM=/usr/local/sbin/nft-apply-confirm
+# The bots' gateway on the host (dummy druzhok0, ops/systemd-network) and
+# where named netns live.
+GATEWAY=10.77.0.1
+NETNS_DIR=/run/netns
 
 die() { echo "druzhok-ctl: $*" >&2; exit 1; }
 
 [ "$(id -u)" -eq 0 ] || die "must run as root"
-# `sync-nft`, `disk-all` and `quotas` are the commands without a bot name.
-case "${1:-}" in sync-nft|disk-all|quotas) set -- "$1" - ;; esac
+# The commands without a bot name.
+case "${1:-}" in sync-nft|disk-all|quotas|nft-reload|nft-members) set -- "$1" - "${@:2}" ;; esac
 [ $# -ge 2 ] || die "usage: druzhok-ctl <cmd> <name> [args]"
 
 cmd=$1; name=$2; shift 2
 case "$cmd" in
-  sync-nft|disk-all|quotas) ;;
+  sync-nft|disk-all|quotas|nft-reload|nft-members) ;;
   *) [[ "$name" =~ ^[a-z0-9][a-z0-9_-]{0,30}$ ]] || die "invalid bot name: $name" ;;
 esac
 # A bot's env file is $ENVDIR/<name>.env, and druzhok.env there is the service's
@@ -237,6 +259,178 @@ quota_line_of() {
   echo "${line:-0|0|0|0}"
 }
 
+# The bot's address in its own netns, as druzhok wrote it (Druzhok.BotNet);
+# empty for a bot in the host netns. Any value counts as isolated here, a bad
+# one included: netns-up then refuses it, so the bot does not start rather
+# than start in the host netns by mistake.
+bot_net_addr() {
+  sed -n 's/^BOT_NET_ADDR="\(.*\)"$/\1/p' "$envf" 2>/dev/null | head -n 1 || true
+}
+
+# 10.78.<id div 256>.<id rem 256> -> id (1..65534); fails for anything else.
+addr_id() {
+  local c d id
+  [[ "$1" =~ ^10\.78\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})$ ]] || return 1
+  c=${BASH_REMATCH[1]} d=${BASH_REMATCH[2]}
+  [ "$c" -le 255 ] && [ "$d" -le 255 ] || return 1
+  id=$(( c * 256 + d ))
+  [ "$id" -ge 1 ] && [ "$id" -le 65534 ] || return 1
+  echo "$id"
+}
+
+# Whether the netns already is what netns-up makes (the contract in the
+# phase 1 spec): eth0 with the bot's /32, routes to and via the gateway, lo up,
+# IPv6 off; on the host the veth up and the /32 through it from the gateway.
+netns_matches() {
+  local addr=$1 veth=$2
+  [ -e "$NETNS_DIR/$name" ] || return 1
+  ip -n "$name" -4 -o addr show dev eth0 2>/dev/null | grep -q " inet $addr/32 " || return 1
+  ip -n "$name" route show 2>/dev/null | grep -q "^$GATEWAY dev eth0 scope link" || return 1
+  ip -n "$name" route show default 2>/dev/null | grep -q "^default via $GATEWAY dev eth0" || return 1
+  ip -n "$name" -o link show lo 2>/dev/null | grep -q '[<,]UP[,>]' || return 1
+  [ "$(ip netns exec "$name" sysctl -n net.ipv6.conf.all.disable_ipv6 2>/dev/null)" = 1 ] || return 1
+  ip -o link show dev "$veth" up 2>/dev/null | grep -q . || return 1
+  ip route show "$addr/32" 2>/dev/null | grep -q "dev $veth .*src $GATEWAY" || return 1
+}
+
+netns_create() {
+  local addr=$1 veth=$2
+  ip netns add "$name" &&
+  ip netns exec "$name" sysctl -q -w net.ipv6.conf.all.disable_ipv6=1 net.ipv6.conf.default.disable_ipv6=1 &&
+  ip link add "$veth" type veth peer name eth0 netns "$name" &&
+  sysctl -q -w "net.ipv6.conf.$veth.disable_ipv6=1" &&
+  ip link set "$veth" up &&
+  ip -n "$name" link set lo up &&
+  ip -n "$name" addr add "$addr/32" dev eth0 &&
+  ip -n "$name" link set eth0 up &&
+  ip -n "$name" route add "$GATEWAY" dev eth0 scope link &&
+  ip -n "$name" route add default via "$GATEWAY" dev eth0 &&
+  ip route replace "$addr/32" dev "$veth" src "$GATEWAY"
+}
+
+netns_up() {
+  local addr id veth other pids
+  addr=$(bot_net_addr)
+  [ -n "$addr" ] || die "no BOT_NET_ADDR in $envf: $name runs in the host netns"
+  id=$(addr_id "$addr") || die "BOT_NET_ADDR outside 10.78.0.0/16: $addr"
+  veth="vb$id"
+  if netns_matches "$addr" "$veth"; then return 0; fi
+  if [ -e "$NETNS_DIR/$name" ]; then
+    pids=$(ip netns pids "$name" 2>/dev/null | tr '\n' ' ')
+    [ -z "${pids// /}" ] || die "netns $name is not as it should be and processes run in it ($pids): stop them first"
+    ip netns delete "$name"
+  fi
+  # Two bots never share an address: a second one would take the first's route.
+  for other in $(ip netns list 2>/dev/null | awk '{print $1}'); do
+    [ "$other" != "$name" ] || continue
+    if ip -n "$other" -4 -o addr show 2>/dev/null | grep -q " inet $addr/"; then
+      die "address $addr is in use by netns $other"
+    fi
+  done
+  # A veth left by a netns that outlived its name.
+  if ip link show dev "$veth" >/dev/null 2>&1; then ip link delete "$veth"; fi
+  if ! netns_create "$addr" "$veth"; then
+    ip netns delete "$name" 2>/dev/null || true
+    ip link delete "$veth" 2>/dev/null || true
+    die "could not set up netns $name"
+  fi
+}
+
+# Deleting the netns takes the veth and the host route with it.
+netns_down() {
+  local pids
+  [ -e "$NETNS_DIR/$name" ] || return 0
+  pids=$(ip netns pids "$name" 2>/dev/null | tr '\n' ' ')
+  [ -z "${pids// /}" ] || die "processes still run in netns $name ($pids): not deleted"
+  ip netns delete "$name"
+}
+
+# hermes@<name> joins the bot's netns through this drop-in when BOT_NET_ADDR is
+# set, and loses it when not; daemon-reload only when the file changed.
+netns_dropin() {
+  local dir="$UNIT_DIR/$unit.d" want
+  if [ -n "$(bot_net_addr)" ]; then
+    want=$(printf '%s\n' "[Unit]" "Requires=bot-netns@%i.service" "After=bot-netns@%i.service" \
+      "[Service]" "NetworkNamespacePath=$NETNS_DIR/%i")
+    if [ -f "$dir/netns.conf" ] && [ "$(cat "$dir/netns.conf")" = "$want" ]; then return 0; fi
+    mkdir -p "$dir"
+    printf '%s\n' "$want" > "$dir/.netns.conf.tmp"
+    mv -f "$dir/.netns.conf.tmp" "$dir/netns.conf"
+    systemctl daemon-reload
+  else
+    remove_netns_dropin
+  fi
+}
+
+remove_netns_dropin() {
+  local dir="$UNIT_DIR/$unit.d"
+  [ -f "$dir/netns.conf" ] || return 0
+  rm -f "$dir/netns.conf"
+  rmdir "$dir" 2>/dev/null || true
+  systemctl daemon-reload
+}
+
+# A bot back in the host netns, or destroyed: its netns from an earlier
+# isolated start goes, once hermes is down (stopping bot-netns@ runs
+# netns-down, which refuses while anything still runs in it; a unit that
+# failed that way left the netns behind). Never fails the caller.
+netns_release() {
+  if systemctl is-active --quiet "bot-netns@$name.service"; then
+    systemctl stop "bot-netns@$name.service" 2>/dev/null || true
+  fi
+  systemctl reset-failed "bot-netns@$name.service" 2>/dev/null || true
+  if [ -e "$NETNS_DIR/$name" ]; then
+    ( netns_down ) || echo "druzhok-ctl: the netns of $name is still there (processes in it?)" >&2
+  fi
+}
+
+# Elements in a set as `nft list set` prints them (`elements = { a, b }`,
+# possibly over several lines): one per line.
+set_elements() {
+  tr -d '\n' | sed -n 's/.*elements = {\([^}]*\)}.*/\1/p' | tr ',' '\n' | grep '[0-9]' || true
+}
+
+# The live sets hold every bot: a uid per bot-* user, a pair per saved port.
+nft_check() {
+  local want got want_pairs got_pairs
+  want=$(getent passwd | awk -F: '$1 ~ /^bot-/' | wc -l | tr -d ' ')
+  got=$(nft list set "$NFT_FAMILY" "$NFT_TABLE" "$NFT_SET" 2>/dev/null | set_elements | wc -l | tr -d ' ')
+  want_pairs=$(sed -n "s/^add element $NFT_FAMILY $NFT_TABLE $NFT_WEBHOOK_SET {\(.*\)}$/\1/p" "$NFT_MEMBERS" | tr ',' '\n' | grep -c '[0-9]' || true)
+  got_pairs=$(nft list set "$NFT_FAMILY" "$NFT_TABLE" "$NFT_WEBHOOK_SET" 2>/dev/null | set_elements | wc -l | tr -d ' ')
+  if [ "$got" != "$want" ] || [ "$got_pairs" != "$want_pairs" ]; then
+    echo "druzhok-ctl: live $NFT_SET holds $got uid(s) for $want bot user(s), $NFT_WEBHOOK_SET $got_pairs of $want_pairs pair(s)" >&2
+    return 1
+  fi
+  echo "$NFT_TABLE loaded: $got bot uid(s), $got_pairs webhook pair(s)"
+}
+
+# The table and its members in one `nft -f`: the file alone would leave the
+# sets empty, which is open egress for every bot in the host netns.
+nft_reload() {
+  local src=$NFT_RULES confirm="" combined rc=0
+  case "${1:-}" in
+    "") ;;
+    --confirm-timer) confirm=1; src=$NFT_STAGED ;;
+    *) die "usage: druzhok-ctl nft-reload [--confirm-timer]" ;;
+  esac
+  [ -r "$src" ] || die "no rules file: $src"
+  nft_persist
+  combined=$(mktemp "$(dirname "$NFT_MEMBERS")/.druzhok-reload.XXXXXX")
+  cat "$src" "$NFT_MEMBERS" > "$combined"
+  if [ -n "$confirm" ]; then
+    "$NFT_APPLY_CONFIRM" apply "$combined" "$NFT_RULES" --save "$src" \
+      --members "/usr/local/sbin/druzhok-ctl nft-members" || rc=$?
+  else
+    nft -f "$combined" || rc=$?
+  fi
+  rm -f "$combined"
+  [ "$rc" -eq 0 ] || die "the druzhok table did not load"
+  if ! nft_check; then
+    if [ -n "$confirm" ]; then "$NFT_APPLY_CONFIRM" rollback "$NFT_FAMILY" "$NFT_TABLE" || true; fi
+    die "the bot sets are short after the load: check egress now"
+  fi
+}
+
 case "$cmd" in
   create)
     if ! user_exists; then
@@ -253,19 +447,34 @@ case "$cmd" in
     nft_webhook_add
     nft_persist
     remove_bind_lock
+    netns_dropin
+    if [ -z "$(bot_net_addr)" ] && ! systemctl is-active --quiet "$unit"; then netns_release; fi
     ;;
   start|restart)
     user_exists || die "no such bot: $name"
     # Data copied in by hand is root-owned; hand the whole tree to the bot
     # before it runs. -h: a link in it is chowned itself, never followed.
     chown -h -R "$user:$user" "$root"
-    # bootstrap.sh deletes and reloads the druzhok table on its own, which
-    # empties the sets: re-add this bot live on every start, then save the
-    # members so a reload of /etc/nftables.conf brings them back too.
+    # The table loaded from its file alone has empty sets (nft-reload adds the
+    # saved members in the same transaction): re-add this bot live on every
+    # start, then save the members so a reload of /etc/nftables.conf brings
+    # them back too.
     nft_add
     nft_webhook_add
     nft_persist
-    systemctl "$cmd" "$unit"
+    netns_dropin
+    if [ -n "$(bot_net_addr)" ]; then
+      # bot-netns@ comes up with the unit (Requires=) and outlives its stops.
+      systemctl "$cmd" "$unit"
+    elif [ "$cmd" = restart ] && [ -e "$NETNS_DIR/$name" ]; then
+      # Leaving its netns: down first, then the netns, then up in the host's.
+      systemctl stop "$unit"
+      netns_release
+      systemctl start "$unit"
+    else
+      if ! systemctl is-active --quiet "$unit"; then netns_release; fi
+      systemctl "$cmd" "$unit"
+    fi
     ;;
   stop)
     user_exists || die "no such bot: $name"
@@ -311,6 +520,13 @@ case "$cmd" in
     # hides what the unit hides. Differences: no notify socket, an empty
     # cgroup tree, and of /usr/local/lib/druzhok only panel-save.py, which
     # panel saves run here (so the bot can read that one script).
+    # An isolated bot's job runs in its netns (the unit gets it from the
+    # netns.conf drop-in), brought up first: it lives on while the bot sleeps.
+    netns_args=()
+    if [ -n "$(bot_net_addr)" ]; then
+      systemctl start "bot-netns@$name.service" || die "the netns of $name did not come up"
+      netns_args=(-p "NetworkNamespacePath=$NETNS_DIR/$name" )
+    fi
     exec systemd-run --quiet --wait --pipe --collect \
       --uid="$user" --gid="$user" --slice=system-hermes.slice \
       -p EnvironmentFile="$envf" -p WorkingDirectory="$root/workspace" \
@@ -324,7 +540,7 @@ case "$cmd" in
       -p ProtectControlGroups=no -p ProtectClock=yes -p ProtectHostname=yes \
       -p TemporaryFileSystem=/data:ro -p BindReadOnlyPaths=/data/opt -p BindPaths="$root" \
       -p TemporaryFileSystem=/run:ro -p TemporaryFileSystem=/var:ro \
-      -p BindReadOnlyPaths=/run/systemd/resolve/stub-resolv.conf \
+      -p BindReadOnlyPaths=/usr/local/share/bot-net/resolv.conf:/run/systemd/resolve/stub-resolv.conf \
       -p TemporaryFileSystem=/sys/fs/cgroup:ro \
       -p InaccessiblePaths=/etc/druzhok -p InaccessiblePaths=/etc/caddy \
       -p InaccessiblePaths=/etc/systemd -p InaccessiblePaths=-/etc/nftables.d \
@@ -344,6 +560,7 @@ case "$cmd" in
       -p InaccessiblePaths=-/run/dbus -p InaccessiblePaths=-/run/snapd.socket \
       -p InaccessiblePaths=-/run/snapd-snap.socket \
       -p MemoryMax=1G -p MemoryHigh=800M -p CPUQuota=100% -p TasksMax=256 \
+      ${netns_args[@]+"${netns_args[@]}"} \
       -- "$@" 2>&1
     ;;
   destroy)
@@ -366,6 +583,9 @@ case "$cmd" in
       fi
       userdel "$user"
     fi
+    # Only now: nothing runs as the user any more, so netns-down can delete it.
+    remove_netns_dropin
+    netns_release
     nft_persist
     remove_bind_lock
     rm -f "$envf"
@@ -380,6 +600,21 @@ case "$cmd" in
     ;;
   sync-nft)
     nft_persist
+    ;;
+  nft-reload)
+    [ $# -le 1 ] || die "usage: druzhok-ctl nft-reload [--confirm-timer]"
+    nft_reload "${1:-}"
+    ;;
+  nft-members)
+    nft_persist
+    cat "$NFT_MEMBERS"
+    ;;
+  netns-up)
+    user_exists || die "no such bot: $name"
+    netns_up
+    ;;
+  netns-down)
+    netns_down
     ;;
   quota)
     # Hard limits only, no soft limit or grace. Arguments are checked first,

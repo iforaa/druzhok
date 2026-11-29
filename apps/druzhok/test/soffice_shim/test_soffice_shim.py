@@ -233,8 +233,10 @@ class ConvertTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertTrue(os.path.isfile(os.path.join(self.dir, "отчёт.pdf")))
 
-    def test_default_url_is_the_local_proxy(self):
-        self.assertEqual(shim.DEFAULT_URL, "http://127.0.0.1:4000")
+    # Bots in their own netns and bots in the host's both reach druzhok on the
+    # bots' gateway (gVisor phase 1); nothing sets DRUZHOK_PROXY_URL for them.
+    def test_default_url_is_the_proxy_on_the_bots_gateway(self):
+        self.assertEqual(shim.DEFAULT_URL, "http://10.77.0.1:4000")
 
 
 if __name__ == "__main__":

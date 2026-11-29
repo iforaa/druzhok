@@ -1,6 +1,7 @@
 #!/usr/sbin/nft -f
 # Inbound policy for the whole host. Load it only through
-# ops/host-input-firewall.sh, which rolls it back after 5 minutes unless confirmed.
+# ops/host-input-firewall.sh (ops/nft-apply-confirm.sh), which rolls it back
+# after 5 minutes unless confirmed.
 #
 # A table of its own, so `inet druzhok` (bot egress) is never touched. The first
 # two lines make a reload one atomic transaction: there is no moment with the old
@@ -14,6 +15,12 @@ table inet host_input {
 
     # druzhok, the bots' webhook ports, caddy's upstreams and the DNS stub
     iif "lo" accept
+    # Isolated bots (their own netns, veth vb<id>): druzhok and DNS on the
+    # bots' gateway, nothing else. Narrow on purpose: if `inet druzhok` (chain
+    # bot_in) is ever missing, this table alone still drops the rest from bots.
+    iifname "vb*" ip daddr 10.77.0.1 tcp dport 4000 accept
+    iifname "vb*" ip daddr 10.77.0.1 udp dport 53 accept
+    iifname "vb*" ip daddr 10.77.0.1 tcp dport 53 accept
     ct state established,related accept
     ct state invalid drop
 

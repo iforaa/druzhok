@@ -55,10 +55,15 @@ TemporaryFileSystem=/data:ro
 BindReadOnlyPaths=/data/opt
 BindPaths=/data/tenants/%i
 # /run and /var hold other units' names, logs, host state. Kept: the socket
-# READY=1 and the watchdog go to, and the resolver file /etc/resolv.conf links
-# to. PrivateTmp still gives a private /var/tmp.
+# READY=1 and the watchdog go to. Where /etc/resolv.conf links to, the bots'
+# own resolver file (ops/bot-net/resolv.conf: the stub on the gateway
+# 10.77.0.1, which a bot in its own netns reaches and one in the host's has
+# locally); its path holds no "druzhok", since mountinfo shows it. A bot with
+# BOT_NET_ADDR runs in /run/netns/<name>: druzhok-ctl's netns.conf drop-in
+# adds NetworkNamespacePath= and bot-netns@.service. PrivateTmp still gives a
+# private /var/tmp.
 TemporaryFileSystem=/run:ro /var:ro
-BindReadOnlyPaths=/run/systemd/notify /run/systemd/resolve/stub-resolv.conf
+BindReadOnlyPaths=/run/systemd/notify /usr/local/share/bot-net/resolv.conf:/run/systemd/resolve/stub-resolv.conf
 # Only its own cgroup: hermes sizes its cache from memory.max. On systemd 255
 # ProtectControlGroups=yes would win over a tmpfs on the same path; the files
 # are root's either way.
