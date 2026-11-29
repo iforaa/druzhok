@@ -90,7 +90,7 @@ defmodule Druzhok.Ops.DruzhokCtlTest do
     for {name, body} <- envs, do: File.write!(Path.join(envdir, "#{name}.env"), body)
     members = Path.join(dir, "nftables.d/druzhok.zz-members.nft")
     fun =
-      for f <- ~w(nft_persist nft_persist_locked), into: "" do
+      for f <- ~w(nft_persist members_lock nft_persist_locked), into: "" do
         [body] = Regex.run(~r/^#{f}\(\) \{.*?^\}\n/ms, File.read!(@ctl))
         body
       end
@@ -528,6 +528,8 @@ defmodule Druzhok.Ops.DruzhokCtlTest do
     id() { echo 990; }
     getent() { printf '%s' '#{@passwd}'; }
     chown() { :; }
+    useradd() { :; }
+    install() { mkdir -p "${@: -1}"; }
     pkill() { echo "pkill $*" >> #{calls}; }
     pgrep() { return 1; }
     userdel() { echo "userdel $*" >> #{calls}; }
@@ -576,8 +578,11 @@ defmodule Druzhok.Ops.DruzhokCtlTest do
     }
     """
 
+    stdin = Path.join(dir, "stdin")
+    File.write!(stdin, Keyword.get(opts, :stdin, ""))
+
     {out, code} =
-      System.cmd("bash", ["-c", stubs <> script, "druzhok-ctl" | args],
+      System.cmd("bash", ["-c", stubs <> "{\n" <> script <> "\n} < " <> stdin, "druzhok-ctl" | args],
         stderr_to_stdout: true,
         env: [{"PATH", "#{bin}:#{System.get_env("PATH")}"}]
       )
@@ -776,13 +781,23 @@ defmodule Druzhok.Ops.DruzhokCtlTest do
       refute "systemctl restart hermes@kot.service" in log
     end
 
-    test "a running host-netns bot's create does not touch bot-netns@", %{dir: dir} do
+    # create runs before every start, while the unit may still run in its netns.
+    test "a host-netns bot's start or create never stops bot-netns@ under a running unit", %{dir: dir} do
       File.write!(Path.join(dir, "active-hermes@kot.service"), "")
+      File.write!(Path.join(dir, "active-bot-netns@kot.service"), "")
 
-      assert {_, 0, log} =
-               net_ctl(dir, ~w(start kot), env: ~s(OTHER="x"\n))
+      assert {_, 0, log} = net_ctl(dir, ~w(start kot), env: ~s(OTHER="x"\n))
+      refute "systemctl stop bot-netns@kot.service" in log
 
-      refute Enum.any?(log, &(&1 =~ "stop bot-netns"))
+      assert {out, 0, log} = net_ctl(dir, ~w(create kot), env: ~s(OTHER="x"\n), stdin: ~s(OTHER="x"\n))
+      refute "systemctl stop bot-netns@kot.service" in log, out
+      refute File.exists?(dropin(dir))
+
+      # Once the unit is down, create lets the netns go.
+      File.rm!(Path.join(dir, "active-hermes@kot.service"))
+      File.rm!(Path.join(dir, "calls"))
+      assert {_, 0, log} = net_ctl(dir, ~w(create kot), stdin: ~s(OTHER="x"\n))
+      assert "systemctl stop bot-netns@kot.service" in log
     end
   end
 

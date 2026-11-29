@@ -65,7 +65,8 @@ Always use `/my-commit` for committing changes.
   `sudo ops/druzhok-run.sh 'IO.inspect(Druzhok.Telegram.Webhook.set_mode("<bot>", "webhook"))'` then
   `BotManager.restart`; leaving webhook mode is refused while rows are queued (`force: true` drops them).
   Only a bot's own uid may answer druzhok from its port (nft `bot_webhook` `uid . port`, written by
-  `druzhok-ctl`), and the relay checks the listener's uid before every delivery. No systemd bind lock:
+  `druzhok-ctl`), and the relay checks the listener's uid before every delivery (a bot started in its own netns is posted to on
+  its own address, with no check: nothing else can bind it). No systemd bind lock:
   this box's systemd lacks BPF_FRAMEWORK, so `SocketBindAllow/Deny` are silently ignored.
   Every controller stop pauses the bot's relay first and waits out a delivery in flight; a successful start lifts
   every pause but `wrong_owner`. The relay holds updates for a bot that is stopped or asleep. Spec:
@@ -132,14 +133,15 @@ Spec: `docs/superpowers/specs/2026-09-05-ruoc-gateway-migration-design.md`.
 | `POST /v1/embeddings` | ruoc-gateway `/v1/embeddings` (kind `embedding`, per 1M input tokens, free at launch), computed upstream by ruoc. Bots send entry `ruoc-embed-gemini` (`Runtime.Hermes` `@embedding_model`/`@embedding_dim`, google/gemini-embedding-001 3072-d via OpenRouter, since 2026-10-22; `ruoc-embed-e5-large` before, whose one provider hung). ruoc hedges batches of ≤8 texts (`EMBED_HEDGE_AFTER` 2.5 s, `EMBED_ATTEMPT_TIMEOUT` 5 s). Changing the model = new ruoc entry + `@embedding_model`/`@embedding_dim` + `druzhok-ctl exec <bot> mnemosyne reindex --yes` per bot; a dimension mismatch makes Mnemosyne fall back to keyword recall, never corrupts. `MNEMOSYNE_DATA_DIR` must be `<tenant>/mnemosyne/data` (the plugin hardcodes that path, the CLI follows the variable). Used by the Mnemosyne memory provider (`instances.memory_provider`); spec `docs/superpowers/specs/2026-09-06-mnemosyne-memory-design.md`, eval `ops/embed-eval`. Mnemosyne 4 refuses a credentialed embedding call that is not https, so run `ops/patch-mnemosyne.py <install>` after every `uv sync` of a hermes install (`ops/smoke.sh` checks it). A `mnemosyne/data/config.yaml` now outranks these env vars: a bot must not have one. `MNEMOSYNE_LEXICAL_GATE_MIN=0` lets `mnemosyne_recall` find Russian paraphrases by meaning; automatic context still needs shared words, so `Voice.product_rules/1` tells a Mnemosyne bot to call the tool |
 | `PUT`, `DELETE /v2/sites/:site` | ruoc-gateway `/v1/sites/:site` under the bot's `ruoc_api_key` (`SitesController`). Body is a gzip tar, read a chunk at a time and cut at 60 MiB, the gateway's limit; the gateway's status and JSON pass through, plus 403 `sites_off` and 502 `gateway_unavailable`. Own Finch pool of 8 (`Druzhok.UploadFinch`). A gateway refusal sent before it read a body over about 256 KB can surface as 502, since Mint cannot read a reply mid-upload |
 | `POST /v1/audio/speech` | OpenAI TTS (unmetered for money) |
-| `POST /v2/docs/convert` | none: druzhok's own LibreOffice (`Druzhok.Docs`, below). **No key needed**: the bot is the uid owning the client socket |
+| `POST /v2/docs/convert` | none: druzhok's own LibreOffice (`Druzhok.Docs`, below). **No key needed**: the bot is the uid owning the client socket, or the bot whose address it comes from (own netns) |
 
 Document conversion (`Druzhok.Docs`, `DocsController`, step 2 of the office documents work): bots run `soffice`/`libreoffice`, which is
 `ops/soffice-shim` (Python stdlib, `/usr/local/bin`, ahead of `/usr/bin` on a bot's PATH); it posts each file to `POST /v2/docs/convert`
 (multipart `file`, `to` ∈ pdf docx xlsx pptx odt ods odp csv, optional `filter` from `Docs.filters/0`, filter options dropped) and writes `<outdir>/<name>.<to>`.
 File ≤ 20 MiB (body read by the controller after auth: the endpoint's parser skips this path), extensions doc docx odt rtf txt html xls xlsx
 ods csv ppt pptx odp, never PDF. Errors `{"error","message"}` (Russian): 400 `bad_request`, 401/403 (`Plugs.DocsAuth`), 413 `too_large`,
-415 `unsupported_type`, 422 `convert_failed`, 429 `busy`, 503 `low_memory`/`unavailable`, 504 `timeout`. Auth: `Druzhok.PeerUid` finds
+415 `unsupported_type`, 422 `convert_failed`, 429 `busy`, 503 `low_memory`/`unavailable`, 504 `timeout`. Auth: a peer in 10.78/16 is the bot started in its own
+netns at that address (`BotNet.instance_for_addr`); otherwise `Druzhok.PeerUid` finds
 the ESTABLISHED `/proc/net/tcp{,6}` row from the peer's address:port to druzhok's, its uid's name must be `bot-<name>` of a row not being
 deleted (Caddy, druzhok, root: 403); a tenant key works too; under `Host.Process` the header `x-druzhok-docs-bot` (config
 `:docs_dev_bot_header`, dev/test only). `Docs.Queue`: one job for the box, 4 waiting, one per bot (else 429; a bot's new request replaces its own waiting one), then `MemAvailable` ≥
@@ -287,6 +289,25 @@ sudo install -m 0755 -o root -g root ops/soffice-shim /usr/local/bin/soffice && 
 #   sudo install -m 0644 ops/druzhok.service /etc/systemd/system/druzhok.service && sudo systemctl daemon-reload
 # and after the restart:
 #   sudo rm -rf /data/tenants/.druzhok-staging && sudo find /data/tenants -maxdepth 1 -name '.panel-save-*' -delete
+# once, BEFORE the first restart with bot networks (this code gives every bot 10.77.0.1:4000, which must exist and
+# answer before any bot starts; keep a second ssh session open during both nft loads). Host prep, harmless to bots:
+#   sudo ops/druzhok settings set bot_creation=closed
+#   sudo install -m 0644 ops/systemd-network/50-druzhok0.netdev ops/systemd-network/50-druzhok0.network /etc/systemd/network/ && sudo networkctl reload
+#   ip -4 addr show dev druzhok0            # 10.77.0.1/32
+#   sudo install -d /etc/systemd/resolved.conf.d && sudo install -m 0644 ops/bot-net/resolved-bot-net.conf /etc/systemd/resolved.conf.d/bot-net.conf && sudo systemctl restart systemd-resolved
+#   sudo install -D -m 0644 ops/bot-net/resolv.conf /usr/local/share/bot-net/resolv.conf
+#   (bot-netns@.service, druzhok-ctl, nft-apply-confirm: the "when it changed" lines above)
+#   sudo nft list set inet druzhok bot_uids; sudo nft list set inet druzhok bot_webhook     # note them
+#   sudo install -m 0644 ops/nftables-druzhok.nft /etc/nftables.d/druzhok.nft.new && sudo druzhok-ctl nft-reload --confirm-timer
+#   sudo ops/host-input-firewall.sh apply
+#   dig @10.77.0.1 api.telegram.org; ssh in from a NEW session; compare the two sets; then
+#   sudo nft-apply-confirm confirm inet druzhok && sudo ops/host-input-firewall.sh confirm && sudo rm /etc/nftables.d/druzhok.nft.new
+#   sudo install -m 0644 ops/sysctl/60-bot-net.conf /etc/sysctl.d/ && sudo sysctl -p /etc/sysctl.d/60-bot-net.conf
+#   sudo ops/druzhok settings set bot_creation=open
+# then, in this order: ops/patch-mnemosyne.py on the live install (it allows 127.0.0.1 and 10.77.0.1) and --verify;
+#   sudo install -m 0644 ops/hermes@.service /etc/systemd/system/ && sudo systemctl daemon-reload;
+#   sudo install -m 0644 ops/druzhok.service /etc/systemd/system/ && sudo systemctl daemon-reload (PHX_BIND_ALL=1);
+#   the restart below, `ss -ltn` shows 0.0.0.0:4000; only then the soffice-shim line above.
 sudo systemctl restart druzhok
 # once, on a box that still runs druzhok as ubuntu (cleo-demo was switched 2026-11-16). Until this is done the new
 # ops/druzhok, druzhok-run.sh and druzhok-migrate fail there with "setpriv: invalid user":
@@ -321,7 +342,7 @@ needs it, `Druzhok.BotSettings`; `value=-` reads stdin for secrets), `start|stop
 `users|allow|disallow|approve`, `ruoc-check`, `settings [set key=value…]`. Dev: `mix druzhok …`.
 Units: `sudo druzhok-ctl status|logs <name>`; `journalctl -u hermes@<name> -f`.
 All bots share `system-hermes.slice` (`ops/system-hermes.slice`: MemoryHigh 4.5G, MemoryMax 5G; per-bot 800M/1G in `hermes@.service`). Changing it applies live on `daemon-reload`. A smaller host sets its own ceiling in a drop-in, `/etc/systemd/system/system-hermes.slice.d/size.conf` (`[Slice]`, `MemoryHigh=`, `MemoryMax=`), which reinstalling the slice file does not touch.
-Inbound firewall: `ops/nftables-host-input.nft` (own table `inet host_input`: loopback, established, 22, 80, 443, DHCP, neighbour discovery), loaded only through `sudo ops/host-input-firewall.sh apply` (a wrapper of `ops/nft-apply-confirm.sh`), which rolls back after 5 minutes unless `confirm`ed; rules are saved to `/etc/nftables.d` on confirm. `/etc/nftables.conf` starts with `flush ruleset`; the bot sets survive a reload because `druzhok-ctl` saves their members to `/etc/nftables.d/druzhok.zz-members.nft` (on create, start, destroy, and `druzhok-ctl sync-nft`), which the include loads after `druzhok.nft` in the same transaction. A reload still drops fail2ban's table until its next ban. `ops/audit.sh` on a dev machine: known CVEs in mix, hermes's `uv.lock` (`HERMES_DIR`), the fetch worker and the panel; `ops/audit.sh apt` on the host: pending security updates.
+Inbound firewall: `ops/nftables-host-input.nft` (own table `inet host_input`: loopback, established, 22, 80, 443, DHCP, neighbour discovery, `vb*` to 10.77.0.1 4000 and 53), loaded only through `sudo ops/host-input-firewall.sh apply` (a wrapper of `ops/nft-apply-confirm.sh`), which rolls back after 5 minutes unless `confirm`ed; rules are saved to `/etc/nftables.d` on confirm. `/etc/nftables.conf` starts with `flush ruleset`; the bot sets survive a reload because `druzhok-ctl` saves their members to `/etc/nftables.d/druzhok.zz-members.nft` (on create, start, destroy, and `druzhok-ctl sync-nft`), which the include loads after `druzhok.nft` in the same transaction. A reload still drops fail2ban's table until its next ban. `ops/audit.sh` on a dev machine: known CVEs in mix, hermes's `uv.lock` (`HERMES_DIR`), the fetch worker and the panel; `ops/audit.sh apt` on the host: pending security updates.
 Hermes install: `/opt/hermes` is a symlink to `/data/opt/hermes-<version>` (one dir per version, rsynced from `hermes-agent/`, not a git checkout; Python 3.14 from uv under `/data/opt/uv-python` since 0.22; recipe in the `update-hermes` skill). Bots move onto a new dir one at a time through druzhok (`sudo ops/druzhok restart <bot>`, not `druzhok-ctl restart`, which skips config sync) — operator's bot first, `ops/smoke.sh`.
 Every install syncs `--extra documents --extra documents-pdf --extra druzhok-docs` (deps of the bundled microsoft-office and pdf skills; bots have no internet to pip them), and the box needs apt `ghostscript poppler-utils` (PDF compression, `read_file`'s scanned-page hints); `ops/smoke.sh` checks both, and `Voice.product_rules/1` sends scanned pages to `vision_analyze`.
 

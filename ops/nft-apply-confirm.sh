@@ -126,16 +126,20 @@ apply() {
 }
 
 # The old table, with the members as they are now when a command gives them,
-# as one transaction.
+# as one transaction. A members command that fails does not stop the rollback:
+# the snapshot alone goes back (its members are those of the apply), and a
+# bot added since must be added again.
 restore() {
   if [ -s "$STATE/members_cmd" ]; then
     local cmd
     cmd=$(cat "$STATE/members_cmd")
-    { cat "$STATE/previous.nft"; $cmd; } > "$STATE/rollback.nft" || return 1
-    nft -f "$STATE/rollback.nft"
-  else
-    nft -f "$STATE/previous.nft"
+    if { cat "$STATE/previous.nft"; $cmd; } > "$STATE/rollback.nft"; then
+      nft -f "$STATE/rollback.nft"
+      return
+    fi
+    echo "nft-apply-confirm: '$cmd' failed: restoring the snapshot alone; run 'druzhok-ctl sync-nft' and restart bots made since the apply" >&2
   fi
+  nft -f "$STATE/previous.nft"
 }
 
 fire() {

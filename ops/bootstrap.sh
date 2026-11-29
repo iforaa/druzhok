@@ -167,6 +167,12 @@ systemctl enable --now nftables
 # checked: the file alone has empty sets, which means open egress. It also
 # saves the members where /etc/nftables.conf includes them.
 /usr/local/sbin/druzhok-ctl nft-reload
+# host_input is the operator's (ops/host-input-firewall.sh apply + confirm),
+# never loaded here. An older one drops isolated bots' DNS and proxy.
+if nft list table inet host_input >/dev/null 2>&1 &&
+   ! nft list table inet host_input | grep -q 'iifname "vb\*" ip daddr 10.77.0.1 tcp dport 4000 accept'; then
+  echo "!! inet host_input predates bot networks: run 'sudo ops/host-input-firewall.sh apply' (then confirm) before isolating a bot"
+fi
 # Forwarding is for the isolated bots, whose chain bot_fwd is loaded now.
 install -m 0644 "$OPS/sysctl/60-bot-net.conf" /etc/sysctl.d/60-bot-net.conf
 sysctl -q -p /etc/sysctl.d/60-bot-net.conf

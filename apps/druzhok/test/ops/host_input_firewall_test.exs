@@ -447,6 +447,15 @@ defmodule Druzhok.Ops.HostInputFirewallTest do
       refute Enum.any?(calls(ctx), &(&1 =~ ~r/^nft -f .*previous\.nft$/))
     end
 
+    test "a members command that fails still puts the old table back, from the snapshot", ctx do
+      apply_druzhok(ctx)
+      stub(ctx.bin, "members", "exit 1")
+      out = fire_timer(ctx)
+
+      assert out =~ "restoring the snapshot alone"
+      assert File.read!(Path.join(ctx.dir, "live-druzhok")) == "old-rules\nold-members\n"
+    end
+
     test "a manual rollback does the same", ctx do
       apply_druzhok(ctx)
       assert {_, 0} = general(ctx, ~w(rollback inet druzhok))

@@ -136,13 +136,27 @@ nft_webhook_del() {
 # Written through a dot name, which the include glob skips, then renamed, under
 # a lock so two druzhok-ctl calls cannot rename an older snapshot over a newer one.
 nft_persist() {
+  members_lock nft_persist_locked
+}
+
+# Runs "$@" holding the members lock, in a subshell. The same lock covers a
+# start's live adds and nft-reload's snapshot and load, so a reload cannot
+# replace the table between a bot's add and the file that saves it.
+members_lock() {
   local dir
   dir=$(dirname "$NFT_MEMBERS")
   mkdir -p "$dir"
   (
     if command -v flock >/dev/null 2>&1; then flock 9; fi
-    nft_persist_locked
+    "$@"
   ) 9>"$dir/.druzhok-members.lock"
+}
+
+# This bot's uid and port, live and saved, under the members lock.
+nft_sync_bot() {
+  nft_add
+  nft_webhook_add
+  nft_persist_locked
 }
 
 nft_persist_locked() {
@@ -278,8 +292,8 @@ addr_id() {
   echo "$id"
 }
 
-# Whether the netns already is what netns-up makes (the contract in the
-# phase 1 spec): eth0 with the bot's /32, routes to and via the gateway, lo up,
+# Whether the netns already is what netns-up makes (Druzhok.BotNet's
+# contract, pinned by druzhok_ctl_test.exs): eth0 with the bot's /32, routes to and via the gateway, lo up,
 # IPv6 off; on the host the veth up and the /32 through it from the gateway.
 netns_matches() {
   local addr=$1 veth=$2
@@ -404,19 +418,12 @@ nft_check() {
   echo "$NFT_TABLE loaded: $got bot uid(s), $got_pairs webhook pair(s)"
 }
 
-# The table and its members in one `nft -f`: the file alone would leave the
-# sets empty, which is open egress for every bot in the host netns.
-nft_reload() {
-  local src=$NFT_RULES confirm="" combined rc=0
-  case "${1:-}" in
-    "") ;;
-    --confirm-timer) confirm=1; src=$NFT_STAGED ;;
-    *) die "usage: druzhok-ctl nft-reload [--confirm-timer]" ;;
-  esac
-  [ -r "$src" ] || die "no rules file: $src"
-  nft_persist
-  combined=$(mktemp "$(dirname "$NFT_MEMBERS")/.druzhok-reload.XXXXXX")
-  cat "$src" "$NFT_MEMBERS" > "$combined"
+# Under the members lock: save the members, then load them with the table.
+nft_reload_load() {
+  local src=$1 confirm=$2 combined rc=0
+  nft_persist_locked || return 1
+  combined=$(mktemp "$(dirname "$NFT_MEMBERS")/.druzhok-reload.XXXXXX") || return 1
+  cat "$src" "$NFT_MEMBERS" > "$combined" || { rm -f "$combined"; return 1; }
   if [ -n "$confirm" ]; then
     "$NFT_APPLY_CONFIRM" apply "$combined" "$NFT_RULES" --save "$src" \
       --members "/usr/local/sbin/druzhok-ctl nft-members" || rc=$?
@@ -424,7 +431,22 @@ nft_reload() {
     nft -f "$combined" || rc=$?
   fi
   rm -f "$combined"
+  return "$rc"
+}
+
+# The table and its members in one `nft -f`: the file alone would leave the
+# sets empty, which is open egress for every bot in the host netns.
+nft_reload() {
+  local src=$NFT_RULES confirm="" rc=0
+  case "${1:-}" in
+    "") ;;
+    --confirm-timer) confirm=1; src=$NFT_STAGED ;;
+    *) die "usage: druzhok-ctl nft-reload [--confirm-timer]" ;;
+  esac
+  [ -r "$src" ] || die "no rules file: $src"
+  members_lock nft_reload_load "$src" "$confirm" || rc=$?
   [ "$rc" -eq 0 ] || die "the druzhok table did not load"
+  # Outside the lock: the rollback's members command takes it.
   if ! nft_check; then
     if [ -n "$confirm" ]; then "$NFT_APPLY_CONFIRM" rollback "$NFT_FAMILY" "$NFT_TABLE" || true; fi
     die "the bot sets are short after the load: check egress now"
@@ -443,9 +465,7 @@ case "$cmd" in
     chown -h -R "$user:$user" "$root"
     mkdir -p "$ENVDIR"; chmod 0755 "$ENVDIR"
     write_env
-    nft_add
-    nft_webhook_add
-    nft_persist
+    members_lock nft_sync_bot
     remove_bind_lock
     netns_dropin
     if [ -z "$(bot_net_addr)" ] && ! systemctl is-active --quiet "$unit"; then netns_release; fi
@@ -459,9 +479,7 @@ case "$cmd" in
     # saved members in the same transaction): re-add this bot live on every
     # start, then save the members so a reload of /etc/nftables.conf brings
     # them back too.
-    nft_add
-    nft_webhook_add
-    nft_persist
+    members_lock nft_sync_bot
     netns_dropin
     if [ -n "$(bot_net_addr)" ]; then
       # bot-netns@ comes up with the unit (Requires=) and outlives its stops.
