@@ -6,8 +6,14 @@ OPS=$(cd "$(dirname "$0")" && pwd)
 HERMES_REPO=https://github.com/iforaa/druzhok-hermes.git
 DATA_DEV=${DATA_DEV:-/dev/sdb}
 ASDF_VERSION=v0.14.1
-# The root disk is only 5 GB: big trees live on /data behind symlinks.
+# Big trees live on /data behind symlinks.
 HERMES_DIR=/data/opt/hermes          # /opt/hermes -> here
+# A box that already has a hermes install keeps it: no second clone.
+[ -L /opt/hermes ] && HERMES_DIR=$(readlink -f /opt/hermes)
+# No data disk: DATA_IMG_GB=<n> puts /data on a root-only ext4 image file
+# (druzhok-a2, 2026-11-28). Moving to a new box: create the accounts with the
+# old box's uids and gids before this runs (move plan, step A1).
+DATA_IMG=/var/lib/druzhok-data.img
 ASDF_DIR=/data/home-ubuntu/.asdf     # /home/ubuntu/.asdf -> here
 
 step() { echo; echo "==> $*"; }
@@ -17,13 +23,26 @@ step "data disk → /data"
 # the `quota` feature counts and the `usrquota` mount option enforces; neither
 # works without the other. A /data that already exists is not changed here: it
 # gets the feature in a maintenance window (the spec's Rollout).
-if [ -b "$DATA_DEV" ]; then
+if mountpoint -q /data; then
+  echo "/data is already mounted; left as it is"
+elif [ -b "$DATA_DEV" ]; then
   if ! blkid "$DATA_DEV" >/dev/null 2>&1; then mkfs.ext4 -q -O quota -L druzhok-data "$DATA_DEV"; fi
   mkdir -p /data
   grep -q " /data " /etc/fstab || echo "LABEL=druzhok-data /data ext4 defaults,nofail,usrquota 0 2" >> /etc/fstab
   mountpoint -q /data || mount /data
+elif [ -n "${DATA_IMG_GB:-}" ]; then
+  # Sparse, and readable by root only: it holds every tenant's files.
+  if [ ! -f "$DATA_IMG" ]; then
+    install -m 0600 -o root -g root /dev/null "$DATA_IMG"
+    truncate -s "${DATA_IMG_GB}G" "$DATA_IMG"
+    mkfs.ext4 -q -F -O quota -L druzhok-data "$DATA_IMG"
+  fi
+  chown root:root "$DATA_IMG"; chmod 0600 "$DATA_IMG"
+  mkdir -p /data
+  grep -q " /data " /etc/fstab || echo "$DATA_IMG /data ext4 loop,defaults,nofail,usrquota 0 2" >> /etc/fstab
+  mountpoint -q /data || mount /data
 else
-  echo "!! $DATA_DEV not found; using root filesystem for /data"
+  echo "!! $DATA_DEV not found and no DATA_IMG_GB; using root filesystem for /data"
   mkdir -p /data
 fi
 install -d -m 0755 /data/tenants /data/opt
@@ -170,7 +189,8 @@ ln -sfn soffice /usr/local/bin/libreoffice
 
 step "off-site backups (restic to Beget S3)"
 # Keys and the encryption password come from `druzhok-backup set-keys`, by hand;
-# the timers start once they exist.
+# the timers start once they exist. Only one host may write the repository: on a
+# box being moved to, copy the keys at cutover, not before.
 apt-get install -y -q --no-install-recommends restic sqlite3 >/dev/null
 install -m 0755 -o root -g root "$OPS/druzhok-backup" /usr/local/sbin/druzhok-backup
 for u in druzhok-backup.service druzhok-backup.timer druzhok-backup-db.service druzhok-backup-db.timer; do

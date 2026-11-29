@@ -225,6 +225,13 @@ HERMES_BIN=$PWD/hermes-agent/.venv/bin/hermes DATABASE_PATH=data/druzhok.db mix 
 
 ## Server (KZ, PS Cloud Almaty)
 
+Host `druzhok-a2` since 2026-11-29 (spec `docs/superpowers/specs/2026-11-28-move-to-druzhok-a2-design.md`): 4 vCPU,
+23 GB, local disk; public IP 94.247.135.159 (security group `ssh_www`, shared with ruoc-gateway), private 192.168.0.190.
+`/data` is the ext4 image `/var/lib/druzhok-data.img` (0600 root, loop, `usrquota`). Disk limits live in that filesystem:
+after copying tenants to another one, run `sudo ops/druzhok disk-apply`. fail2ban bans an address on all ports for 1 h
+(an `ssh-keyscan` is enough); unban from inside through ruoc-gateway: `ssh -J ubuntu@195.49.213.8 ubuntu@192.168.0.190`.
+The old host cleo-demo (192.168.0.145) is stopped with everything disabled until it is deleted.
+
 Group redraw rollout: install the Hermes release with current-run photo references first, then deploy Druzhok.
 After deploying, use managed restarts (`BotManager.restart`, through `sudo ops/druzhok restart <bot>`) for awake bots
 with group pictures enabled so their system prompt agrees with the newly served FAQ; sleeping bots pick it up on wake.
