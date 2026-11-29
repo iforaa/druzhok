@@ -302,6 +302,24 @@ in Decision 1 is needed.
 Telegram keeps undelivered webhook updates and retries them, so messages
 sent during the window arrive afterwards.
 
+### C results (2026-11-29, done)
+- Outage 10:07–10:23 UTC (Caddy stopped to services up). The drain ran its
+  10 minutes without reaching idle: sokrat and stiven reported
+  `active_agents=1` with no model call for 19 min and 4 h, dzharvis had a
+  background process; nothing unanswered was queued, so the stop went ahead.
+- Final copy 8 s; tenants, `/data/druzhok`, `/home/cleo`, caddy, backup
+  state and secrets hash the same on both boxes; DB integrity ok.
+- druzhok-a2 joined security group `ssh_www` (TCP 22/80/443, shared with
+  alpha-eridanus, rules unchanged: no UDP 443, as before). IP moved.
+- Checks: `/app/` 200 with valid cert, `/internal/status` 404 outside;
+  dzharvis woke and acked 8 updates; disk limits, nft tables and bot sets as
+  on cleo-demo; fail2ban on; image 600 root; backup snapshot saved and
+  backup-mirror ok; `smoke.sh igorhermes` SMOKE OK (getMe, webhook, scrape).
+- The Sunday prune failed on a stale restic lock left by a manual
+  `restic snapshots` on cleo-demo (2026-11-25); `restic unlock` removed it.
+- An ssh-keyscan from the operator's IP got it banned by fail2ban (1 h, all
+  ports); it was lifted from inside through alpha-eridanus as a jump host.
+
 ## Rollback
 
 - **Before C4:** on cleo-demo, `systemctl enable --now` `druzhok`, `caddy`,
