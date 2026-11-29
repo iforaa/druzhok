@@ -37,7 +37,8 @@ Always use `/my-commit` for committing changes.
 - **Never set HTTP_PROXY/HTTPS_PROXY for bots** — breaks multipart uploads.
 - **Bot users have no internet**: `ops/nftables-druzhok.nft` allows only the proxy, DNS and Telegram's CIDRs. Anything a bot needs from the web goes through the proxy (search, `/v2/scrape`).
 - **A bot may have its own network** (`instances.net_isolated`, `Druzhok.BotNet`, gVisor phase 1): netns `/run/netns/<name>`, veth `vb<id>`,
-  address `10.78.<id div 256>.<id rem 256>/32` (its identity), gateway `10.77.0.1` on the dummy `druzhok0` where druzhok (`PHX_BIND_ALL=1`,
+  address `10.78.<id div 256>.<id rem 256>/32` (its identity), gateway `10.77.0.1` on the dummy `druzhok0` (and, scope link, on each
+  `vb<id>`, so the host's ARP to a bot never names a host address) where druzhok (`PHX_BIND_ALL=1`,
   0.0.0.0:4000) and resolved (`DNSStubListenerExtra`) answer. `BOT_NET_ADDR` in the env file makes `druzhok-ctl` write the drop-in
   `hermes@<name>.service.d/netns.conf` (`Requires=bot-netns@<name>`, `NetworkNamespacePath=`) and run `exec` in the netns; `bot-netns@` stays up across
   stops and sleeps. The switch is stored only (`ops/druzhok set <bot> net_isolated=true`: no restart, no wake): restart the bot when idle.

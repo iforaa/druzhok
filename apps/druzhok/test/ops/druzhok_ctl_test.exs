@@ -566,6 +566,7 @@ defmodule Druzhok.Ops.DruzhokCtlTest do
           "-n kot -o link show lo") echo "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536"; return 0 ;;
           "netns exec kot sysctl -n net.ipv6.conf.all.disable_ipv6") echo 1; return 0 ;;
           "-o link show dev vb5 up") echo "7: vb5@if2: <BROADCAST,UP,LOWER_UP> mtu 1500"; return 0 ;;
+          "-4 -o addr show dev vb5") echo "7: vb5    inet 10.77.0.1/32 scope link vb5"; return 0 ;;
           "route show 10.78.0.5/32") echo "10.78.0.5 dev vb5 scope link src 10.77.0.1 "; return 0 ;;
         esac
       fi
@@ -658,6 +659,7 @@ defmodule Druzhok.Ops.DruzhokCtlTest do
       "ip netns exec kot sysctl -q -w net.ipv6.conf.all.disable_ipv6=1 net.ipv6.conf.default.disable_ipv6=1",
       "ip link add vb5 type veth peer name eth0 netns kot",
       "ip link set vb5 up",
+      "ip addr add 10.77.0.1/32 dev vb5 scope link",
       "ip -n kot link set lo up",
       "ip -n kot addr add 10.78.0.5/32 dev eth0",
       "ip -n kot link set eth0 up",
