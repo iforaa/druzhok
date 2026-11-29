@@ -294,7 +294,8 @@ addr_id() {
 
 # Whether the netns already is what netns-up makes (Druzhok.BotNet's
 # contract, pinned by druzhok_ctl_test.exs): eth0 with the bot's /32, routes to and via the gateway, lo up,
-# IPv6 off; on the host the veth up and the /32 through it from the gateway.
+# IPv6 off; on the host the veth up with the gateway's /32 on it (so the host's
+# ARP asks name 10.77.0.1, not a host address) and the /32 through it from the gateway.
 netns_matches() {
   local addr=$1 veth=$2
   [ -e "$NETNS_DIR/$name" ] || return 1
@@ -304,6 +305,7 @@ netns_matches() {
   ip -n "$name" -o link show lo 2>/dev/null | grep -q '[<,]UP[,>]' || return 1
   [ "$(ip netns exec "$name" sysctl -n net.ipv6.conf.all.disable_ipv6 2>/dev/null)" = 1 ] || return 1
   ip -o link show dev "$veth" up 2>/dev/null | grep -q . || return 1
+  ip -4 -o addr show dev "$veth" 2>/dev/null | grep -q " inet $GATEWAY/32 " || return 1
   ip route show "$addr/32" 2>/dev/null | grep -q "dev $veth .*src $GATEWAY" || return 1
 }
 
@@ -314,6 +316,9 @@ netns_create() {
   ip link add "$veth" type veth peer name eth0 netns "$name" &&
   sysctl -q -w "net.ipv6.conf.$veth.disable_ipv6=1" &&
   ip link set "$veth" up &&
+  # Without an address of its own the veth borrows the first one the host has
+  # (enp3s0's) as the sender of the ARP it sends for forwarded packets.
+  ip addr add "$GATEWAY/32" dev "$veth" scope link &&
   ip -n "$name" link set lo up &&
   ip -n "$name" addr add "$addr/32" dev eth0 &&
   ip -n "$name" link set eth0 up &&
