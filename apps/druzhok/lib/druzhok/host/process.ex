@@ -133,6 +133,10 @@ defmodule Druzhok.Host.Process do
   @impl Druzhok.Host
   def quotas, do: :unknown
 
+  # Bots are plain processes of the developer's user, on loopback.
+  @impl Druzhok.Host
+  def net_isolation?, do: false
+
   @impl Druzhok.Host
   def exec(name, args) do
     case lookup(name) do

@@ -7,6 +7,11 @@ defmodule Druzhok.Telegram.ListenerOwner do
   Reads `/proc/net/tcp` and `/proc/net/tcp6` on Linux. Under
   `Druzhok.Host.Process` (dev, tests) bots are plain processes of the
   developer's own user and there is nothing to check.
+
+  Not asked for a bot started in its own netns (`started_net_isolated`,
+  `Druzhok.BotNet`): it listens on its own address, which nothing outside its
+  netns can bind, and its sockets are not in the host's tables at all
+  (`Telegram.Relay.Worker.target/2`).
   """
 
   @listen 0x0A

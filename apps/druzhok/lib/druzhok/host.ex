@@ -71,6 +71,12 @@ defmodule Druzhok.Host do
   @callback quotas() :: :on | :off | :unknown | {:error, term()}
 
   @doc """
+  Whether a bot can run in its own network namespace here (`druzhok-ctl`
+  netns, `Druzhok.BotNet`), with druzhok on the bots' gateway.
+  """
+  @callback net_isolation?() :: boolean()
+
+  @doc """
   Every bot user's disk use and limits, by bot name, from one read. `:off` when
   quotas are off on this host, `:unknown` from a backend without quotas.
   """
@@ -98,4 +104,5 @@ defmodule Druzhok.Host do
   def quota(name, disk_mb, files), do: impl().quota(name, disk_mb, files)
   def disk_all, do: impl().disk_all()
   def quotas, do: impl().quotas()
+  def net_isolation?, do: impl().net_isolation?()
 end

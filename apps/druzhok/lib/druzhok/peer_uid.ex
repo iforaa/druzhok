@@ -1,6 +1,7 @@
 defmodule Druzhok.PeerUid do
   @moduledoc """
-  Which bot opened a loopback connection to druzhok, by the socket's owner:
+  Which bot in the host netns opened a local connection to druzhok (to
+  loopback or the bots' gateway), by the socket's owner:
   the kernel's `/proc/net/tcp{,6}` row whose local end is the client's
   address and port and whose remote end is druzhok's, then the uid's name in
   `/etc/passwd`. A bot cannot make a socket that another uid owns, so this
@@ -8,7 +9,8 @@ defmodule Druzhok.PeerUid do
   terminal has no `OPENAI_API_KEY`).
 
   Linux only. `Druzhok.Telegram.ListenerOwner` reads the same tables for
-  listening sockets.
+  listening sockets. A bot in its own netns is not in these tables: it is
+  known by its address (`Druzhok.BotNet.instance_for_addr/1`).
   """
 
   @established 1

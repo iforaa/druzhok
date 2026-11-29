@@ -21,7 +21,7 @@ defmodule Druzhok.Runtime.Hermes do
   """
 
   require Logger
-  alias Druzhok.{Instance, TenantFiles}
+  alias Druzhok.{BotNet, Instance, TenantFiles}
   alias Druzhok.Runtime.Hermes.{Locale, Voice}
 
   # ruoc catalogue entry Mnemosyne embeds through, and its vector width.
@@ -126,22 +126,29 @@ defmodule Druzhok.Runtime.Hermes do
     }
     |> Map.merge(mnemosyne_env(instance))
     |> Map.merge(webhook_env(instance))
+    |> Map.merge(net_env(instance))
+  end
+
+  # A private network for each bot (Druzhok.BotNet): druzhok-ctl builds the
+  # bot's netns from BOT_NET_ADDR and joins it; absent, the host netns.
+  defp net_env(instance) do
+    if BotNet.isolate?(instance), do: %{"BOT_NET_ADDR" => BotNet.addr(instance)}, else: %{}
   end
 
   # Telegram webhook relay (docs/superpowers/specs/2026-10-20-telegram-webhook-relay-design.md).
   # Hermes reads PORT and HOST only in webhook mode; every bot carries them so
   # druzhok-ctl has the nftables `uid . port` element in place before a bot is
-  # switched. URL and SECRET are what switch hermes into webhook mode.
+  # switched. URL and SECRET are what switch hermes into webhook mode. A bot
+  # in its own netns listens on its own address, where the relay posts to it.
   defp webhook_env(instance) do
     alias Druzhok.Telegram.Webhook
 
+    host = if BotNet.isolate?(instance), do: BotNet.addr(instance), else: "127.0.0.1"
+
     port_env =
       case Webhook.port(instance) do
-        nil ->
-          %{}
-
-        port ->
-          %{"TELEGRAM_WEBHOOK_PORT" => to_string(port), "TELEGRAM_WEBHOOK_HOST" => "127.0.0.1"}
+        nil -> %{}
+        port -> %{"TELEGRAM_WEBHOOK_PORT" => to_string(port), "TELEGRAM_WEBHOOK_HOST" => host}
       end
 
     if Webhook.webhook?(instance) and port_env != %{} do
@@ -233,6 +240,7 @@ defmodule Druzhok.Runtime.Hermes do
         updated =
           content
           |> sync_model_default(model)
+          |> sync_proxy_urls()
           |> sync_model_api_key()
           |> sync_auxiliary_block(vision_model, tenant_key)
           |> sync_group_sessions_per_user()
@@ -932,6 +940,61 @@ defmodule Druzhok.Runtime.Hermes do
     )
   end
 
+  # config.yaml was seeded once (build_config_yaml/1) with the proxy on
+  # loopback, which a bot in its own netns cannot reach. `model.base_url` and
+  # `tts.openai.base_url` move to proxy_url/0 when they still hold exactly that
+  # old address; anything else written there is left alone. (`auxiliary.vision`
+  # and `mcp_servers.cleohub` are rewritten on every start anyway.)
+  defp sync_proxy_urls(content), do: repoint_proxy_urls(content, proxy_url())
+
+  @doc false
+  def repoint_proxy_urls(content, url) do
+    old = "http://127.0.0.1:#{proxy_port()}/v1"
+
+    if url == old do
+      content
+    else
+      lines = String.split(content, "\n")
+
+      lines
+      |> repoint(["model", "base_url"], old, url)
+      |> repoint(["tts", "openai", "base_url"], old, url)
+      |> Enum.join("\n")
+    end
+  end
+
+  defp repoint(lines, path, old, url) do
+    with i when is_integer(i) <- key_line(lines, path, 0, 0, length(lines) - 1),
+         [_, head, ^old, tail] <-
+           Regex.run(~r/^(\s+[A-Za-z0-9_]+:[ \t]*)["']?([^"'\s#]*)["']?([ \t]*(?:#.*)?)$/, Enum.at(lines, i)) do
+      List.replace_at(lines, i, ~s(#{head}"#{url}"#{tail}))
+    else
+      _ -> lines
+    end
+  end
+
+  # The index of the scalar line at the end of a key path, each key a child of
+  # the one before; nil when any of them is missing.
+  defp key_line(lines, [key], indent, from, to) when from <= to do
+    Enum.find(from..to, fn i ->
+      line = Enum.at(lines, i)
+      indent_of(line) == indent and String.starts_with?(String.trim_leading(line), key <> ":")
+    end)
+  end
+
+  defp key_line(lines, [key | rest], indent, from, to) when from <= to and rest != [] do
+    case yaml_block(lines, indent, key, from, to) do
+      {i, last} when last > i ->
+        body = Enum.slice(lines, (i + 1)..last//1)
+        key_line(lines, rest, child_indent(body, indent + 2), i + 1, last)
+
+      _ ->
+        nil
+    end
+  end
+
+  defp key_line(_lines, _path, _indent, _from, _to), do: nil
+
   # Hermes 0.14 (#28660) gates env-var key fallbacks on authoritative hosts —
   # a `provider: custom` block pointing at our local proxy no longer auto-picks
   # up OPENROUTER_API_KEY. Explicitly set api_key with a ${VAR} template so
@@ -1166,11 +1229,19 @@ defmodule Druzhok.Runtime.Hermes do
     end
   end
 
-  @doc "Base URL of druzhok's OpenAI-compatible proxy, as seen by bots and probes."
-  def proxy_url do
-    port = System.get_env("LLM_PROXY_PORT") || "4000"
-    "http://127.0.0.1:#{port}/v1"
+  @doc """
+  Base URL of druzhok's OpenAI-compatible proxy, as seen by bots. Under
+  systemd it is the bots' gateway (`Druzhok.BotNet.gateway/0`) for every bot:
+  one in its own netns reaches it through its veth, one in the host netns has
+  it as a local address. `Host.Process` (dev) keeps loopback.
+  """
+  def proxy_url, do: "http://#{proxy_host()}:#{proxy_port()}/v1"
+
+  defp proxy_host do
+    if Druzhok.Host.net_isolation?(), do: BotNet.gateway(), else: "127.0.0.1"
   end
+
+  defp proxy_port, do: System.get_env("LLM_PROXY_PORT") || "4000"
 
   @doc "Env every bot gets: the proxy, its tenant key and its timezone."
   def base_env(instance) do

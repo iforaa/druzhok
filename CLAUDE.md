@@ -36,6 +36,18 @@ Always use `/my-commit` for committing changes.
   `min_free_disk_mb` refuse creation (operator exempt). Every bot gets `HERMES_CRON_ONESHOT_LATE_S=86400`.
 - **Never set HTTP_PROXY/HTTPS_PROXY for bots** — breaks multipart uploads.
 - **Bot users have no internet**: `ops/nftables-druzhok.nft` allows only the proxy, DNS and Telegram's CIDRs. Anything a bot needs from the web goes through the proxy (search, `/v2/scrape`).
+- **A bot may have its own network** (`instances.net_isolated`, `Druzhok.BotNet`, gVisor phase 1): netns `/run/netns/<name>`, veth `vb<id>`,
+  address `10.78.<id div 256>.<id rem 256>/32` (its identity), gateway `10.77.0.1` on the dummy `druzhok0` where druzhok (`PHX_BIND_ALL=1`,
+  0.0.0.0:4000) and resolved (`DNSStubListenerExtra`) answer. `BOT_NET_ADDR` in the env file makes `druzhok-ctl` write the drop-in
+  `hermes@<name>.service.d/netns.conf` (`Requires=bot-netns@<name>`, `NetworkNamespacePath=`) and run `exec` in the netns; `bot-netns@` stays up across
+  stops and sleeps. The switch is stored only (`ops/druzhok set <bot> net_isolated=true`: no restart, no wake): restart the bot when idle.
+  What must match the running bot reads `started_net_isolated` (the relay posts to `<addr>:<port>` without `ListenerOwner`; `DocsAuth` knows the bot
+  by its address). From inside, chains `bot_in`/`bot_fwd` let through only `10.77.0.1` 4000 and 53, and Telegram 443 (masqueraded); `host_input`
+  allows the same two from `vb*`. `proxy_url()` is `http://10.77.0.1:4000/v1` for every bot under systemd. Every bot binds
+  `/usr/local/share/bot-net/resolv.conf` (nameserver 10.77.0.1) as its stub-resolv.conf. Load `inet druzhok` only with `sudo druzhok-ctl nft-reload`
+  (the table and its saved members in one `nft -f`, then the counts checked; never `nft -f druzhok.nft` alone, which empties the sets: open egress);
+  a new version goes to `/etc/nftables.d/druzhok.nft.new` and `sudo druzhok-ctl nft-reload --confirm-timer`, then `sudo nft-apply-confirm confirm inet druzhok`
+  within 5 minutes (the rollback puts the old table back with the members of that moment). `ops/smoke.sh` checks an isolated bot from inside.
 - **A bot sees only its own dir** (`ops/hermes@.service`, spec `docs/superpowers/specs/2026-11-27-bot-sandbox-visibility-design.md`):
   under `/data` only `tenants/<name>` and `opt`; `/run`, `/var`, the cgroup tree, `/etc/druzhok`, `/etc/caddy`, `/etc/systemd`,
   `/usr/local/sbin` are hidden. `ops/smoke.sh` checks it. A process that runs as a bot's uid is visible to that bot, and through
@@ -224,6 +236,7 @@ python3 -m unittest discover -s apps/druzhok/test/publish_existing_sites
 python3 -m unittest discover -s apps/druzhok/test/tenant_fs   # what the tenant-fs helper refuses as root
 python3 -m unittest discover -s apps/druzhok/test/sqlite_copy   # the backup's database copy helper (the privilege drop: smoke.sh)
 python3 -m unittest discover -s apps/druzhok/test/soffice_shim   # ops/soffice-shim; mix test runs one real conversion when soffice exists (:soffice)
+python3 -m unittest discover -s apps/druzhok/test/patch_mnemosyne   # ops/patch-mnemosyne.py
 MIX_ENV=test mix ecto.migrate   # after pulling new migrations (test DB is data/druzhok_test.db)
 # run with a real local hermes venv for Host.Process:
 HERMES_BIN=$PWD/hermes-agent/.venv/bin/hermes DATABASE_PATH=data/druzhok.db mix phx.server
@@ -259,6 +272,8 @@ sudo install -m 0755 -o root -g root apps/druzhok/priv/tenant-fs/tenant_fs.py /u
 sudo install -m 0755 -o root -g root apps/druzhok/priv/sqlite-copy/sqlite_copy.py /usr/local/lib/druzhok/sqlite-copy   # every deploy, before druzhok-backup
 sudo install -m 0755 -o root -g root ops/druzhok-backup /usr/local/sbin/druzhok-backup                          # when it changed
 sudo install -m 0755 -o root -g root ops/druzhok-ctl /usr/local/sbin/druzhok-ctl                                # when it changed
+sudo install -m 0755 -o root -g root ops/nft-apply-confirm.sh /usr/local/sbin/nft-apply-confirm                  # when it changed
+sudo install -m 0644 ops/bot-netns@.service /etc/systemd/system/bot-netns@.service && sudo systemctl daemon-reload   # when it changed
 sudo install -m 0755 -o root -g root ops/soffice-shim /usr/local/bin/soffice && sudo ln -sfn soffice /usr/local/bin/libreoffice
 # once, before the first deploy with the document converter (bootstrap.sh does the same on a new box):
 #   sudo apt-get install -y --no-install-recommends libreoffice-core-nogui libreoffice-writer-nogui libreoffice-calc-nogui \
@@ -306,7 +321,7 @@ needs it, `Druzhok.BotSettings`; `value=-` reads stdin for secrets), `start|stop
 `users|allow|disallow|approve`, `ruoc-check`, `settings [set key=value…]`. Dev: `mix druzhok …`.
 Units: `sudo druzhok-ctl status|logs <name>`; `journalctl -u hermes@<name> -f`.
 All bots share `system-hermes.slice` (`ops/system-hermes.slice`: MemoryHigh 4.5G, MemoryMax 5G; per-bot 800M/1G in `hermes@.service`). Changing it applies live on `daemon-reload`. A smaller host sets its own ceiling in a drop-in, `/etc/systemd/system/system-hermes.slice.d/size.conf` (`[Slice]`, `MemoryHigh=`, `MemoryMax=`), which reinstalling the slice file does not touch.
-Inbound firewall: `ops/nftables-host-input.nft` (own table `inet host_input`: loopback, established, 22, 80, 443, DHCP, neighbour discovery), loaded only through `sudo ops/host-input-firewall.sh apply`, which rolls back after 5 minutes unless `confirm`ed; rules are saved to `/etc/nftables.d` on confirm. `/etc/nftables.conf` starts with `flush ruleset`; the bot sets survive a reload because `druzhok-ctl` saves their members to `/etc/nftables.d/druzhok.zz-members.nft` (on create, start, destroy, and `druzhok-ctl sync-nft`), which the include loads after `druzhok.nft` in the same transaction. A reload still drops fail2ban's table until its next ban. `ops/audit.sh` on a dev machine: known CVEs in mix, hermes's `uv.lock` (`HERMES_DIR`), the fetch worker and the panel; `ops/audit.sh apt` on the host: pending security updates.
+Inbound firewall: `ops/nftables-host-input.nft` (own table `inet host_input`: loopback, established, 22, 80, 443, DHCP, neighbour discovery), loaded only through `sudo ops/host-input-firewall.sh apply` (a wrapper of `ops/nft-apply-confirm.sh`), which rolls back after 5 minutes unless `confirm`ed; rules are saved to `/etc/nftables.d` on confirm. `/etc/nftables.conf` starts with `flush ruleset`; the bot sets survive a reload because `druzhok-ctl` saves their members to `/etc/nftables.d/druzhok.zz-members.nft` (on create, start, destroy, and `druzhok-ctl sync-nft`), which the include loads after `druzhok.nft` in the same transaction. A reload still drops fail2ban's table until its next ban. `ops/audit.sh` on a dev machine: known CVEs in mix, hermes's `uv.lock` (`HERMES_DIR`), the fetch worker and the panel; `ops/audit.sh apt` on the host: pending security updates.
 Hermes install: `/opt/hermes` is a symlink to `/data/opt/hermes-<version>` (one dir per version, rsynced from `hermes-agent/`, not a git checkout; Python 3.14 from uv under `/data/opt/uv-python` since 0.22; recipe in the `update-hermes` skill). Bots move onto a new dir one at a time through druzhok (`sudo ops/druzhok restart <bot>`, not `druzhok-ctl restart`, which skips config sync) — operator's bot first, `ops/smoke.sh`.
 Every install syncs `--extra documents --extra documents-pdf --extra druzhok-docs` (deps of the bundled microsoft-office and pdf skills; bots have no internet to pip them), and the box needs apt `ghostscript poppler-utils` (PDF compression, `read_file`'s scanned-page hints); `ops/smoke.sh` checks both, and `Voice.product_rules/1` sends scanned pages to `vision_analyze`.
 
@@ -317,7 +332,8 @@ Legacy Yandex VM (`ssh -l igor 10.129.0.19`, Docker-based) is kept only as a fal
 ```bash
 journalctl -u druzhok --since '5 min ago' | grep -i error | tail -20
 sudo druzhok-ctl logs <name> 100
-sudo nft list table inet druzhok      # per-bot egress counters
+sudo nft list table inet druzhok      # per-bot egress counters: tg_per_bot (by uid, host netns), tg_per_veth (by vb<id>, own netns), drops in bot_egress/bot_in/bot_fwd
+sudo ip -n <name> addr; sudo ip netns exec <name> ss -ltn   # an isolated bot's netns
 curl -s -H "Authorization: Bearer <tenant_key>" http://127.0.0.1:4000/v1/chat/completions \
   -d '{"model":"x","messages":[{"role":"user","content":"ping"}],"max_tokens":1}'
 ```

@@ -1,0 +1,144 @@
+defmodule Druzhok.Runtime.HermesBotNetTest do
+  @moduledoc """
+  A private network for each bot (gVisor phase 1) in what hermes is given.
+  Not async: it switches the host backend to `Host.Systemd`.
+  """
+  use ExUnit.Case, async: false
+
+  alias Druzhok.BotNet
+  alias Druzhok.Runtime.Hermes
+
+  @instance %{
+    name: "kot",
+    workspace: "/tmp/druzhok-hermes-test/kot/workspace",
+    telegram_token: "111:ABCDEF",
+    tenant_key: "dk-kot",
+    model: "m",
+    owner_telegram_id: 42,
+    timezone: "UTC",
+    telegram_mode: "webhook",
+    id: 5
+  }
+
+  defp on_systemd(_) do
+    prev = Application.get_env(:druzhok, :host)
+    Application.put_env(:druzhok, :host, Druzhok.Host.Systemd)
+
+    on_exit(fn ->
+      if prev,
+        do: Application.put_env(:druzhok, :host, prev),
+        else: Application.delete_env(:druzhok, :host)
+    end)
+  end
+
+  defp env(inst), do: Hermes.base_env(inst) |> Map.merge(Hermes.env_vars(inst))
+
+  describe "under systemd" do
+    setup :on_systemd
+
+    test "every bot, isolated or not, reaches the proxy on the gateway" do
+      assert Hermes.proxy_url() == "http://10.77.0.1:4000/v1"
+
+      for flag <- [true, false] do
+        env = env(Map.put(@instance, :net_isolated, flag))
+        assert env["OPENAI_BASE_URL"] == "http://10.77.0.1:4000/v1"
+        assert env["OPENROUTER_BASE_URL"] == "http://10.77.0.1:4000/v1"
+        assert env["FIRECRAWL_API_URL"] == "http://10.77.0.1:4000"
+      end
+
+      mnemo = env(Map.merge(@instance, %{net_isolated: true, memory_provider: "mnemosyne"}))
+      assert mnemo["MNEMOSYNE_EMBEDDING_API_URL"] == "http://10.77.0.1:4000/v1"
+    end
+
+    test "an isolated bot gets its address and listens there for the relay" do
+      env = env(Map.put(@instance, :net_isolated, true))
+      assert env["BOT_NET_ADDR"] == "10.78.0.5"
+      assert env["TELEGRAM_WEBHOOK_HOST"] == "10.78.0.5"
+      assert env["TELEGRAM_WEBHOOK_PORT"] == "20005"
+
+      assert env(Map.merge(@instance, %{id: 300, net_isolated: true}))["BOT_NET_ADDR"] == "10.78.1.44"
+    end
+
+    test "a bot in the host netns gets no address and keeps loopback for the webhook" do
+      for inst <- [@instance, Map.put(@instance, :net_isolated, false)] do
+        env = env(inst)
+        refute Map.has_key?(env, "BOT_NET_ADDR")
+        assert env["TELEGRAM_WEBHOOK_HOST"] == "127.0.0.1"
+      end
+    end
+
+    test "an id with no address in the range stays in the host netns" do
+      inst = Map.merge(@instance, %{id: 70_000, net_isolated: true})
+      refute BotNet.isolate?(inst)
+      refute Map.has_key?(env(inst), "BOT_NET_ADDR")
+    end
+
+    test "new bots' config.yaml names the gateway" do
+      yaml = Hermes.build_config_yaml(@instance)
+      refute yaml =~ "127.0.0.1:4000"
+      assert yaml =~ ~s(base_url: "http://10.77.0.1:4000/v1")
+    end
+  end
+
+  describe "under Host.Process (dev)" do
+    test "loopback, and no netns whatever the switch says" do
+      assert Hermes.proxy_url() == "http://127.0.0.1:4000/v1"
+      env = env(Map.put(@instance, :net_isolated, true))
+      refute Map.has_key?(env, "BOT_NET_ADDR")
+      assert env["TELEGRAM_WEBHOOK_HOST"] == "127.0.0.1"
+    end
+
+    @tag :tmp_dir
+    test "sync_config leaves a loopback config.yaml as it is", %{tmp_dir: tmp_dir} do
+      path = Path.join(tmp_dir, "config.yaml")
+      File.write!(path, Hermes.build_config_yaml(@instance))
+      assert :ok = Hermes.sync_config(@instance, tmp_dir)
+      assert File.read!(path) =~ ~s(  base_url: "http://127.0.0.1:4000/v1")
+    end
+  end
+
+  describe "the config.yaml proxy step" do
+    @gw "http://10.77.0.1:4000/v1"
+
+    test "moves model.base_url and tts.openai.base_url off the old loopback address" do
+      old = Hermes.build_config_yaml(@instance)
+      assert old =~ "127.0.0.1:4000"
+
+      new = Hermes.repoint_proxy_urls(old, @gw)
+      assert new =~ ~r/^model:\n(?:  .*\n)*?  base_url: "http:\/\/10\.77\.0\.1:4000\/v1"$/m
+      assert new =~ ~r/^tts:\n(?:  .*\n)*?  openai:\n(?:    .*\n)*?    base_url: "http:\/\/10\.77\.0\.1:4000\/v1"$/m
+      # The other two are rewritten by their own steps on every start.
+      assert String.split(new, "\n") -- String.split(old, "\n") |> length() == 2
+      # A second run changes nothing.
+      assert Hermes.repoint_proxy_urls(new, @gw) == new
+    end
+
+    test "unquoted values and trailing comments are handled; any other value is left" do
+      yaml = """
+      model:
+        default: "m"
+        base_url: http://127.0.0.1:4000/v1  # druzhok
+      tts:
+        provider: openai
+        openai:
+          voice: alloy
+          base_url: "https://api.openai.com/v1"
+      custom_providers:
+        - name: x
+          base_url: "http://127.0.0.1:4000/v1"
+      """
+
+      new = Hermes.repoint_proxy_urls(yaml, @gw)
+      assert new =~ ~s(  base_url: "http://10.77.0.1:4000/v1"  # druzhok\n)
+      assert new =~ ~s(    base_url: "https://api.openai.com/v1"\n)
+      assert new =~ ~s(  base_url: "http://127.0.0.1:4000/v1"\n)
+    end
+
+    test "only base_url at the block's own level, never a deeper one" do
+      yaml = "model:\n  nested:\n    base_url: \"http://127.0.0.1:4000/v1\"\n  default: m\n"
+      assert Hermes.repoint_proxy_urls(yaml, @gw) == yaml
+      assert Hermes.repoint_proxy_urls("tts:\n  provider: openai\n", @gw) == "tts:\n  provider: openai\n"
+      assert Hermes.repoint_proxy_urls("", @gw) == ""
+    end
+  end
+end

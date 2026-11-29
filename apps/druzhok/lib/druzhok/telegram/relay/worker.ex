@@ -274,15 +274,16 @@ defmodule Druzhok.Telegram.Relay.Worker do
 
   defp deliver_row(state, instance, row) do
     port = Webhook.port(instance)
+    {url, check_owner?} = target(instance, port)
 
-    case owner_check().check(instance.name, port) do
+    case if(check_owner?, do: owner_check().check(instance.name, port), else: :ok) do
       :ok ->
         worker = self()
 
         Task.start(fn ->
           result =
             try do
-              post(instance, port, row)
+              post(instance, url, row)
             rescue
               error -> {:error, error}
             catch
@@ -307,20 +308,40 @@ defmodule Druzhok.Telegram.Relay.Worker do
     end
   end
 
-  defp post(instance, port, row) do
+  defp post(instance, url, row) do
     headers = [
       {"content-type", "application/json"},
       {"x-telegram-bot-api-secret-token", instance.telegram_webhook_secret || ""}
     ]
 
-    Finch.build(:post, base_url(port) <> Webhook.path(instance), headers, row.payload)
+    base = Application.get_env(:druzhok, :telegram_relay_base_url) || url
+
+    Finch.build(:post, base <> Webhook.path(instance), headers, row.payload)
     |> Finch.request(Druzhok.LocalFinch, receive_timeout: opt(:timeout_ms))
   end
 
-  defp owner_check, do: Application.get_env(:druzhok, :telegram_listener_owner, ListenerOwner)
+  @doc """
+  Where the bot's PTB server listens, and whether its owner must be checked
+  first, from how the running bot was started (`started_net_isolated`, never
+  the switch, which takes effect only at the next start). A bot in its own
+  netns listens on its own address, which only a process in that netns can
+  bind: no `ListenerOwner` check (the host cannot even see that socket). A
+  bot in the host netns listens on loopback, where any local user could.
+  """
+  def target(instance, port) do
+    case instance do
+      %{started_net_isolated: true} ->
+        case Druzhok.BotNet.addr(instance) do
+          nil -> {"http://127.0.0.1:#{port}", true}
+          addr -> {"http://#{addr}:#{port}", false}
+        end
 
-  defp base_url(port),
-    do: Application.get_env(:druzhok, :telegram_relay_base_url) || "http://127.0.0.1:#{port}"
+      _ ->
+        {"http://127.0.0.1:#{port}", true}
+    end
+  end
+
+  defp owner_check, do: Application.get_env(:druzhok, :telegram_listener_owner, ListenerOwner)
 
   defp handle_response(state, instance, row, {:ok, %Finch.Response{status: status}})
        when status in 200..299 do

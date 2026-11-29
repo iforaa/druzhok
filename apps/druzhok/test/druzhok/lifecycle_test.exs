@@ -191,6 +191,31 @@ defmodule Druzhok.LifecycleTest do
       assert eventually(fn -> HostStub.calls(:start) == [inst.name] end)
     end
 
+    # A private network for each bot: the relay and the docs converter follow
+    # what the running bot was started with, not the switch.
+    test "a start records whether it put the bot in its own netns; a failed one changes nothing", %{root: root} do
+      HostStub.set_net_isolation(true)
+      inst = idle_bot(root, %{sleep_enabled: false, unit: :inactive, net_isolated: true})
+      poke(inst)
+      assert eventually(fn -> reload(inst).started_net_isolated end)
+
+      # The switch alone is stored, and the next start applies it.
+      set(inst, net_isolated: false)
+      refute Druzhok.BotNet.isolate?(reload(inst))
+      assert reload(inst).started_net_isolated
+
+      HostStub.on_start({:error, :boom})
+      BotManager.restart(inst.name)
+      assert eventually(fn -> reload(inst).start_failures > 0 end)
+      assert reload(inst).started_net_isolated
+
+      HostStub.on_start(:ok)
+      HostStub.set_unit(inst.name, :inactive)
+      set(inst, start_failures: 0, start_failed_at: nil)
+      BotManager.restart(inst.name)
+      assert eventually(fn -> not reload(inst).started_net_isolated end)
+    end
+
     test "a request during an activation waits for it to settle", %{root: root} do
       inst = idle_bot(root, %{sleep_enabled: false})
       HostStub.set_unit(inst.name, :activating)

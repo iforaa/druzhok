@@ -206,6 +206,11 @@ defmodule Druzhok.HostStub do
   def set_quotas(state), do: Agent.update(__MODULE__, &Map.put(&1, :quotas_state, state))
 
   @impl true
+  def net_isolation?, do: Agent.get(__MODULE__, &Map.get(&1, :net_isolation, false))
+  @doc "What `net_isolation?/0` answers from now on."
+  def set_net_isolation(on), do: Agent.update(__MODULE__, &Map.put(&1, :net_isolation, on))
+
+  @impl true
   def disk_all, do: Agent.get(__MODULE__, & &1.disk_all)
   @doc "What `disk_all/0` answers from now on: `{:ok, map}`, `:off`, `:unknown` or `{:error, r}`."
   def set_disk_all(result), do: Agent.update(__MODULE__, &%{&1 | disk_all: result})

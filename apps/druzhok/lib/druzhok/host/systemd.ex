@@ -75,6 +75,9 @@ defmodule Druzhok.Host.Systemd do
   end
 
   @impl true
+  def net_isolation?, do: true
+
+  @impl true
   def quotas do
     case ctl(["quotas"]) do
       {out, 0} ->
