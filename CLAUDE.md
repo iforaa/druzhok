@@ -36,6 +36,12 @@ Always use `/my-commit` for committing changes.
   `min_free_disk_mb` refuse creation (operator exempt). Every bot gets `HERMES_CRON_ONESHOT_LATE_S=86400`.
 - **Never set HTTP_PROXY/HTTPS_PROXY for bots** — breaks multipart uploads.
 - **Bot users have no internet**: `ops/nftables-druzhok.nft` allows only the proxy, DNS and Telegram's CIDRs. Anything a bot needs from the web goes through the proxy (search, `/v2/scrape`).
+- **A bot sees only its own dir** (`ops/hermes@.service`, spec `docs/superpowers/specs/2026-11-27-bot-sandbox-visibility-design.md`):
+  under `/data` only `tenants/<name>` and `opt`; `/run`, `/var`, the cgroup tree, `/etc/druzhok`, `/etc/caddy`, `/etc/systemd`,
+  `/usr/local/sbin` are hidden. `ops/smoke.sh` checks it. A process that runs as a bot's uid is visible to that bot, and through
+  `/proc/<pid>/root` so is its filesystem, so it must be one of: inside the unit's sandbox (the unit, `druzhok-ctl exec`);
+  non-dumpable with the uid dropped before it opens anything (`sqlite-copy`); or keeping root as its real uid (`tenant-fs`).
+  A new host path hermes needs goes into the unit as a bind, never by dropping a hiding line.
 - **One Telegram poller per token.** Stop a bot on the old host before starting it elsewhere.
 - Hermes source is the fork `github.com/iforaa/druzhok-hermes` (local clone `hermes-agent/`, remote `origin`; nousresearch is remote `upstream`). Updates go through the `update-hermes` skill.
 - Tenants get hermes's *user* slash tier (`/start /new /stop /voice`, plus `/help /whoami`); the operator

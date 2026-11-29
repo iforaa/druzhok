@@ -1,6 +1,6 @@
 # Bot sandbox: hide the host and the other bots
 
-Date: 2026-11-27. Status: draft, revised after review rounds 1 and 2. Built so far: the backup symlink guard (section 3, first requirement).
+Date: 2026-11-27. Status: done. Canary on igorhermes from 2026-11-27; step 5 (all bots) installed on druzhok-a2 2026-11-29 11:06 UTC, smoke OK on igorhermes and dzharvis_9cc7; step 6 rule in CLAUDE.md.
 
 ## Why
 
