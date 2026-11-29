@@ -6,7 +6,8 @@ defmodule Druzhok.BotSettings do
   A field that `Runtime.Hermes` reads at start (env, `config.yaml`) restarts
   the bot when it changes, but only a running bot: a restart is a start
   request, and a stopped bot stays stopped. Fields read per request or by
-  druzhok itself apply at once.
+  druzhok itself apply at once. A stored-only field (`net_isolated`) is
+  written and nothing else: it reaches the bot at its next start.
   """
 
   require Logger
@@ -23,10 +24,15 @@ defmodule Druzhok.BotSettings do
   # operator's disk limit override, is set on the host right after the save.
   @live ~w(sleep_enabled image_gen_model welcome_message disk_mb)a
 
+  # Stored only: the write is all, no restart, no wake, no settings_seq. The
+  # bot takes it at its next start, which the operator makes when it is idle
+  # (net_isolated: its own netns, Druzhok.BotNet).
+  @stored ~w(net_isolated)a
+
   @secret ~w(telegram_token tenant_key ruoc_api_key telegram_webhook_secret)a
 
   @doc "The fields `update/2` takes."
-  def fields, do: @restart ++ @live
+  def fields, do: @restart ++ @live ++ @stored
 
   @doc """
   The bot's settings and state as `[{field, value}]`, secrets masked.
@@ -41,6 +47,7 @@ defmodule Druzhok.BotSettings do
         telegram_mode: inst.telegram_mode,
         ruoc_account_id: inst.ruoc_account_id,
         started_at: inst.started_at,
+        started_net_isolated: inst.started_net_isolated,
         start_error: inst.start_error
       ]
 

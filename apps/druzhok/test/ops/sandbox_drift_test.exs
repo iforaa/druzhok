@@ -20,9 +20,13 @@ defmodule Druzhok.Ops.SandboxDriftTest do
     {"BindReadOnlyPaths", "/sys/fs/cgroup/system.slice/system-hermes.slice/%n"},
     {"InaccessiblePaths", "-/usr/local/lib/druzhok"}
   ]
+  # NetworkNamespacePath: an isolated bot's unit gets it from the netns.conf
+  # drop-in druzhok-ctl writes, exec only when BOT_NET_ADDR is set
+  # (druzhok_ctl_test.exs checks that branch).
   @exec_only_pairs [
     {"TemporaryFileSystem", "/usr/local/lib/druzhok:ro"},
-    {"BindReadOnlyPaths", "/usr/local/lib/druzhok/panel-save.py"}
+    {"BindReadOnlyPaths", "/usr/local/lib/druzhok/panel-save.py"},
+    {"NetworkNamespacePath", "$NETNS_DIR/$name"}
   ]
 
   # Keys systemd adds up when given again; any other key given twice means the
@@ -93,6 +97,11 @@ defmodule Druzhok.Ops.SandboxDriftTest do
   test "an empty directive counts: exec keeps CapabilityBoundingSet=" do
     assert {"CapabilityBoundingSet", ""} in exec_pairs()
     assert {"CapabilityBoundingSet", ""} in unit_pairs()
+  end
+
+  test "the netns exception is real, and the drop-in gives the unit the same path" do
+    assert {"NetworkNamespacePath", "$NETNS_DIR/$name"} in exec_pairs()
+    assert File.read!(Path.join(@ops, "druzhok-ctl")) =~ ~s("NetworkNamespacePath=$NETNS_DIR/%i")
   end
 
   test "the exceptions are real: panel-save.py is the one helper exec sees" do

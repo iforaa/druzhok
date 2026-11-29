@@ -3,9 +3,10 @@
 
 Installed as /usr/local/bin/soffice (and the libreoffice symlink), ahead of
 /usr/bin on a bot's PATH. Bots run no LibreOffice of their own: each file is
-sent to druzhok's POST /v2/docs/convert (127.0.0.1:4000, or DRUZHOK_PROXY_URL),
-which runs one soffice per job in a sandbox and sends the result back. No key:
-druzhok knows the bot by the uid owning the socket.
+sent to druzhok's POST /v2/docs/convert (on the bots' gateway 10.77.0.1:4000,
+or DRUZHOK_PROXY_URL), which runs one soffice per job in a sandbox and sends
+the result back. No key: druzhok knows the bot by the uid owning the socket,
+or, for a bot in its own netns, by its address.
 
 Takes what the bundled microsoft-office skill (docx/xlsx/powerpoint before
 hermes 0.23) runs:
@@ -28,7 +29,7 @@ import urllib.request
 import uuid
 
 MAX_BYTES = 20 * 1024 * 1024
-DEFAULT_URL = "http://127.0.0.1:4000"
+DEFAULT_URL = "http://10.77.0.1:4000"
 TIMEOUT_S = 600
 
 # Everything else LibreOffice takes (--headless, --calc, --norestore, -env:...)

@@ -9,7 +9,7 @@ defmodule Druzhok.Ops.DruzhokCtlTest do
 
   setup do
     dir = Path.join(System.tmp_dir!(), "ctl-test-#{System.unique_integer([:positive])}")
-    File.mkdir_p!(dir)
+    File.mkdir_p!(Path.join(dir, "netns"))
     on_exit(fn -> File.rm_rf!(dir) end)
     %{dir: dir}
   end
@@ -90,7 +90,7 @@ defmodule Druzhok.Ops.DruzhokCtlTest do
     for {name, body} <- envs, do: File.write!(Path.join(envdir, "#{name}.env"), body)
     members = Path.join(dir, "nftables.d/druzhok.zz-members.nft")
     fun =
-      for f <- ~w(nft_persist nft_persist_locked), into: "" do
+      for f <- ~w(nft_persist members_lock nft_persist_locked), into: "" do
         [body] = Regex.run(~r/^#{f}\(\) \{.*?^\}\n/ms, File.read!(@ctl))
         body
       end
@@ -480,6 +480,362 @@ defmodule Druzhok.Ops.DruzhokCtlTest do
     assert {_, 0, calls} = quota_ctl(dir, ~w(destroy kot), quota_tools: false)
     refute calls =~ "setquota"
     assert calls =~ "userdel bot-kot"
+  end
+
+  # A private network for each bot (gVisor phase 1): the whole script with its
+  # root check off, every path below `dir`, and the network tools stubbed, each
+  # call logged to `calls`. Files in `dir` steer the stubs: `active-<unit>`
+  # (systemctl is-active), `match` (the netns queries answer as netns-up left
+  # them), `pids` (ip netns pids), `netns_list`, `ip_fail` (one ip subcommand
+  # that fails), `apply_fail`.
+  defp net_ctl(dir, args, opts \\ []) do
+    calls = Path.join(dir, "calls")
+    bin = Path.join(dir, "bin")
+    for d <- ~w(envs units nft netns bin), do: File.mkdir_p!(Path.join(dir, d))
+    File.write!(Path.join(dir, "envs/kot.env"), Keyword.get(opts, :env, ~s(TELEGRAM_WEBHOOK_PORT="20005"\nBOT_NET_ADDR="10.78.0.5"\n)))
+    File.write!(Path.join(dir, "nft/druzhok.nft"), "table inet druzhok {}\ndelete table inet druzhok\ntable inet druzhok { rules }\n")
+    File.write!(Path.join(dir, "nft/druzhok.nft.new"), "table inet druzhok {}\ndelete table inet druzhok\ntable inet druzhok { new rules }\n")
+
+    # exec runs systemd-run with `exec`, which needs a file, not a function.
+    for {tool, body} <- [
+          {"systemd-run", ~s(echo "systemd-run $*" >> #{calls})},
+          {"nft-apply-confirm", """
+          echo "nft-apply-confirm $*" >> #{calls}
+          [ "$1" != apply ] || cp "$2" #{dir}/loaded
+          [ ! -f #{dir}/apply_fail ]
+          """}
+        ] do
+      File.write!(Path.join(bin, tool), "#!/usr/bin/env bash\n" <> body <> "\n")
+      File.chmod!(Path.join(bin, tool), 0o755)
+    end
+
+    script =
+      File.read!(@ctl)
+      |> String.replace(~S<[ "$(id -u)" -eq 0 ] || die "must run as root">, "")
+      |> String.replace("TENANTS=/data/tenants", "TENANTS=#{dir}/tenants")
+      |> String.replace("ENVDIR=/etc/druzhok", "ENVDIR=#{dir}/envs")
+      |> String.replace("UNIT_DIR=/etc/systemd/system", "UNIT_DIR=#{dir}/units")
+      |> String.replace("NFT_MEMBERS=/etc/nftables.d/druzhok.zz-members.nft", "NFT_MEMBERS=#{dir}/nft/druzhok.zz-members.nft")
+      |> String.replace("NFT_RULES=/etc/nftables.d/druzhok.nft", "NFT_RULES=#{dir}/nft/druzhok.nft")
+      |> String.replace("NFT_STAGED=/etc/nftables.d/druzhok.nft.new", "NFT_STAGED=#{dir}/nft/druzhok.nft.new")
+      |> String.replace("NFT_APPLY_CONFIRM=/usr/local/sbin/nft-apply-confirm", "NFT_APPLY_CONFIRM=#{bin}/nft-apply-confirm")
+      |> String.replace("NETNS_DIR=/run/netns", "NETNS_DIR=#{dir}/netns")
+
+    uids = Keyword.get(opts, :live_uids, "990, 991, 992")
+    pairs = Keyword.get(opts, :live_pairs, "990 . 20005")
+
+    stubs = """
+    id() { echo 990; }
+    getent() { printf '%s' '#{@passwd}'; }
+    chown() { :; }
+    useradd() { :; }
+    install() { mkdir -p "${@: -1}"; }
+    pkill() { echo "pkill $*" >> #{calls}; }
+    pgrep() { return 1; }
+    userdel() { echo "userdel $*" >> #{calls}; }
+    sysctl() { echo "sysctl $*" >> #{calls}; }
+    systemctl() {
+      echo "systemctl $*" >> #{calls}
+      if [ "$1" = is-active ]; then [ -f "#{dir}/active-$3" ]; fi
+    }
+    nft() {
+      echo "nft $*" >> #{calls}
+      case "$1" in
+        -f) cat "$2" > #{dir}/loaded ;;
+        list)
+          echo "table inet druzhok {"; echo "  set $5 {"
+          case "$5" in
+            bot_uids) [ -z "#{uids}" ] || printf '    elements = { %s }\\n' "#{uids}" ;;
+            bot_webhook) [ -z "#{pairs}" ] || printf '    elements = { %s }\\n' "#{pairs}" ;;
+          esac
+          echo "  }"; echo "}" ;;
+      esac
+    }
+    ip() {
+      local q="$*"
+      case "$q" in
+        "netns pids kot") cat #{dir}/pids 2>/dev/null; return 0 ;;
+        "netns list") cat #{dir}/netns_list 2>/dev/null; return 0 ;;
+        "-n other -4 -o addr show") echo "2: eth0    inet 10.78.0.5/32 scope global eth0"; return 0 ;;
+      esac
+      if [ -f #{dir}/match ]; then
+        case "$q" in
+          "-n kot -4 -o addr show dev eth0") echo "2: eth0    inet 10.78.0.5/32 scope global eth0"; return 0 ;;
+          "-n kot route show") printf '10.77.0.1 dev eth0 scope link \\ndefault via 10.77.0.1 dev eth0 \\n'; return 0 ;;
+          "-n kot route show default") echo "default via 10.77.0.1 dev eth0 "; return 0 ;;
+          "-n kot -o link show lo") echo "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536"; return 0 ;;
+          "netns exec kot sysctl -n net.ipv6.conf.all.disable_ipv6") echo 1; return 0 ;;
+          "-o link show dev vb5 up") echo "7: vb5@if2: <BROADCAST,UP,LOWER_UP> mtu 1500"; return 0 ;;
+          "route show 10.78.0.5/32") echo "10.78.0.5 dev vb5 scope link src 10.77.0.1 "; return 0 ;;
+        esac
+      fi
+      case "$q" in
+        *" show"*|*" show "*) return 1 ;;
+      esac
+      echo "ip $q" >> #{calls}
+      if [ -f #{dir}/ip_fail ] && [ "$q" = "$(cat #{dir}/ip_fail)" ]; then return 1; fi
+      return 0
+    }
+    """
+
+    stdin = Path.join(dir, "stdin")
+    File.write!(stdin, Keyword.get(opts, :stdin, ""))
+
+    {out, code} =
+      System.cmd("bash", ["-c", stubs <> "{\n" <> script <> "\n} < " <> stdin, "druzhok-ctl" | args],
+        stderr_to_stdout: true,
+        env: [{"PATH", "#{bin}:#{System.get_env("PATH")}"}]
+      )
+
+    log = if File.exists?(calls), do: File.read!(calls) |> String.split("\n", trim: true), else: []
+    {out, code, log}
+  end
+
+  defp index_of(log, line), do: Enum.find_index(log, &(&1 == line))
+
+  describe "nft-reload" do
+    test "loads the table and every bot's members as one file in one nft -f", %{dir: dir} do
+      assert {out, 0, log} = net_ctl(dir, ~w(nft-reload))
+      assert out =~ "3 bot uid(s), 1 webhook pair(s)"
+      assert [_] = Enum.filter(log, &String.starts_with?(&1, "nft -f "))
+      refute Enum.any?(log, &(&1 =~ ~r/^nft (add|delete) /))
+
+      loaded = File.read!(Path.join(dir, "loaded"))
+      assert loaded =~ "table inet druzhok { rules }"
+      assert loaded =~ "add element inet druzhok bot_uids { 990,991,992 }"
+      assert loaded =~ "add element inet druzhok bot_webhook { 990 . 20005 }"
+      # The table first, then what goes in its sets.
+      assert :binary.match(loaded, "{ rules }") < :binary.match(loaded, "add element")
+      # The combined file is gone, the saved members stay for the include.
+      assert File.ls!(Path.join(dir, "nft")) |> Enum.reject(&String.starts_with?(&1, ".druzhok-members")) |> Enum.sort() ==
+               ["druzhok.nft", "druzhok.nft.new", "druzhok.zz-members.nft"]
+    end
+
+    test "fails loudly when the live sets come out short", %{dir: dir} do
+      assert {out, 1, _} = net_ctl(dir, ~w(nft-reload), live_uids: "990, 991")
+      assert out =~ "bot_uids holds 2 uid(s) for 3 bot user(s)"
+      assert {out, 1, _} = net_ctl(dir, ~w(nft-reload), live_uids: "")
+      assert out =~ "check egress now"
+      assert {_, 1, _} = net_ctl(dir, ~w(nft-reload), live_pairs: "")
+    end
+
+    test "with the timer: the staged rules and the members go to nft-apply-confirm", %{dir: dir} do
+      assert {_, 0, log} = net_ctl(dir, ~w(nft-reload --confirm-timer))
+      assert [apply] = Enum.filter(log, &String.starts_with?(&1, "nft-apply-confirm "))
+
+      assert apply =~
+               ~r{^nft-apply-confirm apply \S+/\.druzhok-reload\.\w+ #{dir}/nft/druzhok\.nft --save #{dir}/nft/druzhok\.nft\.new --members /usr/local/sbin/druzhok-ctl nft-members$}
+
+      loaded = File.read!(Path.join(dir, "loaded"))
+      assert loaded =~ "{ new rules }"
+      assert loaded =~ "add element inet druzhok bot_uids { 990,991,992 }"
+      refute Enum.any?(log, &String.starts_with?(&1, "nft -f"))
+    end
+
+    test "with the timer, short sets roll back at once", %{dir: dir} do
+      assert {_, 1, log} = net_ctl(dir, ~w(nft-reload --confirm-timer), live_uids: "990")
+      assert "nft-apply-confirm rollback inet druzhok" in log
+    end
+
+    test "a failed load is an error; anything but --confirm-timer is refused", %{dir: dir} do
+      File.write!(Path.join(dir, "apply_fail"), "")
+      assert {out, 1, _} = net_ctl(dir, ~w(nft-reload --confirm-timer))
+      assert out =~ "did not load"
+      assert {out, 1, _} = net_ctl(dir, ~w(nft-reload /tmp/evil.nft))
+      assert out =~ "usage: druzhok-ctl nft-reload"
+      assert {_, 1, _} = net_ctl(dir, ~w(nft-reload --confirm-timer x))
+    end
+
+    test "nft-members saves the members and prints them", %{dir: dir} do
+      assert {out, 0, _} = net_ctl(dir, ~w(nft-members))
+      assert out =~ "add element inet druzhok bot_uids { 990,991,992 }"
+    end
+  end
+
+  describe "netns-up" do
+    @contract [
+      "ip netns add kot",
+      "ip netns exec kot sysctl -q -w net.ipv6.conf.all.disable_ipv6=1 net.ipv6.conf.default.disable_ipv6=1",
+      "ip link add vb5 type veth peer name eth0 netns kot",
+      "ip link set vb5 up",
+      "ip -n kot link set lo up",
+      "ip -n kot addr add 10.78.0.5/32 dev eth0",
+      "ip -n kot link set eth0 up",
+      "ip -n kot route add 10.77.0.1 dev eth0 scope link",
+      "ip -n kot route add default via 10.77.0.1 dev eth0",
+      "ip route replace 10.78.0.5/32 dev vb5 src 10.77.0.1"
+    ]
+
+    test "builds the netns, the veth, the addresses and the routes of the contract", %{dir: dir} do
+      assert {_, 0, log} = net_ctl(dir, ~w(netns-up kot))
+      assert Enum.filter(log, &String.starts_with?(&1, "ip ")) == @contract
+      assert "sysctl -q -w net.ipv6.conf.vb5.disable_ipv6=1" in log
+    end
+
+    test "the address follows the id: 10.78.<id div 256>.<id rem 256>, veth vb<id>", %{dir: dir} do
+      assert {_, 0, log} = net_ctl(dir, ~w(netns-up kot), env: ~s(BOT_NET_ADDR="10.78.1.44"\n))
+      assert "ip link add vb300 type veth peer name eth0 netns kot" in log
+      assert "ip route replace 10.78.1.44/32 dev vb300 src 10.77.0.1" in log
+    end
+
+    test "a netns that already matches is left alone", %{dir: dir} do
+      File.write!(Path.join(dir, "netns/kot"), "")
+      File.write!(Path.join(dir, "match"), "")
+      assert {_, 0, log} = net_ctl(dir, ~w(netns-up kot))
+      assert Enum.filter(log, &String.starts_with?(&1, "ip ")) == []
+    end
+
+    test "a netns that does not match is rebuilt, but never with processes in it", %{dir: dir} do
+      File.write!(Path.join(dir, "netns/kot"), "")
+      assert {_, 0, log} = net_ctl(dir, ~w(netns-up kot))
+      assert ["ip netns delete kot" | @contract] = Enum.filter(log, &String.starts_with?(&1, "ip "))
+
+      File.write!(Path.join(dir, "pids"), "4242\n")
+      File.rm!(Path.join(dir, "calls"))
+      assert {out, 1, log} = net_ctl(dir, ~w(netns-up kot))
+      assert out =~ "processes run in it (4242"
+      assert Enum.filter(log, &String.starts_with?(&1, "ip ")) == []
+    end
+
+    test "refuses no address, one outside 10.78/16, and one another netns has", %{dir: dir} do
+      assert {out, 1, _} = net_ctl(dir, ~w(netns-up kot), env: ~s(TELEGRAM_WEBHOOK_PORT="20005"\n))
+      assert out =~ "no BOT_NET_ADDR"
+
+      for bad <- ~w(10.79.0.5 10.78.0.0 10.78.255.255 10.78.256.1 10.78.01.5 10.78.0.5.1 192.168.0.1) do
+        assert {out, 1, log} = net_ctl(dir, ~w(netns-up kot), env: ~s(BOT_NET_ADDR="#{bad}"\n))
+        assert out =~ "outside 10.78.0.0/16", bad
+        assert Enum.filter(log, &String.starts_with?(&1, "ip ")) == []
+      end
+
+      File.write!(Path.join(dir, "netns_list"), "other (id: 3)\nkot\n")
+      File.rm_rf!(Path.join(dir, "calls"))
+      assert {out, 1, log} = net_ctl(dir, ~w(netns-up kot))
+      assert out =~ "in use by netns other"
+      assert Enum.filter(log, &String.starts_with?(&1, "ip ")) == []
+    end
+
+    test "a step that fails takes the half-made netns away", %{dir: dir} do
+      File.write!(Path.join(dir, "ip_fail"), "-n kot addr add 10.78.0.5/32 dev eth0")
+      assert {out, 1, log} = net_ctl(dir, ~w(netns-up kot))
+      assert out =~ "could not set up netns kot"
+      assert Enum.take(log, -2) == ["ip netns delete kot", "ip link delete vb5"]
+    end
+  end
+
+  describe "netns-down" do
+    test "deletes the netns; nothing there is fine; refuses while processes run in it", %{dir: dir} do
+      assert {_, 0, []} = net_ctl(dir, ~w(netns-down kot))
+
+      File.write!(Path.join(dir, "netns/kot"), "")
+      assert {_, 0, ["ip netns delete kot"]} = net_ctl(dir, ~w(netns-down kot))
+
+      File.rm!(Path.join(dir, "calls"))
+      File.write!(Path.join(dir, "pids"), "77\n")
+      assert {out, 1, []} = net_ctl(dir, ~w(netns-down kot))
+      assert out =~ "processes still run in netns kot"
+    end
+  end
+
+  describe "the netns drop-in" do
+    defp dropin(dir), do: Path.join(dir, "units/hermes@kot.service.d/netns.conf")
+
+    test "an isolated bot's start writes it once and starts the unit with it", %{dir: dir} do
+      assert {_, 0, log} = net_ctl(dir, ~w(start kot))
+
+      assert File.read!(dropin(dir)) ==
+               "[Unit]\nRequires=bot-netns@%i.service\nAfter=bot-netns@%i.service\n" <>
+                 "[Service]\nNetworkNamespacePath=#{dir}/netns/%i\n"
+
+      assert index_of(log, "systemctl daemon-reload") < index_of(log, "systemctl start hermes@kot.service")
+      refute Enum.any?(log, &(&1 =~ "bot-netns"))
+
+      File.rm!(Path.join(dir, "calls"))
+      assert {_, 0, log} = net_ctl(dir, ~w(restart kot))
+      refute "systemctl daemon-reload" in log
+      assert "systemctl restart hermes@kot.service" in log
+    end
+
+    test "a bot back in the host netns loses it, and its netns goes once the unit is down", %{dir: dir} do
+      host_env = ~s(TELEGRAM_WEBHOOK_PORT="20005"\n)
+      net_ctl(dir, ~w(start kot))
+      File.rm!(Path.join(dir, "calls"))
+      File.write!(Path.join(dir, "active-bot-netns@kot.service"), "")
+
+      assert {_, 0, log} = net_ctl(dir, ~w(start kot), env: host_env)
+      refute File.exists?(dropin(dir))
+      stop = index_of(log, "systemctl stop bot-netns@kot.service")
+      assert index_of(log, "systemctl daemon-reload") < stop
+      assert stop < index_of(log, "systemctl start hermes@kot.service")
+    end
+
+    test "a restart out of the netns stops the unit, then the netns, then starts", %{dir: dir} do
+      File.write!(Path.join(dir, "netns/kot"), "")
+      File.write!(Path.join(dir, "active-hermes@kot.service"), "")
+      File.write!(Path.join(dir, "active-bot-netns@kot.service"), "")
+
+      assert {_, 0, log} = net_ctl(dir, ~w(restart kot), env: ~s(OTHER="x"\n))
+      down = index_of(log, "systemctl stop hermes@kot.service")
+      netns = index_of(log, "systemctl stop bot-netns@kot.service")
+      up = index_of(log, "systemctl start hermes@kot.service")
+      assert down < netns and netns < up
+      refute "systemctl restart hermes@kot.service" in log
+    end
+
+    # create runs before every start, while the unit may still run in its netns.
+    test "a host-netns bot's start or create never stops bot-netns@ under a running unit", %{dir: dir} do
+      File.write!(Path.join(dir, "active-hermes@kot.service"), "")
+      File.write!(Path.join(dir, "active-bot-netns@kot.service"), "")
+
+      assert {_, 0, log} = net_ctl(dir, ~w(start kot), env: ~s(OTHER="x"\n))
+      refute "systemctl stop bot-netns@kot.service" in log
+
+      assert {out, 0, log} = net_ctl(dir, ~w(create kot), env: ~s(OTHER="x"\n), stdin: ~s(OTHER="x"\n))
+      refute "systemctl stop bot-netns@kot.service" in log, out
+      refute File.exists?(dropin(dir))
+
+      # Once the unit is down, create lets the netns go.
+      File.rm!(Path.join(dir, "active-hermes@kot.service"))
+      File.rm!(Path.join(dir, "calls"))
+      assert {_, 0, log} = net_ctl(dir, ~w(create kot), stdin: ~s(OTHER="x"\n))
+      assert "systemctl stop bot-netns@kot.service" in log
+    end
+  end
+
+  describe "exec" do
+    defp run_line(log), do: Enum.find(log, &String.starts_with?(&1, "systemd-run "))
+
+    test "an isolated bot's job joins its netns, brought up first", %{dir: dir} do
+      assert {_, 0, log} = net_ctl(dir, ~w(exec kot /bin/true))
+      assert index_of(log, "systemctl start bot-netns@kot.service") < Enum.find_index(log, &String.starts_with?(&1, "systemd-run "))
+      assert run_line(log) =~ " -p NetworkNamespacePath=#{dir}/netns/kot -- /bin/true"
+    end
+
+    test "a host-netns bot's job stays in the host netns", %{dir: dir} do
+      assert {_, 0, log} = net_ctl(dir, ~w(exec kot /bin/true), env: ~s(OTHER="x"\n))
+      refute run_line(log) =~ "NetworkNamespacePath"
+      refute Enum.any?(log, &(&1 =~ "bot-netns"))
+    end
+
+    test "every job reads the bots' resolver file", %{dir: dir} do
+      for env <- [~s(BOT_NET_ADDR="10.78.0.5"\n), ~s(OTHER="x"\n)] do
+        {_, 0, log} = net_ctl(dir, ~w(exec kot /bin/true), env: env)
+        assert run_line(log) =~ " -p BindReadOnlyPaths=/usr/local/share/bot-net/resolv.conf:/run/systemd/resolve/stub-resolv.conf "
+        File.rm!(Path.join(dir, "calls"))
+      end
+    end
+  end
+
+  test "destroy removes the drop-in and the netns only after the bot's processes are killed", %{dir: dir} do
+    File.write!(Path.join(dir, "active-bot-netns@kot.service"), "")
+    net_ctl(dir, ~w(start kot))
+    File.rm!(Path.join(dir, "calls"))
+
+    assert {_, 0, log} = net_ctl(dir, ~w(destroy kot))
+    kill = index_of(log, "pkill -KILL -U bot-kot")
+    netns = index_of(log, "systemctl stop bot-netns@kot.service")
+    assert index_of(log, "systemctl stop hermes@kot.service") < kill
+    assert kill < netns
+    refute File.exists?(dropin(dir))
   end
 
   # create rewrites the env file from stdin: never the way to set a limit.

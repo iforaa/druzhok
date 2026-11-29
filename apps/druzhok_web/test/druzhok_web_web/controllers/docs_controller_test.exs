@@ -248,6 +248,64 @@ defmodule DruzhokWebWeb.DocsControllerTest do
     end
   end
 
+  describe "a bot in its own netns" do
+    # Its socket is in its netns, not in the host's tables: the address it
+    # comes from names it, and only a bot started that way.
+    setup do
+      import Ecto.Query, only: [from: 2]
+      id = 1000 + rem(System.unique_integer([:positive]), 60_000)
+      Druzhok.Repo.delete_all(from(i in Druzhok.Instance, where: i.id == ^id))
+
+      inst =
+        Druzhok.Repo.insert!(%Druzhok.Instance{
+          id: id,
+          name: "netbot#{id}",
+          model: "m",
+          workspace: "/tmp/netbot#{id}/workspace",
+          started_net_isolated: true
+        })
+
+      prev_host = Application.get_env(:druzhok, :host)
+      Application.put_env(:druzhok, :host, Druzhok.Host.Systemd)
+      # PeerUid must not be asked: no table to read.
+      Application.put_env(:druzhok, :peer_uid_tables, ["/nonexistent/tcp"])
+
+      on_exit(fn ->
+        Application.put_env(:druzhok, :host, prev_host)
+        Application.delete_env(:druzhok, :peer_uid_tables)
+        Druzhok.Repo.delete_all(from(i in Druzhok.Instance, where: i.id == ^id))
+      end)
+
+      %{net_bot: inst}
+    end
+
+    defp from_addr(address) do
+      build_conn()
+      |> Plug.Test.put_peer_data(%{address: address, port: 41_000, ssl_cert: nil})
+      |> Plug.Test.put_sock_data(%{address: {10, 77, 0, 1}, port: 4000})
+    end
+
+    defp tuple(addr), do: addr |> String.split(".") |> Enum.map(&String.to_integer/1) |> List.to_tuple()
+
+    test "its address names it", %{net_bot: bot} do
+      ok = from_addr(tuple(Druzhok.BotNet.addr(bot))) |> convert(form(%{"to" => "pdf"}))
+      assert ok.status == 200
+      assert_received {:job, _, "input.docx", "pdf", nil}
+    end
+
+    test "not started in its netns, or no bot at that address: refused", %{net_bot: bot} do
+      addr = tuple(Druzhok.BotNet.addr(bot))
+      bot |> Ecto.Changeset.change(started_net_isolated: false, net_isolated: true) |> Druzhok.Repo.update!()
+
+      for address <- [addr, {10, 78, 255, 254}, {10, 78, 0, 0}] do
+        refused = from_addr(address) |> convert(form(%{"to" => "pdf"}))
+        assert refused.status == 403, inspect(address)
+      end
+
+      refute_received {:job, _, _, _, _}
+    end
+  end
+
   describe "refusals before a job" do
     test "bad or missing fields are 400", %{conn: conn, instance: inst, root: root} do
       for body <- [

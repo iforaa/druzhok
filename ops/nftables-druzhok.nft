@@ -1,13 +1,28 @@
 #!/usr/sbin/nft -f
-# Egress policy for bot users. druzhok-ctl adds each bot's uid to @bot_uids.
+# Network policy for bots. Load it only through `druzhok-ctl nft-reload`: the
+# sets' members are not in this file (druzhok-ctl adds them live and saves them
+# to /etc/nftables.d/druzhok.zz-members.nft), and loading this file alone
+# empties @bot_uids, which is open egress for every bot in the host netns.
 #
 # A bot may reach exactly three things: the druzhok proxy (LLM, search, page
-# fetch — everything metered), the local DNS stub, and Telegram. Everything
-# else is dropped and counted, so the model's terminal cannot curl the web
-# around the proxy and a prompt-injected exfiltration has nowhere to go. Page reading happens
+# fetch — everything metered), DNS, and Telegram. Everything else is dropped
+# and counted, so the model's terminal cannot curl the web around the proxy
+# and a prompt-injected exfiltration has nowhere to go. Page reading happens
 # in druzhok itself (docs/superpowers/specs/2026-09-05-web-fetch-service-design.md),
 # whose user is not in the set.
 #
+# Two kinds of bot, one policy. A bot in the host netns is matched by its uid
+# on output (chain bot_egress). An isolated bot (its own netns, one veth vb<id>
+# to the host, address 10.78.x.y) never reaches the output hook: its packets
+# come in on vb* and are judged on input (bot_in) and forward (bot_fwd). Both
+# reach druzhok and DNS on the bots' gateway 10.77.0.1 (dummy druzhok0).
+#
+# The first two lines make a reload one atomic transaction (as
+# nftables-host-input.nft): no moment with the old table gone and the new one
+# missing, and NAT lives in this table too, so it is all or nothing.
+table inet druzhok {}
+delete table inet druzhok
+
 # Telegram's published ranges (https://core.telegram.org/resources/cidr.txt);
 # long polling and file downloads both go to api.telegram.org inside them.
 table inet druzhok {
@@ -16,14 +31,18 @@ table inet druzhok {
   # Webhook relay: { bot uid . its webhook port (20000 + id) }, added by
   # druzhok-ctl from the bot's env file. Only the owner may answer druzhok from
   # that port (docs/superpowers/specs/2026-10-20-telegram-webhook-relay-design.md).
+  # Bots in the host netns only: an isolated bot listens on its own address,
+  # which no other process on the host can bind.
   set bot_webhook { type uid . inet_service; }
 
-  # systemd-resolved's stub listeners (/etc/resolv.conf -> 127.0.0.53). The
+  # DNS a bot may ask: systemd-resolved's stub listeners on loopback, and its
+  # extra one on the bots' gateway (/etc/systemd/resolved.conf.d/bot-net.conf),
+  # which is the nameserver in the resolv.conf bots get (ops/bot-net). The
   # upstream lookup is made by the systemd-resolve user, which is not a bot
   # uid. Port 53 to anywhere else would be an open tunnel out of the box.
   set resolvers4 {
     type ipv4_addr
-    elements = { 127.0.0.53, 127.0.0.54 }
+    elements = { 127.0.0.53, 127.0.0.54, 10.77.0.1 }
   }
 
   set telegram4 {
@@ -52,12 +71,13 @@ table inet druzhok {
   }
 
   chain bot_egress {
-    # Druzhok proxy
+    # Druzhok proxy, on loopback and on the bots' gateway
     ip daddr 127.0.0.1 tcp dport 4000 accept
+    ip daddr 10.77.0.1 tcp dport 4000 accept
     # Webhook relay: replies from a bot's own PTB listener to druzhok. Reply
     # direction only, so a bot cannot pick its source port to get out.
     ip daddr 127.0.0.1 meta skuid . tcp sport @bot_webhook ct direction reply accept
-    # DNS, local stub only
+    # DNS, local stubs only
     ip daddr @resolvers4 udp dport 53 accept
     ip daddr @resolvers4 tcp dport 53 accept
     # Telegram, counted per uid
@@ -65,5 +85,44 @@ table inet druzhok {
     ip6 daddr @telegram6 tcp dport 443 meter tg6_per_bot { meta skuid counter } accept
     # everything else: cloud metadata, other local services, the open web
     counter drop
+  }
+
+  # What isolated bots send to the host itself. An accept here ends only this
+  # chain: host_input (its own table) still judges the packet, and allows the
+  # same two things from vb*. Anything not from a bot's veth leaves untouched.
+  chain bot_in {
+    type filter hook input priority filter - 10; policy accept;
+    iifname != "vb*" accept
+    ct state established,related accept
+    # The source must be the address routed to the veth it came in on: a bot
+    # cannot pass for another one (Druzhok.BotNet.instance_for_addr).
+    fib saddr . iif oif missing drop
+    ip daddr 10.77.0.1 tcp dport 4000 accept
+    ip daddr 10.77.0.1 udp dport 53 accept
+    ip daddr 10.77.0.1 tcp dport 53 accept
+    # sshd, caddy, the host's LAN address, everything else on the host
+    counter drop
+  }
+
+  # What isolated bots send through the host: Telegram only. The host forwards
+  # nothing else (net.ipv4.ip_forward is on for the bots alone), so traffic
+  # that touches no veth passes.
+  chain bot_fwd {
+    type filter hook forward priority filter; policy accept;
+    ct state established,related accept
+    iifname != "vb*" oifname != "vb*" accept
+    iifname "vb*" fib saddr . iif oif missing drop
+    # Telegram, counted per bot (its veth)
+    iifname "vb*" ip daddr @telegram4 tcp dport 443 meter tg_per_veth { iifname counter } accept
+    # other bots, the LAN, 169.254.169.254, the open web, and new connections
+    # from outside to a bot
+    counter drop
+  }
+
+  # A bot's address is its identity on this host only: what leaves for
+  # Telegram leaves from the host's address.
+  chain bot_nat {
+    type nat hook postrouting priority srcnat; policy accept;
+    ip saddr 10.78.0.0/16 masquerade
   }
 }

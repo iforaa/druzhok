@@ -57,11 +57,100 @@ defmodule Druzhok.Ops.NftablesTest do
     assert File.read!(@ruleset) =~ "set bot_webhook { type uid . inet_service; }"
   end
 
-  test "the resolver set holds loopback addresses only" do
+  # resolved's stubs on loopback, and its extra one on the bots' gateway.
+  test "the resolver set holds loopback addresses and the bots' gateway only" do
     assert [_ | _] = resolvers = set_elements("resolvers4")
+    assert "10.77.0.1" in resolvers
 
     for addr <- resolvers do
-      assert addr =~ ~r/^127\.\d+\.\d+\.\d+$/, "#{addr} is not a loopback resolver"
+      assert addr =~ ~r/^127\.\d+\.\d+\.\d+$/ or addr == "10.77.0.1",
+             "#{addr} is not a local resolver"
     end
+  end
+
+  test "a bot in the host netns reaches the proxy on loopback and on the gateway" do
+    for rule <- ["ip daddr 127.0.0.1 tcp dport 4000 accept", "ip daddr 10.77.0.1 tcp dport 4000 accept"] do
+      assert rule in bot_rules()
+    end
+  end
+
+  # gVisor phase 1: bots in their own netns, judged on input and forward.
+
+  # A chain's lines: its hook line first, comments and blanks dropped.
+  defp chain(name) do
+    [_, body] = Regex.run(~r/^  chain #{name} \{\n(.*?)^  \}/ms, File.read!(@ruleset))
+
+    body
+    |> String.split("\n")
+    |> Enum.map(&String.trim/1)
+    |> Enum.reject(&(&1 == "" or String.starts_with?(&1, "#")))
+  end
+
+  defp accepts(rules), do: Enum.filter(rules, &(&1 =~ ~r/\baccept$/))
+
+  test "the table is deleted and recreated in one transaction, NAT included" do
+    text = File.read!(@ruleset)
+    statements =
+      text
+      |> String.split("\n")
+      |> Enum.reject(&(String.trim(&1) == "" or String.starts_with?(String.trim(&1), "#")))
+
+    assert ["table inet druzhok {}", "delete table inet druzhok", "table inet druzhok {" | _] = statements
+    # No other table: the NAT chain lives in this one, so a load is all or nothing.
+    assert Regex.scan(~r/^table\s+(\S+\s+\S+)/m, text, capture: :all_but_first) |> Enum.uniq() == [["inet druzhok"]]
+    refute text =~ ~r/^\s*flush\b/m
+    # The members are added live, never written here.
+    refute text =~ ~r/^\s*add element/m
+    refute text =~ ~r/set bot_uids \{[^}]*elements/
+  end
+
+  test "bot_in leaves anything not from a bot's veth alone, then lets bots reach the gateway only" do
+    assert [hook, first | rest] = chain("bot_in")
+    assert hook == "type filter hook input priority filter - 10; policy accept;"
+    assert first == ~s(iifname != "vb*" accept)
+    assert List.last(rest) == "counter drop"
+
+    for rule <- accepts(rest), rule != "ct state established,related accept" do
+      assert rule =~ ~r/^ip daddr 10\.77\.0\.1 (tcp|udp) dport (4000|53) accept$/, "bot_in accepts: #{rule}"
+    end
+
+    assert Enum.sort(accepts(rest)) ==
+             Enum.sort([
+               "ct state established,related accept",
+               "ip daddr 10.77.0.1 tcp dport 4000 accept",
+               "ip daddr 10.77.0.1 udp dport 53 accept",
+               "ip daddr 10.77.0.1 tcp dport 53 accept"
+             ])
+
+    # Anti-spoof, after the pass-through: a drop before it would hit sshd.
+    assert "fib saddr . iif oif missing drop" in rest
+  end
+
+  test "bot_fwd passes traffic that touches no veth and lets bots out to Telegram 443 only" do
+    assert [hook, est, pass | rest] = chain("bot_fwd")
+    assert hook == "type filter hook forward priority filter; policy accept;"
+    assert est == "ct state established,related accept"
+    assert pass == ~s(iifname != "vb*" oifname != "vb*" accept)
+    assert List.last(rest) == "counter drop"
+
+    assert [tg] = accepts(rest)
+    assert tg =~ ~r/^iifname "vb\*" ip daddr @telegram4 tcp dport 443 .*accept$/
+  end
+
+  test "what bots send out leaves from the host's address" do
+    assert [hook, "ip saddr 10.78.0.0/16 masquerade"] = chain("bot_nat")
+    assert hook == "type nat hook postrouting priority srcnat; policy accept;"
+  end
+
+  # Loading the file alone empties the sets: only druzhok-ctl nft-reload loads it.
+  test "bootstrap loads the table only through druzhok-ctl nft-reload" do
+    bootstrap = File.read!(Path.expand("../../../../ops/bootstrap.sh", __DIR__))
+    assert bootstrap =~ "/usr/local/sbin/druzhok-ctl nft-reload\n"
+    refute bootstrap =~ ~r/nft -f \/etc\/nftables\.d\/druzhok\.nft/
+    refute bootstrap =~ "nft delete table inet druzhok"
+    # Forwarding goes on only once bot_fwd is there.
+    {reload, _} = :binary.match(bootstrap, "druzhok-ctl nft-reload\n")
+    {fwd, _} = :binary.match(bootstrap, "sysctl -q -p /etc/sysctl.d/60-bot-net.conf")
+    assert reload < fwd
   end
 end

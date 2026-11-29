@@ -3,14 +3,16 @@ defmodule Druzhok.Telegram.Webhook do
   Per-bot Telegram delivery mode (docs/superpowers/specs/2026-10-20-telegram-webhook-relay-design.md).
 
   A bot in `"polling"` mode long-polls `getUpdates` itself. A bot in
-  `"webhook"` mode runs hermes's PTB webhook server on `127.0.0.1:<port>`,
+  `"webhook"` mode runs hermes's PTB webhook server on `127.0.0.1:<port>`
+  (on its own address, `Druzhok.BotNet`, when it runs in its own netns),
   registers `public_url/1` with Telegram on every connect, and receives its
   updates from `Druzhok.Telegram.Relay` out of the `telegram_updates` queue.
 
   Every bot gets a port (`20000 + id`), polling ones too: `druzhok-ctl` turns
   it into the nftables `uid . port` element, so only the bot's own uid can
   answer druzhok from that port, and `Druzhok.Telegram.ListenerOwner` checks
-  the listener's uid before the relay sends anything to it.
+  the listener's uid before the relay sends anything to it. Both are for bots
+  in the host netns; one in its own netns has its address to itself.
 
   The relay pause is a column, not process state, so a one-off
   `ops/druzhok-run.sh` BEAM can pause and resume the relay that runs inside

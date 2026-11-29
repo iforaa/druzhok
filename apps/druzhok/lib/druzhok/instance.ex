@@ -45,6 +45,9 @@ defmodule Druzhok.Instance do
     field(:failed_seq, :integer, default: 0)
     field(:started_at, :utc_datetime)
     field(:started_mode, :string)
+    # A private network for each bot (Druzhok.BotNet): what the running bot
+    # was started with. The switch itself, net_isolated, is below.
+    field(:started_net_isolated, :boolean, default: false)
     field(:woke_at, :utc_datetime)
     field(:start_error, :string)
     field(:start_failed_at, :utc_datetime_usec)
@@ -92,6 +95,8 @@ defmodule Druzhok.Instance do
     field(:disk_files, :integer)
     field(:disk_file_limit, :integer)
     field(:disk_checked_at, :utc_datetime)
+    # Its own netns at the next start (Druzhok.BotNet; `ops/druzhok set`, stored only).
+    field(:net_isolated, :boolean, default: false)
     # Not stored: what setting `disk_mb` on the host answered in
     # `BotSettings.update/3` (`:ok`, `:no_user`, `:unknown`), for the CLI to say.
     field(:disk_limit_result, :any, virtual: true)
@@ -153,9 +158,10 @@ defmodule Druzhok.Instance do
       :sleep_enabled,
       :display_name,
       :soul_preset,
-      :disk_mb
+      :disk_mb,
+      :net_isolated
     ])
-    |> validate_required([:name, :model, :workspace])
+    |> validate_required([:name, :model, :workspace, :net_isolated])
     |> validate_number(:disk_mb, greater_than: 0)
     |> validate_inclusion(:memory_provider, @memory_providers)
     |> validate_inclusion(:soul_preset, Druzhok.Runtime.Hermes.Voice.soul_presets())

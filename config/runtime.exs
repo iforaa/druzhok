@@ -41,8 +41,11 @@ if config_env() == :prod do
   config :druzhok_web, DruzhokWebWeb.Endpoint,
     url: [host: host, port: 443, scheme: "https"],
     http: [
-      # Loopback only: Caddy terminates TLS and proxies in; bots reach the
-      # LLM proxy at 127.0.0.1:4000. Override with PHX_BIND_ALL=1 if needed.
+      # Caddy terminates TLS and proxies in. ops/druzhok.service sets
+      # PHX_BIND_ALL=1: bots reach the proxy on the bots' gateway 10.77.0.1,
+      # and in their own netns nothing else (Druzhok.BotNet); host_input and
+      # the cloud security group keep 4000 closed from outside. Without it,
+      # loopback only.
       ip: (if System.get_env("PHX_BIND_ALL") == "1", do: {0, 0, 0, 0}, else: {127, 0, 0, 1}),
       port: port,
       # A `Connection: close` client (python urllib, which Mnemosyne uses) lost

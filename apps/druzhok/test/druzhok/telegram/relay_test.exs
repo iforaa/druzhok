@@ -356,6 +356,46 @@ defmodule Druzhok.Telegram.RelayTest do
     assert Inbox.pending_count(inst.id) == 1
   end
 
+  # A private network for each bot: what the running bot was started with
+  # decides, never the switch, which takes effect only at the next start.
+  describe "a bot in its own netns" do
+    alias Druzhok.Telegram.Relay.Worker
+
+    test "is posted to on its own address with no owner check; the switch alone changes nothing" do
+      assert Worker.target(%{id: 5, started_net_isolated: true}, 20005) == {"http://10.78.0.5:20005", false}
+      assert Worker.target(%{id: 300, started_net_isolated: true}, 20300) == {"http://10.78.1.44:20300", false}
+
+      for inst <- [%{id: 5, net_isolated: true, started_net_isolated: false}, %{id: 5, net_isolated: true}, %{id: 5}] do
+        assert Worker.target(inst, 20005) == {"http://127.0.0.1:20005", true}, inspect(inst)
+      end
+
+      # Started isolated, but no address for its id: loopback and the check.
+      assert Worker.target(%{id: 70_000, started_net_isolated: true}, 0) == {"http://127.0.0.1:0", true}
+    end
+
+    test "started isolated: delivered without asking ListenerOwner", %{bypass: bypass, inst: inst, seen: seen} do
+      Application.put_env(:druzhok, :telegram_listener_owner, WrongOwner)
+      inst |> Ecto.Changeset.change(started_net_isolated: true) |> Repo.update!()
+      ptb(bypass, inst, seen)
+      enqueue(inst, [1])
+      Relay.notify(inst.id)
+
+      assert eventually(fn -> seen(seen) == [1] end)
+      assert Webhook.paused(reload(inst)) == nil
+    end
+
+    test "switched on but not restarted: still checked like any host-netns bot", %{bypass: bypass, inst: inst, seen: seen} do
+      Application.put_env(:druzhok, :telegram_listener_owner, WrongOwner)
+      inst |> Ecto.Changeset.change(net_isolated: true) |> Repo.update!()
+      ptb(bypass, inst, seen)
+      enqueue(inst, [1])
+      Relay.notify(inst.id)
+
+      assert eventually(fn -> match?({"wrong_owner", _}, Webhook.paused(reload(inst))) end)
+      assert seen(seen) == []
+    end
+  end
+
   test "the boot task starts a worker for every webhook bot", %{
     bypass: bypass,
     inst: inst,

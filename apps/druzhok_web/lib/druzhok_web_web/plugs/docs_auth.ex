@@ -4,8 +4,10 @@ defmodule DruzhokWebWeb.Plugs.DocsAuth do
   keeps `OPENAI_API_KEY` out of it, and the key must not land in a tenant
   file), so the bot is the one whose Linux user owns the client socket
   (`Druzhok.PeerUid`): only `bot-<name>` users pass, anyone else (Caddy for
-  public traffic, druzhok, root) gets 403. `Authorization: Bearer
-  <tenant_key>` identifies a bot as well.
+  public traffic, druzhok, root) gets 403. A bot in its own netns
+  (`Druzhok.BotNet`) is not in the host's socket tables: it is the bot whose
+  address the connection comes from, which only its netns can send from.
+  `Authorization: Bearer <tenant_key>` identifies a bot as well.
 
   Under `Druzhok.Host.Process` (dev, tests) there are no bot users: the
   header `x-druzhok-docs-bot: <name>` names the bot, and only when
@@ -49,8 +51,18 @@ defmodule DruzhokWebWeb.Plugs.DocsAuth do
 
   defp socket_owner(conn) do
     peer = get_peer_data(conn)
-    sock = get_sock_data(conn)
-    Druzhok.PeerUid.bot_name({peer.address, peer.port}, {sock.address, sock.port})
+
+    case Druzhok.BotNet.id_of(peer.address) do
+      {:ok, _} ->
+        case Druzhok.BotNet.instance_for_addr(peer.address) do
+          %Instance{name: name} -> name
+          nil -> nil
+        end
+
+      :error ->
+        sock = get_sock_data(conn)
+        Druzhok.PeerUid.bot_name({peer.address, peer.port}, {sock.address, sock.port})
+    end
   end
 
   defp dev_bot(conn) do

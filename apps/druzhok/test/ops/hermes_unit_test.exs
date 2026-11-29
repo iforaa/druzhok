@@ -51,10 +51,50 @@ defmodule Druzhok.Ops.HermesUnitTest do
   end
 
   # With /run empty, READY=1 and the watchdog need the notify socket, and DNS
-  # the stub file /etc/resolv.conf links to.
-  test "the notify socket and the resolver file are bound back" do
-    assert "BindReadOnlyPaths=/run/systemd/notify /run/systemd/resolve/stub-resolv.conf" in
+  # the file /etc/resolv.conf links to: the bots' own, naming the gateway, which
+  # bots in their own netns and in the host's both reach.
+  test "the notify socket and the bots' resolver file are bound" do
+    assert "BindReadOnlyPaths=/run/systemd/notify /usr/local/share/bot-net/resolv.conf:/run/systemd/resolve/stub-resolv.conf" in
              directives("hermes@.service")
+
+    resolv = File.read!(Path.join(@ops, "bot-net/resolv.conf"))
+    assert resolv =~ ~r/^nameserver 10\.77\.0\.1$/m
+    assert [_] = Regex.scan(~r/^nameserver /m, resolv)
+    # The source path shows in the bot's mountinfo.
+    refute "/usr/local/share/bot-net/resolv.conf" =~ "druzhok"
+  end
+
+  # The unit gets its netns from druzhok-ctl's drop-in, never the template.
+  test "the template joins no netns of its own" do
+    refute Enum.any?(directives("hermes@.service"), &String.starts_with?(&1, "NetworkNamespacePath="))
+    refute Enum.any?(directives("hermes@.service"), &String.starts_with?(&1, "PrivateNetwork="))
+  end
+
+  test "bot-netns@ is a oneshot that stays up and runs netns-up and netns-down" do
+    lines = directives("bot-netns@.service")
+
+    for line <- [
+          "Type=oneshot",
+          "RemainAfterExit=yes",
+          "ExecStart=/usr/local/sbin/druzhok-ctl netns-up %i",
+          "ExecStop=/usr/local/sbin/druzhok-ctl netns-down %i"
+        ] do
+      assert line in lines
+    end
+  end
+
+  test "the gateway is a dummy with 10.77.0.1, the rest of the bots' range unreachable" do
+    assert "Kind=dummy" in directives("systemd-network/50-druzhok0.netdev")
+    network = directives("systemd-network/50-druzhok0.network")
+    assert "Address=10.77.0.1/32" in network
+    assert "Destination=10.78.0.0/16" in network
+    assert "Type=unreachable" in network
+    assert "DNSStubListenerExtra=10.77.0.1" in directives("bot-net/resolved-bot-net.conf")
+    assert directives("sysctl/60-bot-net.conf") == ["net.ipv4.ip_forward = 1"]
+  end
+
+  test "druzhok listens beyond loopback, for the bots' gateway" do
+    assert Enum.any?(directives("druzhok.service"), &(&1 =~ ~r/^Environment=.*\bPHX_BIND_ALL=1\b/))
   end
 
   # On systemd 255 ProtectControlGroups=yes wins over a tmpfs at the same path.

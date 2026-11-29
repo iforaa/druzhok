@@ -239,6 +239,34 @@ defmodule Druzhok.BotSettingsTest do
       assert reload(running).start_seq == 0
     end
 
+    # Stored only: the operator restarts each bot when it is idle (gVisor
+    # phase 1 rollout), so the switch itself must never restart or wake one.
+    test "net_isolated is written and nothing else: no restart, no wake, no settings_seq" do
+      for attrs <- [%{active: true}, %{active: true, sleeping: true}, %{active: false}],
+          opts <- [[], [restart: :when_quiet]] do
+        inst = relay_instance(attrs)
+
+        assert {:ok, row, false} = BotSettings.update(inst.name, %{"net_isolated" => "true"}, opts)
+        assert row.net_isolated
+        after_ = reload(inst)
+        assert after_.net_isolated
+        assert after_.start_seq == inst.start_seq
+        assert after_.settings_seq == inst.settings_seq
+        assert after_.active == inst.active
+        assert after_.sleeping == inst.sleeping
+        refute after_.started_net_isolated
+
+        assert {:ok, _, false} = BotSettings.update(inst.name, %{net_isolated: false}, opts)
+        refute reload(inst).net_isolated
+      end
+    end
+
+    test "net_isolated cannot be blanked" do
+      inst = relay_instance(%{active: true})
+      assert {:error, %Ecto.Changeset{}} = BotSettings.update(inst.name, %{"net_isolated" => ""})
+      refute reload(inst).net_isolated
+    end
+
     test "strings are parsed by field type, blank is nil" do
       inst = relay_instance(%{trigger_name: "x", owner_telegram_id: 1})
 

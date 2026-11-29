@@ -1,0 +1,20 @@
+[Match]
+Name=druzhok0
+
+[Network]
+Address=10.77.0.1/32
+# Nothing waits for it: no carrier is fine, the address is what matters.
+ConfigureWithoutCarrier=yes
+LinkLocalAddressing=no
+IPv6AcceptRA=no
+
+[Link]
+RequiredForOnline=no
+
+# Each running bot has its own /32 through its veth (druzhok-ctl netns-up).
+# The rest of the bots' range is unreachable: a packet for a bot whose netns
+# is not up (after a reboot, a failed start) fails at once instead of leaving
+# by the default route.
+[Route]
+Destination=10.78.0.0/16
+Type=unreachable
