@@ -89,6 +89,10 @@ Always use `/my-commit` for committing changes.
   tenant mount is `share=shared`). Hermes gets `HERMES_ALLOW_WAL_ON_SANDBOX_FS=1` (fork 0.23.1-7) and `agent.agent_cache.memory_high_mb: 520`
   (its cgroup tree is empty inside). Stored only: restart when idle; rollback = `runtime=native`. What runs reads `started_runtime`.
   Known leaks kept: host disk size in `df`, the panel URL. `ops/smoke.sh` checks a gvisor bot from inside.
+  New bots: `NEW_BOT_ISOLATION=gvisor` in druzhok.env (`Druzhok.NewBotIsolation`, unset = native, dev/test; any other value
+  stops the boot) makes `BotManager.create` give the row `net_isolated`, the newest `/data/opt/root-<date>` and `gvisor` after
+  root-check passes; with no image or a failed check creation is refused before ruoc (no account, no invite spent), the operator
+  is told (hourly at most), never a native bot.
 - **A bot sees only its own dir** (`ops/hermes@.service`, spec `docs/superpowers/specs/2026-11-27-bot-sandbox-visibility-design.md`):
   under `/data` only `tenants/<name>` and `opt`; `/run`, `/var`, the cgroup tree, `/etc/druzhok`, `/etc/caddy`, `/etc/systemd`,
   `/usr/local/sbin` are hidden. `ops/smoke.sh` checks it. A process that runs as a bot's uid is visible to that bot, and through

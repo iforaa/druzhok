@@ -954,6 +954,8 @@ defmodule Druzhok.ManagerBot do
           {:error, :name_taken} -> Onboarding.name_taken_message()
           # Druzhok.Ruoc logged "ruoc partner quota reached" for the operator.
           {:error, :ruoc_quota} -> Onboarding.ruoc_quota_message()
+          # Druzhok.NewBotIsolation told the operator; nothing was spent.
+          {:error, :isolation_unavailable} -> Onboarding.unavailable_message()
           {:error, reason} -> "Ошибка создания бота: #{inspect(reason)}\nПопробуйте ещё раз."
         end
 

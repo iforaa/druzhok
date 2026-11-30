@@ -20,12 +20,17 @@ defmodule Druzhok.BotManager do
   the insert, so a second create of the name waits, then sees `:name_taken`
   and never calls ruoc (whose 409 + key reissue would revoke the first one's
   key).
+
+  The new row gets its isolation from `Druzhok.NewBotIsolation.attrs/0`, asked
+  before ruoc: `{:error, :isolation_unavailable}` when prod wants isolation and
+  the host cannot give it (no row, no account, no invite spent).
   """
   def create(name, opts) do
     :global.trans({{:bot_create, name}, self()}, fn ->
       with :ok <- name_free(name),
+           {:ok, isolation} <- Druzhok.NewBotIsolation.attrs(),
            {:ok, opts} <- provision_ruoc(name, Map.new(opts)) do
-        do_create(name, opts)
+        do_create(name, Map.put(opts, :isolation, isolation))
       end
     end)
   end
@@ -124,7 +129,8 @@ defmodule Druzhok.BotManager do
       image_gen_enabled: true,
       website_hosting_enabled: true,
       active: false
-    })
+    }
+    |> Map.merge(opts[:isolation] || %{}))
     |> Repo.insert()
   end
 
