@@ -54,7 +54,7 @@ defmodule DruzhokWebWeb.PanelPageController do
 
     "default-src 'none'; script-src 'self' https://telegram.org; " <>
       "style-src 'self' 'unsafe-inline'; img-src 'self' blob:; connect-src 'self' #{origin}; " <>
-      "media-src https://dl.oldey.dev; " <>
+      "media-src #{Application.get_env(:druzhok, :audio_sample_origin, "https://dl.oldey.dev")}; " <>
       "frame-ancestors https://web.telegram.org; base-uri 'none'; form-action 'none'"
   end
 

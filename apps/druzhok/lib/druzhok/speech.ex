@@ -29,11 +29,9 @@ defmodule Druzhok.Speech do
       {:ok, models} ->
         speech = Ruoc.speech_models(models)
 
+        # Else the first speech entry that has a voice to speak in.
         Enum.find_value(candidates, fn {m, v} -> listed(speech, m, v) end) ||
-          case speech do
-            [first | _] -> with_voice(first, nil)
-            [] -> :none
-          end
+          Enum.find_value(speech, &with_voice(&1, nil)) || :none
 
       _ ->
         case Enum.find(candidates, fn {m, v} -> present?(m) and present?(v) end) do

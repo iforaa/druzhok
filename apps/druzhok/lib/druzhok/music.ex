@@ -32,12 +32,15 @@ defmodule Druzhok.Music do
   @max_description 2000
   @caption_chars 60
   @awaiting_ttl_s 30 * 60
-  @submit_stale_s 2 * 60
+  # Well past a submit's worst case (75 s per read, plus the pool wait).
+  @submit_stale_s 5 * 60
   @pending_cap_s 100 * 60
   @per_day 10
   # wav and flac run about 10 MB a minute: past 4 min Telegram's 50 MB is near.
   @lossless_cap_s 240
   @telegram_max_bytes 50 * 1024 * 1024
+
+  @unknown "неизвестно, возможно списано"
 
   def per_day, do: @per_day
 
@@ -431,16 +434,29 @@ defmodule Druzhok.Music do
               set: [status: "pending", gateway_job_id: gateway_id, updated_at: now()]
             )
 
-          if n == 1,
-            do: Logger.info("[music] #{inst.name} job #{id}: submitted as #{gateway_id}"),
-            else: Logger.error("[music] #{inst.name} job #{id}: gateway job #{gateway_id} started, row no longer submitting")
+          # A row failed as «возможно списано» meanwhile (a submit slower than the
+          # stale cutoff) is followed after all: the song is paid for.
+          {late, _} =
+            if n == 1,
+              do: {0, nil},
+              else:
+                Repo.update_all(
+                  from(j in Job, where: j.id == ^id and j.status == "failed" and is_nil(j.gateway_job_id) and j.error == ^@unknown),
+                  set: [status: "pending", gateway_job_id: gateway_id, error: nil, finished_at: nil, updated_at: now()]
+                )
+
+          cond do
+            n == 1 -> Logger.info("[music] #{inst.name} job #{id}: submitted as #{gateway_id}")
+            late == 1 -> Logger.warning("[music] #{inst.name} job #{id}: late submit #{gateway_id}, followed after all")
+            true -> Logger.error("[music] #{inst.name} job #{id}: gateway job #{gateway_id} started, row no longer submitting")
+          end
 
         {:status, 409, _headers, _body} ->
           fail(job, inst, "цена изменилась, попросите бота ещё раз", :not_started)
 
         {:status, 502, _headers, body} = refused ->
           case Audio.error_of(body) do
-            {"upstream_error", _} -> fail(job, inst, "неизвестно, возможно списано", :unknown)
+            {"upstream_error", _} -> fail(job, inst, @unknown, :unknown)
             _ -> refused_before_start(job, inst, refused)
           end
 
@@ -453,7 +469,7 @@ defmodule Druzhok.Music do
         {:error, reason} ->
           if Audio.sent?(reason) do
             Logger.error("[music] #{inst.name} job #{id}: submit outcome unknown: #{inspect(reason) |> String.slice(0, 200)}")
-            fail(job, inst, "неизвестно, возможно списано", :unknown)
+            fail(job, inst, @unknown, :unknown)
           else
             fail(job, inst, "сервис музыки не ответил", :not_started)
           end
@@ -515,7 +531,7 @@ defmodule Druzhok.Music do
     |> Enum.each(fn job ->
       case Repo.get(Instance, job.instance_id) do
         nil -> :ok
-        inst -> fail(job, inst, "неизвестно, возможно списано", :unknown)
+        inst -> fail(job, inst, @unknown, :unknown)
       end
     end)
   end
@@ -531,8 +547,12 @@ defmodule Druzhok.Music do
             why = if st["error"] == "content policy violation", do: "сервис отказался делать песню по этому описанию", else: "сервис не смог её сделать"
             fail(job, inst, why, :ended)
 
-          _other ->
+          {:ok, _running} ->
             if overdue?(job), do: fail(job, inst, "не дождалась ответа сервиса", :ended), else: :ok
+
+          # The status could not be read: the job may have completed and been charged.
+          _unread ->
+            if overdue?(job), do: fail(job, inst, @unknown, :unknown), else: :ok
         end
 
       _ ->
@@ -551,7 +571,7 @@ defmodule Druzhok.Music do
 
       other ->
         Logger.warning("[music] #{inst.name} job #{job.id}: download failed: #{inspect(other) |> String.slice(0, 200)}")
-        if overdue?(job), do: fail(job, inst, "песня готова, но файл не скачался", :ended), else: :ok
+        if overdue?(job), do: fail(job, inst, "песня готова, но файл не скачался", :charged), else: :ok
     end
   end
 
@@ -583,10 +603,26 @@ defmodule Druzhok.Music do
 
       {:error, why} ->
         Logger.warning("[music] #{inst.name} job #{job.id}: Telegram refused the file: #{inspect(why) |> String.slice(0, 200)}")
-        tell(inst, "Песня «#{job.caption}» готова, но Telegram не принял файл. Номер для поддержки: music-#{job.id}.")
-        mark(job, "failed", "Telegram не принял файл")
+
+        # A timeout, a 429 or a 5xx: the file is still at the gateway, the next pass tries again.
+        if transient?(why) and not overdue?(job) do
+          :ok
+        else
+          tell(inst, "Песня «#{job.caption}» готова, но Telegram не принял файл. Номер для поддержки: music-#{job.id}.")
+          mark(job, "failed", "Telegram не принял файл")
+        end
     end
   end
+
+  defp transient?(body) when is_binary(body) do
+    case Jason.decode(body) do
+      {:ok, %{"error_code" => code}} when is_integer(code) -> code == 429 or code >= 500
+      _ -> true
+    end
+  end
+
+  defp transient?(%{"error_code" => code}) when is_integer(code), do: code == 429 or code >= 500
+  defp transient?(_transport), do: true
 
   defp content_type("mp3", _), do: "audio/mpeg"
   defp content_type("m4a", _), do: "audio/mp4"
@@ -596,7 +632,8 @@ defmodule Druzhok.Music do
 
   # The row ends as failed and the owner hears why: `:not_started` (nothing
   # was charged), `:unknown` (the submit may have gone through), `:ended` (the
-  # gateway's job failed: it charges nothing for that).
+  # gateway's job failed: it charges nothing for that), `:charged` (it completed:
+  # paid, but not delivered).
   defp fail(job, inst, why, kind) do
     if mark(job, "failed", why) do
       text =
@@ -604,6 +641,7 @@ defmodule Druzhok.Music do
           :not_started -> "Песня «#{job.caption}» не началась: #{why}. Денег не списано."
           :unknown -> "Песня «#{job.caption}»: неизвестно, началась ли она, возможно, деньги списаны. Номер для поддержки: music-#{job.id}."
           :ended -> "Песня «#{job.caption}» не получилась: #{why}. Денег не списано."
+          :charged -> "Песня «#{job.caption}»: #{why}, а оплата прошла. Номер для поддержки: music-#{job.id}."
         end
 
       tell(inst, text)

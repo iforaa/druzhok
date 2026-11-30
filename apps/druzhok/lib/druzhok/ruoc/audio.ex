@@ -73,6 +73,10 @@ defmodule Druzhok.Ruoc.Audio do
       when reason in [:econnrefused, :nxdomain, :ehostunreach, :enetunreach],
       do: false
 
+  # Finch's "no free connection in the pool" (Client rescues it) and a gone
+  # pool are raised before a byte is written.
+  def sent?(%RuntimeError{}), do: false
+  def sent?({:noproc, _}), do: false
   def sent?(_reason), do: true
 
   @doc """

@@ -39,6 +39,12 @@ defmodule Druzhok.SpeechTest do
       assert {:ok, %{model: "ruoc-tts-fast", voice: "alice"}} = pair(%{})
     end
 
+    test "a voiceless first entry is skipped for one that has a voice" do
+      voiceless = %{"id" => "mute", "operation" => "speech"}
+      assert {:ok, %{model: "ruoc-tts-fast", voice: "alice"}} = pair(%{}, {:ok, [voiceless | @models]})
+      assert :none == pair(%{}, {:ok, [voiceless]})
+    end
+
     test "no speech model listed: none" do
       assert :none == pair(%{}, {:ok, RuocStub.audio_models() |> Enum.filter(&(&1["operation"] == "music"))})
     end

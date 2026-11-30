@@ -59,10 +59,15 @@ defmodule Druzhok.MusicTest do
       method = List.last(conn.path_info)
       Agent.update(calls, &[{method, raw} | &1])
 
-      if Agent.get(fail, &MapSet.member?(&1, method)) do
-        Plug.Conn.resp(conn, 400, ~s({"ok":false,"description":"Bad Request"}))
-      else
-        Plug.Conn.resp(conn, 200, ~s({"ok":true,"result":{"message_id":1}}))
+      cond do
+        Agent.get(fail, &MapSet.member?(&1, method)) ->
+          Plug.Conn.resp(conn, 400, ~s({"ok":false,"error_code":400,"description":"Bad Request"}))
+
+        Agent.get(fail, &MapSet.member?(&1, method <> ":500")) ->
+          Plug.Conn.resp(conn, 502, ~s({"ok":false,"error_code":502,"description":"Bad Gateway"}))
+
+        true ->
+          Plug.Conn.resp(conn, 200, ~s({"ok":true,"result":{"message_id":1}}))
       end
     end)
 
@@ -256,8 +261,13 @@ defmodule Druzhok.MusicTest do
       assert length(submits(stub)) == 1
     end
 
-    test "a submitting row with no gateway id after 2 min is failed as unknown", %{inst: inst, job: job, tg: tg} do
-      old = DateTime.add(DateTime.utc_now(), -3 * 60, :second)
+    test "a submitting row with no gateway id after 5 min is failed as unknown", %{inst: inst, job: job, tg: tg} do
+      recent = DateTime.add(DateTime.utc_now(), -3 * 60, :second)
+      Repo.update_all(from(j in Job, where: j.id == ^job.id), set: [status: "submitting", submitted_at: recent])
+      Music.sweep()
+      assert Repo.get!(Job, job.id).status == "submitting"
+
+      old = DateTime.add(DateTime.utc_now(), -6 * 60, :second)
       Repo.update_all(from(j in Job, where: j.id == ^job.id), set: [status: "submitting", submitted_at: old])
       Music.sweep()
       assert Repo.get!(Job, job.id).status == "failed"
@@ -324,6 +334,41 @@ defmodule Druzhok.MusicTest do
       assert Repo.get!(Job, job.id).status == "failed"
       assert tg_calls(tg, "sendAudio") == []
       assert List.last(messages(tg))["text"] =~ "50 МБ"
+    end
+
+    test "a submit that comes back after the row was failed as unknown is followed after all", %{inst: inst, stub: stub} do
+      job = pending(inst, status: "failed", gateway_job_id: nil, error: "неизвестно, возможно списано")
+      Repo.update_all(from(j in Job, where: j.id == ^job.id), set: [status: "submitting"])
+      # As if the stale sweep failed it while the submit was still out.
+      Bypass.stub(stub.bypass, "POST", "/v1/audio", fn conn ->
+        Repo.update_all(from(j in Job, where: j.id == ^job.id), set: [status: "failed", error: "неизвестно, возможно списано"])
+        RuocStub.reply(conn, 200, %{"id" => "job-late"})
+      end)
+
+      Music.submit(job.id)
+      assert %{status: "pending", gateway_job_id: "job-late", error: nil} = Repo.get!(Job, job.id)
+    end
+
+    test "completed but never downloaded: the owner hears it was paid", %{inst: inst, stub: stub, tg: tg} do
+      AudioStub.set(stub, :content, %{"job-9" => {502, "down"}})
+      job = pending(inst)
+      Music.sweep()
+      assert Repo.get!(Job, job.id).status == "pending"
+
+      Repo.update_all(from(j in Job, where: j.id == ^job.id), set: [submitted_at: DateTime.add(DateTime.utc_now(), -101 * 60, :second)])
+      Music.sweep()
+      assert Repo.get!(Job, job.id).status == "failed"
+      assert List.last(messages(tg))["text"] =~ "оплата прошла"
+    end
+
+    test "a transient Telegram failure is retried on the next pass", %{inst: inst, tg: tg} do
+      Agent.update(tg.fail, &MapSet.put(&1, "sendAudio:500"))
+      job = pending(inst)
+      Music.sweep()
+      assert Repo.get!(Job, job.id).status == "pending"
+      Agent.update(tg.fail, fn _ -> MapSet.new() end)
+      Music.sweep()
+      assert Repo.get!(Job, job.id).status == "done"
     end
 
     test "Telegram refuses the file: a plain message, row failed", %{inst: inst, tg: tg} do

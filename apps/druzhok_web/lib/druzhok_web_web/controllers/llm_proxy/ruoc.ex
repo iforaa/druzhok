@@ -685,6 +685,8 @@ defmodule DruzhokWebWeb.LlmProxy.Ruoc do
   a submit says `x-should-retry: false`, so hermes's client does not retry it.
   Before any submit a plan's refusal is answered as transcription's is.
   """
+  @speech_max_chars 8_000
+
   def speech(conn, instance) do
     started_at = System.monotonic_time(:millisecond)
     params = conn.body_params
@@ -693,6 +695,10 @@ defmodule DruzhokWebWeb.LlmProxy.Ruoc do
     cond do
       not is_binary(input) or String.trim(input) == "" ->
         json_error(conn, 400, "input is required", "invalid_request_error")
+
+      # hermes cuts at 4096 for its OpenAI provider; this bounds a call's cost and time.
+      String.length(input) > @speech_max_chars ->
+        json_error(conn, 400, "input is longer than #{@speech_max_chars} characters", "invalid_request_error")
 
       true ->
         catalog = Ruoc.audio_models()
@@ -714,7 +720,7 @@ defmodule DruzhokWebWeb.LlmProxy.Ruoc do
                   chars = pieces |> Enum.map(&Speech.chars(&1.req["text"])) |> Enum.sum()
                   ids = Enum.map_join(pieces, ",", & &1.job)
                   usage = %{prompt_tokens: chars, completion_tokens: 0}
-                  meter(instance, "tts", hd(pieces).req["model"], usage, started_at, nil, nil, ids, input)
+                  meter(instance, "tts", hd(pieces).req["model"], usage, started_at, nil, nil, ids, String.slice(input, 0, 500))
 
                   conn
                   |> put_resp_header(@request_id_header, ids)

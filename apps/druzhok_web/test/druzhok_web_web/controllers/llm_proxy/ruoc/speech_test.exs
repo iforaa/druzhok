@@ -227,6 +227,14 @@ defmodule DruzhokWebWeb.LlmProxy.Ruoc.SpeechTest do
     assert length(submits(stub)) == 1
   end
 
+  test "400 over 8000 characters, and the usage preview is cut at 500", %{conn: conn, stub: stub, instance: instance} do
+    assert speak(conn, Map.put(@body, "input", String.duplicate("а", 8001))).status == 400
+    assert submits(stub) == []
+    assert speak(build_conn() |> authed(instance), Map.put(@body, "input", String.duplicate("б", 3000))).status == 200
+    assert [log] = usage_logs(instance)
+    assert String.length(log.prompt_preview) == 500
+  end
+
   test "400 without input", %{conn: conn, stub: stub} do
     assert json_response(speak(conn, Map.delete(@body, "input")), 400)["error"]["message"] == "input is required"
     assert submits(stub) == []
