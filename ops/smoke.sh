@@ -385,7 +385,8 @@ true'
   res=$(druzhok-ctl exec "$name" /bin/bash -c "$gprobe" || true)
   echo "$res"
   gf() { printf '%s\n' "$res" | sed -n "s/^$1://p"; }
-  gf kernel | grep -q gvisor || { echo "uname -r is not gVisor's: $(gf kernel)"; exit 1; }
+  # gVisor reports its own fixed release (seen as 4.19.0-gvisor and plain 4.4.0): it must not be the host's.
+  [ -n "$(gf kernel)" ] && [ "$(gf kernel)" != "$(uname -r)" ] || { echo "uname -r is the host's: $(gf kernel)"; exit 1; }
   [ "$(gf host)" = bot ] || { echo "hostname is $(gf host), not bot"; exit 1; }
   host_cpu=$(grep -m1 '^model name' /proc/cpuinfo | cut -d: -f2- | sed 's/^ *//')
   [ -z "$host_cpu" ] || [ "$(gf cpu)" != "$host_cpu" ] || { echo "the host's CPU model shows: $host_cpu"; exit 1; }
