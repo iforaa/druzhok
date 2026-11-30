@@ -199,7 +199,8 @@ echo "$conv" | grep -q "TEXT:Проверка конвертера Дружок"
 probe='
 echo "tenants:$(ls -A /data/tenants 2>&1 | tr "\n" " ")"
 for p in /data/druzhok-app /data/home-ubuntu /etc/druzhok /etc/systemd/system /etc/nftables.d /var/log /run/systemd/units /usr/local/lib/druzhok/tenant-fs; do
-  ls "$p" >/dev/null 2>&1 && echo "visible:$p"
+  # An empty dir belongs to the root image (a gvisor bundle has no tmpfs over /var): nothing shown.
+  [ -n "$(ls -A "$p" 2>/dev/null)" ] && echo "visible:$p"
 done
 echo "sbin:$(ls -A /usr/local/sbin 2>/dev/null | wc -l)"
 getent hosts api.telegram.org >/dev/null && echo dns:ok
