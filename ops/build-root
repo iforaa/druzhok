@@ -1,0 +1,198 @@
+#!/usr/bin/env bash
+# build-root — the bots' minimal root image (gVisor phase 2). Run as root.
+#
+#   build-root            debootstrap noble into /data/opt/root-<YYYYMMDD> (today, UTC),
+#                         add the allowlisted packages, fix it up, check it
+#   build-root --prune    remove the images no bot names (root_image,
+#                         started_root_image) and no process runs on; the
+#                         newest image is always kept
+#
+# A bot runs on an image when its row's root_image names the date
+# (`ops/druzhok set <bot> root_image=<YYYYMMDD>`, then a restart when idle);
+# druzhok-ctl's root.conf binds the bot's passwd/group, the soffice shim and
+# /usr/local/lib/bot-tools onto the mount points made here. The image is a
+# plain read-only tree, shared by every bot on that date: never write into it
+# after the build, and build a new date for a change.
+set -euo pipefail
+
+OPT=/data/opt
+# Where an image is built: root-only and outside /data/opt, which every bot has
+# bound (recursively) while the build has /proc mounted in it. On /data, so the
+# finished image moves into /data/opt with a rename.
+BUILD_ROOT_DIR=/data/.bot-root-build
+SUITE=noble
+DRUZHOK_ENV=/etc/druzhok/druzhok.env
+# Only these, with their dependencies, on top of debootstrap's minbase. No
+# python3 (hermes and the shim use the hermes venv), no LibreOffice (the host's
+# converter), no build tools, nftables, systemd, sudo, curl or wget.
+PACKAGES=(bash coreutils findutils grep sed gawk procps ca-certificates tzdata git sqlite3
+  ffmpeg ghostscript poppler-utils fonts-liberation fonts-dejavu-core
+  fonts-crosextra-carlito fonts-crosextra-caladea fontconfig)
+# What must never be in an image, whatever pulled it in.
+FORBIDDEN=(usr/bin/python3 usr/bin/soffice usr/lib/libreoffice usr/bin/sudo usr/bin/curl
+  usr/bin/wget usr/sbin/nft bin/systemctl usr/bin/systemctl usr/bin/gcc usr/bin/make)
+# The paths druzhok-ctl and the base unit mount onto. systemd makes a missing
+# target inside the image, which every bot shares, so each must be here.
+MOUNT_POINTS=(data run var tmp proc sys dev usr/local/sbin usr/local/bin/soffice
+  usr/local/bin/libreoffice usr/local/lib/bot-tools etc/passwd etc/group)
+
+die() { echo "build-root: $*" >&2; exit 1; }
+
+[ "$(id -u)" -eq 0 ] || die "must run as root"
+
+# The archive the host itself uses, for the same mirror and the same pockets.
+mirror() {
+  local m
+  m=$(sed -n 's/^URIs:[[:space:]]*\([^ ]*\).*/\1/p' /etc/apt/sources.list.d/ubuntu.sources 2>/dev/null | head -n 1 || true)
+  echo "${BUILD_ROOT_MIRROR:-${m:-http://archive.ubuntu.com/ubuntu}}"
+}
+
+in_root() { chroot "$build" /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root LC_ALL=C.UTF-8 "$@"; }
+
+unmount_build() {
+  local m
+  for m in proc dev/pts; do
+    if mountpoint -q "$build/$m" 2>/dev/null; then umount "$build/$m"; fi
+  done
+}
+
+cleanup() {
+  unmount_build || true
+  # Never across a mount: a /proc left mounted would be walked otherwise.
+  if [ -n "${build:-}" ] && [ -d "$build" ]; then rm -rf --one-file-system -- "$build"; fi
+}
+
+build_image() {
+  local date image mirror_url
+  date=$(date -u +%Y%m%d)
+  image="$OPT/root-$date"
+  build="$BUILD_ROOT_DIR/root-$date"
+  [ ! -e "$image" ] || die "$image exists: an image is never rebuilt in place (build tomorrow, or remove it if no bot uses it)"
+  command -v debootstrap >/dev/null || die "debootstrap missing: apt-get install debootstrap"
+  mirror_url=$(mirror)
+  install -d -m 0700 -o root -g root "$BUILD_ROOT_DIR"
+  # A build that died earlier the same day.
+  if [ -e "$build" ]; then unmount_build; rm -rf --one-file-system -- "$build"; fi
+  trap cleanup EXIT
+
+  debootstrap --variant=minbase --components=main,universe "$SUITE" "$build" "$mirror_url"
+
+  # Security fixes come from -updates and -security, which debootstrap leaves out.
+  printf '%s\n' "deb $mirror_url $SUITE main universe" \
+    "deb $mirror_url $SUITE-updates main universe" \
+    "deb http://security.ubuntu.com/ubuntu $SUITE-security main universe" > "$build/etc/apt/sources.list"
+  rm -f "$build/etc/apt/sources.list.d/"*.sources
+  # No service starts inside a build.
+  printf '#!/bin/sh\nexit 101\n' > "$build/usr/sbin/policy-rc.d"; chmod 0755 "$build/usr/sbin/policy-rc.d"
+  # apt resolves through the host's resolver while building (fix_up links it after).
+  rm -f "$build/etc/resolv.conf"; cp -L /etc/resolv.conf "$build/etc/resolv.conf"
+  mount -t proc proc "$build/proc"
+  in_root env DEBIAN_FRONTEND=noninteractive apt-get update
+  in_root env DEBIAN_FRONTEND=noninteractive apt-get -y -o Dpkg::Options::=--force-confold dist-upgrade
+  in_root env DEBIAN_FRONTEND=noninteractive apt-get -y --no-install-recommends install "${PACKAGES[@]}"
+  in_root fc-cache -f
+  in_root env DEBIAN_FRONTEND=noninteractive apt-get clean
+  self_check_run
+  unmount_build
+
+  fix_up
+  self_check_tree
+  chown -R root:root "$build"
+  chmod -R a+rX "$build"
+  mountpoint -q "$build/proc" && die "$build/proc is still mounted"
+  mv "$build" "$image"
+  trap - EXIT
+  echo "built $image: set a bot to it with ops/druzhok set <bot> root_image=$date"
+}
+
+# The image as root.conf expects it (spec "The root image", fix-ups).
+fix_up() {
+  local d=$build
+  rm -f "$d/usr/sbin/policy-rc.d"
+  # The unit binds the bots' resolver file at the stub's path.
+  rm -f "$d/etc/resolv.conf"; ln -s /run/systemd/resolve/stub-resolv.conf "$d/etc/resolv.conf"
+  echo bot > "$d/etc/hostname"
+  printf '%s\n' "127.0.0.1 localhost bot" "::1 localhost ip6-localhost ip6-loopback" > "$d/etc/hosts"
+  # druzhok-ctl binds each bot's own over these; no system users are left.
+  : > "$d/etc/passwd"; : > "$d/etc/group"
+  rm -f "$d/etc/shadow" "$d/etc/gshadow" "$d/etc/passwd-" "$d/etc/group-" "$d/etc/shadow-" "$d/etc/gshadow-"
+  # The symlink update-hermes flips, resolved at exec time on the host and here.
+  mkdir -p "$d/opt"; rm -rf "$d/opt/hermes"; ln -s /data/opt/hermes "$d/opt/hermes"
+  mkdir -p "$d/data" "$d/usr/local/lib/bot-tools" "$d/usr/local/bin" "$d/usr/local/sbin"
+  : > "$d/usr/local/bin/soffice"; : > "$d/usr/local/bin/libreoffice"
+  chmod 0755 "$d/usr/local/bin/soffice" "$d/usr/local/bin/libreoffice"
+  # PrivateDevices= gives every bot its own /dev.
+  find "$d/dev" -mindepth 1 -delete
+  rm -rf "$d/var/lib/apt/lists/"* "$d/var/cache/apt/"* "$d/var/cache/debconf/"*-old \
+    "$d/usr/share/doc/"* "$d/usr/share/man/"* "$d/usr/share/info/"* "$d/var/log/"* \
+    "$d/root/".??* "$d/tmp/"* "$d/var/tmp/"*
+}
+
+# Run inside the build, while it still has /proc: the tools the bots use.
+self_check_run() {
+  in_root ffmpeg -version >/dev/null
+  in_root ffprobe -version >/dev/null
+  in_root gs -v >/dev/null
+  in_root pdftotext -v >/dev/null 2>&1
+  in_root pdftoppm -v >/dev/null 2>&1
+  in_root git --version >/dev/null
+  in_root sqlite3 -version >/dev/null
+  in_root bash -c true
+  local fonts
+  fonts=$(in_root fc-list | grep -c . || true)
+  [ "${fonts:-0}" -gt 0 ] || die "no fonts in the image"
+  echo "tools run; $fonts font(s)"
+}
+
+self_check_tree() {
+  local p hits
+  for p in "${FORBIDDEN[@]}"; do
+    if [ -e "$build/$p" ] || [ -L "$build/$p" ]; then die "$p is in the image: something pulled it in"; fi
+  done
+  for p in "${MOUNT_POINTS[@]}"; do
+    [ -e "$build/$p" ] || die "mount point /$p missing from the image"
+  done
+  [ ! -s "$build/etc/passwd" ] && [ ! -s "$build/etc/group" ] || die "passwd or group is not empty"
+  [ "$(readlink "$build/opt/hermes")" = /data/opt/hermes ] || die "/opt/hermes is not the link to /data/opt/hermes"
+  hits=$(grep -rIl -i druzhok "$build" 2>/dev/null || true)
+  [ -z "$hits" ] || die "the image names druzhok: $hits"
+  echo "image checked: no forbidden tools, every mount point, no druzhok"
+}
+
+# The dates the rows name, and the images processes run on.
+prune() {
+  local db names live newest img date r images
+  # shellcheck source=/dev/null
+  db=$(. "$DRUZHOK_ENV"; echo "${DATABASE_PATH:-}")
+  [ -n "$db" ] && [ -r "$db" ] || die "cannot read the druzhok database ($DRUZHOK_ENV DATABASE_PATH): nothing pruned"
+  names=$(sqlite3 "$db" "select root_image from instances where root_image is not null union select started_root_image from instances where started_root_image is not null") ||
+    die "the database query failed: nothing pruned"
+  # By identity, not by name: a unit's (or an exec job's) root is its mount
+  # namespace's root mount, so readlink of /proc/<pid>/root says "/".
+  live=" "
+  for r in /proc/[0-9]*/root; do
+    r=$(stat -L -c %d:%i "$r/" 2>/dev/null || true)
+    [ -n "$r" ] && live="$live$r "
+  done
+  images=()
+  for img in "$OPT"/root-[0-9]*; do
+    if [ -d "$img" ] && [ ! -L "$img" ]; then images+=("${img##*/}"); fi
+  done
+  [ ${#images[@]} -gt 0 ] || { echo "no images"; return 0; }
+  newest=$(printf '%s\n' "${images[@]}" | sort | tail -n 1)
+  for img in "${images[@]}"; do
+    date=${img#root-}
+    [[ "$date" =~ ^[0-9]{8}$ ]] || continue
+    if [ "$img" = "$newest" ]; then echo "keep $img (newest)"; continue; fi
+    if printf '%s\n' "$names" | grep -qx "$date"; then echo "keep $img (named by a bot)"; continue; fi
+    case "$live" in *" $(stat -c %d:%i "$OPT/$img/") "*) echo "keep $img (a process runs on it)"; continue ;; esac
+    rm -rf --one-file-system -- "${OPT:?}/$img"
+    echo "removed $img"
+  done
+}
+
+case "${1:-}" in
+  "") build_image ;;
+  --prune) [ $# -eq 1 ] || die "usage: build-root [--prune]"; prune ;;
+  *) die "usage: build-root [--prune]" ;;
+esac

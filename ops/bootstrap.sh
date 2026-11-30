@@ -7,9 +7,13 @@ HERMES_REPO=https://github.com/iforaa/druzhok-hermes.git
 DATA_DEV=${DATA_DEV:-/dev/sdb}
 ASDF_VERSION=v0.14.1
 # Big trees live on /data behind symlinks.
-HERMES_DIR=/data/opt/hermes          # /opt/hermes -> here
+# /opt/hermes -> /data/opt/hermes -> /data/opt/hermes-<version>: the second
+# link is the one update-hermes flips, and a bot on its own root image (whose
+# /opt/hermes links to /data/opt/hermes, ops/build-root) resolves it too.
+HERMES_DIR=/data/opt/hermes-bootstrap
 # A box that already has a hermes install keeps it: no second clone.
-[ -L /opt/hermes ] && HERMES_DIR=$(readlink -f /opt/hermes)
+if [ -L /data/opt/hermes ] || [ -d /data/opt/hermes ]; then HERMES_DIR=$(readlink -f /data/opt/hermes)
+elif [ -L /opt/hermes ]; then HERMES_DIR=$(readlink -f /opt/hermes); fi
 # No data disk: DATA_IMG_GB=<n> puts /data on a root-only ext4 image file
 # (druzhok-a2, 2026-11-28). Moving to a new box: create the accounts with the
 # old box's uids and gids before this runs (move plan, step A1).
@@ -75,7 +79,11 @@ fi
 sudo -u ubuntu ln -sfn "$APP" /home/ubuntu/druzhok
 [ -f "$APP/mix.exs" ] || { echo "!! $APP holds no druzhok tree"; exit 1; }
 install -d -o ubuntu -g ubuntu /data/home-ubuntu "$ASDF_DIR"
-[ -L /opt/hermes ] || ln -sfn "$HERMES_DIR" /opt/hermes
+install -d -m 0755 /data/opt
+[ -e /data/opt/hermes ] || ln -sfn "$HERMES_DIR" /data/opt/hermes
+[ -L /opt/hermes ] || ln -sfn /data/opt/hermes /opt/hermes
+[ "$(readlink /opt/hermes)" = /data/opt/hermes ] ||
+  echo "!! /opt/hermes links to $(readlink /opt/hermes), not /data/opt/hermes: make it 'ln -sfn /data/opt/hermes /opt/hermes' (after pointing /data/opt/hermes at the same tree)"
 [ -L /home/ubuntu/.asdf ] || { rm -rf /home/ubuntu/.asdf; sudo -u ubuntu ln -sfn "$ASDF_DIR" /home/ubuntu/.asdf; }
 
 step "packages"
@@ -120,7 +128,7 @@ if [ ! -f "$HERMES_DIR/pyproject.toml" ]; then
 fi
 # hermes >= 0.22 runs on Python 3.14 (its uv.lock resolves only for 3.14), which
 # uv installs under /data/opt/uv-python; Ubuntu's python3 is too old.
-( cd "$HERMES_DIR" && UV_CACHE_DIR=/data/opt/uv-cache UV_PYTHON_INSTALL_DIR=/data/opt/uv-python uv sync --frozen --python 3.14 --extra all --extra messaging --extra firecrawl --extra mnemosyne --extra documents --extra documents-pdf --extra druzhok-docs 2>&1 | tail -2 )
+( cd "$HERMES_DIR" && UV_CACHE_DIR=/data/opt/uv-cache UV_PYTHON_INSTALL_DIR=/data/opt/uv-python uv sync --frozen --python 3.14 --extra all --extra messaging --extra firecrawl --extra mnemosyne --extra documents --extra documents-pdf --extra docs-convert 2>&1 | tail -2 )
 "$HERMES_DIR/.venv/bin/python" "$(dirname "$0")/patch-mnemosyne.py" "$HERMES_DIR"
 # Bots run under ProtectSystem=strict and cannot write __pycache__: precompile.
 "$HERMES_DIR/.venv/bin/python" -m compileall -q -j0 -x '/(tests?|node_modules)/' "$HERMES_DIR" >/dev/null || true
@@ -181,9 +189,13 @@ systemd-analyze verify /etc/systemd/system/hermes@.service /etc/systemd/system/b
 
 step "panel save script"
 # Runs as each bot's uid (Druzhok.Panel.Editor): root's, so no bot can change it.
+# In bot-tools, which a bot on its own root image has bound at the same path.
 # The deploy recipe in CLAUDE.md repeats this; ops/smoke.sh fails on a stale copy.
-install -d -m 0755 -o root -g root /usr/local/lib/druzhok
-install -m 0644 -o root -g root "$OPS/../apps/druzhok/priv/panel-save/save.py" /usr/local/lib/druzhok/panel-save.py
+install -d -m 0755 -o root -g root /usr/local/lib/druzhok /usr/local/lib/bot-tools
+install -m 0644 -o root -g root "$OPS/../apps/druzhok/priv/panel-save/save.py" /usr/local/lib/bot-tools/panel-save.py
+# Each root bot's passwd and group (druzhok-ctl), and the image builder's tool.
+install -d -m 0755 -o root -g root /var/lib/bot-root
+apt-get install -y -q --no-install-recommends debootstrap >/dev/null
 
 step "document converter (POST /v2/docs/convert)"
 # One soffice per job, as cleo-docs, in a sandboxed transient unit started by the

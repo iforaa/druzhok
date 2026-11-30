@@ -49,6 +49,21 @@ Always use `/my-commit` for committing changes.
   (the table and its saved members in one `nft -f`, then the counts checked; never `nft -f druzhok.nft` alone, which empties the sets: open egress);
   a new version goes to `/etc/nftables.d/druzhok.nft.new` and `sudo druzhok-ctl nft-reload --confirm-timer`, then `sudo nft-apply-confirm confirm inet druzhok`
   within 5 minutes (the rollback puts the old table back with the members of that moment). `ops/smoke.sh` checks an isolated bot from inside.
+- **A bot may run on its own minimal root** (`instances.root_image`, a date `YYYYMMDD`, `Druzhok.BotRoot`, gVisor phase 2): `/data/opt/root-<date>`,
+  built by `sudo ops/build-root` (debootstrap noble minbase + an allowlist, no python3/LibreOffice/systemd/sudo/curl, self-checked, a new dir per
+  day; `--prune` removes images no row names in `root_image`/`started_root_image`, no process runs on, keeping the newest). Only on a
+  `net_isolated` bot: druzhok refuses the save and the start, `druzhok-ctl` refuses `BOT_ROOT` without `BOT_NET_ADDR`. `BOT_ROOT` in the env file
+  makes `druzhok-ctl` write the drop-in `root.conf` from `root_props` (`RootDirectory=`, an `InaccessiblePaths=` reset, binds of
+  `/var/lib/bot-root/<name>/{passwd,group}` (root, nobody, the bot with shell bash), the soffice shim at `soffice`/`libreoffice`,
+  `/usr/local/lib/bot-tools`, tmpfs on `/sys/block` and `/sys/devices/virtual/block`); `exec` passes the same lines and drops the host masks. Every
+  mount target in root mode is under `/data`, `/proc`, `/sys`, `/run`, `/var` or a mount point the image has: systemd makes a missing one in the
+  shared image. Unset, both go (and at destroy). Stored only (`ops/druzhok set <bot> root_image=<date>`, `root_image=` for none): restart when
+  idle; rollback = the previous date or none. What runs reads `started_root_image`. HostUpdates warns when the newest image is over 14 days old:
+  build, then roll one bot at a time. The image's `/opt/hermes` links to `/data/opt/hermes`, which update-hermes flips (the host's `/opt/hermes`
+  links there too). Nothing a bot can read names druzhok: config comments (`sync_config` drops the old ones), the locale marker, the shim,
+  panel-save, tenant-fs temp names, the fork; `ops/smoke.sh` checks a root bot. Hermes trees under `/data/opt` from before 0.23.1-6 name it, so
+  they are removed before a bot gets a root. Env: `HERMES_GROUP_CHATS`/`HERMES_SITES_ENABLED` (read by the fork from 0.23.1-6), written with the
+  old `DRUZHOK_*` names until every bot runs it.
 - **A bot sees only its own dir** (`ops/hermes@.service`, spec `docs/superpowers/specs/2026-11-27-bot-sandbox-visibility-design.md`):
   under `/data` only `tenants/<name>` and `opt`; `/run`, `/var`, the cgroup tree, `/etc/druzhok`, `/etc/caddy`, `/etc/systemd`,
   `/usr/local/sbin` are hidden. `ops/smoke.sh` checks it. A process that runs as a bot's uid is visible to that bot, and through
@@ -62,7 +77,9 @@ Always use `/my-commit` for committing changes.
   `platforms.telegram.extra` keys written by `Runtime.Hermes.sync_config/2` on each start — no fork patch.
 - **Telegram delivery is per bot** (`instances.telegram_mode`): `polling` (hermes long-polls) or `webhook`
   (Telegram → `POST /telegram/webhook/<bot>` → `telegram_updates` queue → `Druzhok.Telegram.Relay` →
-  hermes's PTB server on `127.0.0.1:20000+id`). New bots start in webhook mode when a public host is set (`PHX_HOST`; `BotManager.create`). Switch with
+  hermes's PTB server on `127.0.0.1:20000+id`). New bots start in webhook mode when a public host is set (`PHX_HOST`; `BotManager.create`). The registered URL's host is
+  `BOT_WEBHOOK_HOST` when set in druzhok.env (`hooks.oldey.dev`, a Caddy block passing only `/telegram/webhook/*`; a bot can read its URL
+  back), else `PHX_HOST`; bots take a change at their next start. The panel stays on `PHX_HOST`. Switch with
   `sudo ops/druzhok-run.sh 'IO.inspect(Druzhok.Telegram.Webhook.set_mode("<bot>", "webhook"))'` then
   `BotManager.restart`; leaving webhook mode is refused while rows are queued (`force: true` drops them).
   Only a bot's own uid may answer druzhok from its port (nft `bot_webhook` `uid . port`, written by
@@ -74,7 +91,7 @@ Always use `/my-commit` for committing changes.
   `docs/superpowers/specs/2026-10-20-telegram-webhook-relay-design.md`.
 - **Groups are approved per bot** (`Druzhok.GroupChats`, table `group_chats`, release spec PR M). `TelegramWebhookController` asks `GroupChats.gate/3` before `Inbox.enqueue`,
   for every update that carries a chat: an unapproved or blocked group gets a 200 with nothing stored, no wake and no spend, the owner's own messages included. The first update makes a
-  `pending` row and a plain note to the owner (`Druzhok.Cabinet`); only the panel decides (`POST /app/api/groups/:chat_id`, init data under 10 min). `DRUZHOK_GROUP_CHATS` carries the approved ids to
+  `pending` row and a plain note to the owner (`Druzhok.Cabinet`); only the panel decides (`POST /app/api/groups/:chat_id`, init data under 10 min). `HERMES_GROUP_CHATS` (and the old `DRUZHOK_GROUP_CHATS`) carries the approved ids to
   hermes, empty on a polling bot. Approving restarts an awake bot at once (the one panel save that does); a sleeping bot needs nothing; block or remove holds at once in the gate, drops what
   that chat had queued, and reaches the env through the `settings_seq` quiet restart. Tools in a group: `group_toolsets` = web, plus `image_gen` and `group_media: [image]` when «Картинки в группах»
   (`instances.group_images_enabled`, default on, panel Настройки) and `image_gen_enabled` are both on (`Voice.group_images?/1`, which also picks the group rule of the bot's prompt; else no `group_media` key):
@@ -156,7 +173,7 @@ leftovers are swept once per boot of druzhok.service (not in one-off BEAMs). Log
 Dev: `Docs.Runner.Local` uses the developer's soffice. `ops/smoke.sh` converts a Cyrillic .docx from the bot's uid.
 
 Sites (`Druzhok.Sites`, CleoHub release spec PR G): ruoc-gateway stores and serves `<slug>.oldey.dev`; hermes's `site_publish` and `site_delete` call
-`/v2/sites/:site` and are on only with env `DRUZHOK_SITES_ENABLED=1`, written when `website_hosting_enabled` is on. Clients use the `url` the API returns and never
+`/v2/sites/:site` and are on only with env `HERMES_SITES_ENABLED=1` (and the old `DRUZHOK_SITES_ENABLED`), written when `website_hosting_enabled` is on. Clients use the `url` the API returns and never
 build one. Turning hosting off (`BotSettings.update`, so the panel and `ops/druzhok set`) takes every published site down, then writes the row, then sweeps once more; if
 the gateway refuses the first pass nothing is saved (sites already down stay down), and a publish still uploading takes itself down when it ends. A delete calls `DELETE /partner/accounts/{id}/sites` before the suspend,
 on the same backoff. Files stay in `workspace/sites`. Deploy after the gateway has the site API and hermes has the tools.
@@ -208,7 +225,7 @@ panel-ready bot (`Onboarding.panel_ready?`) the superbot drops 🎨/🗑 and ans
 Ed25519 signature plus the bot-token HMAC and the owner (`Plugs.PanelAuth`). Owners edit the text pages (spec `docs/superpowers/specs/2026-10-31-panel-editable-pages-design.md`): `POST /app/api/files/:kind`
 (`soul`, `memory`, `user`) and `POST /app/api/skills[/:category]/:name` (own skills; `GET /app/api/skills` lists `skills` and `system`,
 and system ones stay read only), with init data under 1 hour old. `Druzhok.Panel.Editor` sends the input on stdin
-to `priv/panel-save/save.py`, installed at `/usr/local/lib/druzhok/panel-save.py` (root's, `:panel_save_script`), run **as the
+to `priv/panel-save/save.py`, installed at `/usr/local/lib/bot-tools/panel-save.py` (root's, `:panel_save_script`; a root bot has that dir bound at the same path), run **as the
 bot's uid** through `druzhok-ctl exec`, so a swapped directory reaches only what the bot could write, and the save holds hermes's locks.
 The script holds hermes's locks, uses its checks and private names (`ops/smoke.sh` runs `--check`), compares `base_sha256` under the lock and
 keeps one generation in `<file>.panel-bak`. A save neither wakes nor restarts the bot; a running chat sees it after `/new` or compaction. Tasks
@@ -269,7 +286,8 @@ ssh ubuntu@94.247.135.159
 . ~/.asdf/asdf.sh; export HEX_HOME=/data/home-ubuntu/.hex MIX_HOME=/data/home-ubuntu/.mix TMPDIR=/data/home-ubuntu/tmp
 cd ~/druzhok && MIX_ENV=prod mix compile
 sudo ops/druzhok-migrate               # as druzhok; DATABASE_PATH comes from druzhok.env
-sudo install -D -m 0644 -o root -g root apps/druzhok/priv/panel-save/save.py /usr/local/lib/druzhok/panel-save.py   # every deploy
+sudo install -D -m 0644 -o root -g root apps/druzhok/priv/panel-save/save.py /usr/local/lib/bot-tools/panel-save.py   # every deploy
+sudo install -d -m 0755 -o root -g root /var/lib/bot-root                                                         # once (root images)
 sudo install -m 0755 -o root -g root ops/docs-convert /usr/local/lib/druzhok/docs-convert                       # every deploy
 sudo install -m 0755 -o root -g root apps/druzhok/priv/tenant-fs/tenant_fs.py /usr/local/lib/druzhok/tenant-fs   # every deploy
 sudo install -m 0755 -o root -g root apps/druzhok/priv/sqlite-copy/sqlite_copy.py /usr/local/lib/druzhok/sqlite-copy   # every deploy, before druzhok-backup
@@ -344,8 +362,8 @@ needs it, `Druzhok.BotSettings`; `value=-` reads stdin for secrets), `start|stop
 Units: `sudo druzhok-ctl status|logs <name>`; `journalctl -u hermes@<name> -f`.
 All bots share `system-hermes.slice` (`ops/system-hermes.slice`: MemoryHigh 4.5G, MemoryMax 5G; per-bot 800M/1G in `hermes@.service`). Changing it applies live on `daemon-reload`. A smaller host sets its own ceiling in a drop-in, `/etc/systemd/system/system-hermes.slice.d/size.conf` (`[Slice]`, `MemoryHigh=`, `MemoryMax=`), which reinstalling the slice file does not touch.
 Inbound firewall: `ops/nftables-host-input.nft` (own table `inet host_input`: loopback, established, 22, 80, 443, DHCP, neighbour discovery, `vb*` to 10.77.0.1 4000 and 53), loaded only through `sudo ops/host-input-firewall.sh apply` (a wrapper of `ops/nft-apply-confirm.sh`), which rolls back after 5 minutes unless `confirm`ed; rules are saved to `/etc/nftables.d` on confirm. `/etc/nftables.conf` starts with `flush ruleset`; the bot sets survive a reload because `druzhok-ctl` saves their members to `/etc/nftables.d/druzhok.zz-members.nft` (on create, start, destroy, and `druzhok-ctl sync-nft`), which the include loads after `druzhok.nft` in the same transaction. A reload still drops fail2ban's table until its next ban. `ops/audit.sh` on a dev machine: known CVEs in mix, hermes's `uv.lock` (`HERMES_DIR`), the fetch worker and the panel; `ops/audit.sh apt` on the host: pending security updates.
-Hermes install: `/opt/hermes` is a symlink to `/data/opt/hermes-<version>` (one dir per version, rsynced from `hermes-agent/`, not a git checkout; Python 3.14 from uv under `/data/opt/uv-python` since 0.22; recipe in the `update-hermes` skill). Bots move onto a new dir one at a time through druzhok (`sudo ops/druzhok restart <bot>`, not `druzhok-ctl restart`, which skips config sync) — operator's bot first, `ops/smoke.sh`.
-Every install syncs `--extra documents --extra documents-pdf --extra druzhok-docs` (deps of the bundled microsoft-office and pdf skills; bots have no internet to pip them), and the box needs apt `ghostscript poppler-utils` (PDF compression, `read_file`'s scanned-page hints); `ops/smoke.sh` checks both, and `Voice.product_rules/1` sends scanned pages to `vision_analyze`.
+Hermes install: `/opt/hermes` is a symlink to `/data/opt/hermes`, itself a symlink to `/data/opt/hermes-<version>` (the one update-hermes flips; root images link `/opt/hermes` there too) (one dir per version, rsynced from `hermes-agent/`, not a git checkout; Python 3.14 from uv under `/data/opt/uv-python` since 0.22; recipe in the `update-hermes` skill). Bots move onto a new dir one at a time through druzhok (`sudo ops/druzhok restart <bot>`, not `druzhok-ctl restart`, which skips config sync) — operator's bot first, `ops/smoke.sh`.
+Every install syncs `--extra documents --extra documents-pdf --extra docs-convert` (`druzhok-docs` before 0.23.1-6) (deps of the bundled microsoft-office and pdf skills; bots have no internet to pip them), and the box needs apt `ghostscript poppler-utils` (PDF compression, `read_file`'s scanned-page hints); `ops/smoke.sh` checks both, and `Voice.product_rules/1` sends scanned pages to `vision_analyze`.
 
 Legacy Yandex VM (`ssh -l igor 10.129.0.19`, Docker-based) is kept only as a fallback during migration.
 

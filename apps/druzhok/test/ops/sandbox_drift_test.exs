@@ -13,19 +13,18 @@ defmodule Druzhok.Ops.SandboxDriftTest do
                      WorkingDirectory ExecStart Restart RestartSec TimeoutStartSec KillMode CPUWeight)
   @exec_only_keys ~w(EnvironmentFile WorkingDirectory ExecSearchPath)
 
-  # The unit has these and exec deliberately not: exec is no notify unit,
-  # has an empty cgroup tree, and sees panel-save.py (panel saves run there).
+  # The unit has these and exec deliberately not: exec is no notify unit and
+  # has an empty cgroup tree.
   @unit_only_pairs [
     {"BindReadOnlyPaths", "/run/systemd/notify"},
-    {"BindReadOnlyPaths", "/sys/fs/cgroup/system.slice/system-hermes.slice/%n"},
-    {"InaccessiblePaths", "-/usr/local/lib/druzhok"}
+    {"BindReadOnlyPaths", "/sys/fs/cgroup/system.slice/system-hermes.slice/%n"}
   ]
   # NetworkNamespacePath: an isolated bot's unit gets it from the netns.conf
   # drop-in druzhok-ctl writes, exec only when BOT_NET_ADDR is set
   # (druzhok_ctl_test.exs checks that branch).
+  # A root bot's job gets root.conf's own arguments (root_props), which
+  # druzhok_ctl_test.exs checks against the drop-in.
   @exec_only_pairs [
-    {"TemporaryFileSystem", "/usr/local/lib/druzhok:ro"},
-    {"BindReadOnlyPaths", "/usr/local/lib/druzhok/panel-save.py"},
     {"NetworkNamespacePath", "$NETNS_DIR/$name"}
   ]
 
@@ -104,8 +103,8 @@ defmodule Druzhok.Ops.SandboxDriftTest do
     assert File.read!(Path.join(@ops, "druzhok-ctl")) =~ ~s("NetworkNamespacePath=$NETNS_DIR/%i")
   end
 
-  test "the exceptions are real: panel-save.py is the one helper exec sees" do
-    assert {"TemporaryFileSystem", "/usr/local/lib/druzhok:ro"} in exec_pairs()
-    assert {"BindReadOnlyPaths", "/usr/local/lib/druzhok/panel-save.py"} in exec_pairs()
+  test "exec hides druzhok's helpers as the unit does: the save script is in bot-tools" do
+    assert {"InaccessiblePaths", "-/usr/local/lib/druzhok"} in exec_pairs()
+    refute Enum.any?(exec_pairs(), fn {_, v} -> v =~ "panel-save" end)
   end
 end

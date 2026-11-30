@@ -20,6 +20,10 @@ defmodule Druzhok.HostUpdates do
       (`ops/backup-mirror`) has not succeeded for 26 hours
       (`/var/lib/backup-mirror/last-ok`). It also fails when ruoc's own
       backup is older than that, so this watches the ruoc host's backup too.
+    * `:root_image_stale` — the newest bot root image (`ops/build-root`,
+      `/data/opt/root-<YYYYMMDD>`) was built more than 14 days ago, so the
+      bots on it miss the security updates since: build one and roll it
+      (CLAUDE.md). Only once an image exists. Nothing is flipped on its own.
 
   Both are readable by the `druzhok` user. On a machine with no
   `/var/lib/apt/periodic` (dev, tests) it does nothing. Runs only where
@@ -36,12 +40,14 @@ defmodule Druzhok.HostUpdates do
   @upgrades_max_age_s 2 * 24 * 3600
   @reboot_max_age_s 3 * 24 * 3600
   @backup_max_age_s 26 * 3600
+  @root_image_max_age_s 14 * 24 * 3600
 
   @defaults %{
     periodic_dir: "/var/lib/apt/periodic",
     reboot_required: "/var/run/reboot-required",
     backup_dir: "/var/lib/druzhok-backup",
-    mirror_dir: "/var/lib/backup-mirror"
+    mirror_dir: "/var/lib/backup-mirror",
+    roots_dir: "/data/opt"
   }
 
   def start_link(opts \\ []), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
@@ -118,7 +124,16 @@ defmodule Druzhok.HostUpdates do
         :mirror_stale,
         "Копия резервных копий ruoc",
         "backup-mirror.service"
-      )
+      ),
+      case Map.get(facts, :root_image, :off) do
+        {date, t} when is_integer(t) and now - t > @root_image_max_age_s ->
+          {:root_image_stale,
+           "Образ корня ботов root-#{date} собран #{days(now - t)} дн. назад: " <>
+             "собери новый (sudo ops/build-root) и переведи ботов по одному (ops/druzhok set <bot> root_image=<дата>)."}
+
+        _ ->
+          nil
+      end
     ]
     |> Enum.reject(&is_nil/1)
   end
@@ -138,8 +153,32 @@ defmodule Druzhok.HostUpdates do
       upgrade_stamp: mtime(Path.join(paths.periodic_dir, "upgrade-stamp")),
       reboot_required: mtime(paths.reboot_required),
       backup_ok: last_ok(paths.backup_dir),
-      mirror_ok: last_ok(paths.mirror_dir)
+      mirror_ok: last_ok(paths.mirror_dir),
+      root_image: newest_root_image(paths.roots_dir)
     }
+  end
+
+  @doc false
+  # The newest `root-<YYYYMMDD>` image as `{date, unix time of that day}`, by
+  # its name (the build date); `:off` when there is none.
+  def newest_root_image(dir) do
+    case File.ls(dir) do
+      {:ok, names} ->
+        names
+        |> Enum.flat_map(fn name ->
+          with "root-" <> date <- name,
+               true <- date =~ ~r/\A[0-9]{8}\z/,
+               {:ok, day} <- Date.from_iso8601(String.replace(date, ~r/(\d{4})(\d{2})(\d{2})/, "\\1-\\2-\\3")) do
+            [{date, day |> DateTime.new!(~T[00:00:00]) |> DateTime.to_unix()}]
+          else
+            _ -> []
+          end
+        end)
+        |> Enum.max_by(&elem(&1, 0), fn -> :off end)
+
+      _ ->
+        :off
+    end
   end
 
   defp last_ok(dir),

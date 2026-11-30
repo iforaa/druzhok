@@ -1,14 +1,14 @@
 """Saves one page of the bot panel, as the bot's own user.
 
-Spec: docs/superpowers/specs/2026-10-31-panel-editable-pages-design.md. Druzhok
-(`Druzhok.Panel.Editor`) runs this through `druzhok-ctl exec` with `python -I`,
-so the bot's workspace is not on sys.path, and reads back one line of JSON:
+The bot panel runs this as the bot's user, in the bot's own sandbox, with
+`python -I`, so the bot's workspace is not on sys.path, and reads back one
+line of JSON:
 
     {"sha256": "...", "modified_at": "..."}
     {"error": "<type>", ...}
 
     save.py -                  JSON {target, kind, base_sha256, text, limit} on
-                               stdin (how druzhok calls it)
+                               stdin (how the panel calls it)
     save.py <file>             the same JSON in a file
     save.py --check            imports every hermes name used; touches no file
 
@@ -85,7 +85,7 @@ class Hermes:
 
 
 def read_job(path):
-    # "-": the job is on stdin, which druzhok fills (Druzhok.Panel.Editor).
+    # "-": the job is on stdin, which the panel fills.
     if path == "-":
         raw = sys.stdin.buffer.read()
     else:
@@ -240,7 +240,7 @@ def run(argv):
 
 def main(argv):
     # The answer is the only output: hermes's imports may log or warn, and
-    # druzhok-ctl exec merges stderr into stdout.
+    # the runner merges stderr into stdout.
     out = os.dup(1)
     quiet = os.open(os.devnull, os.O_WRONLY)
     os.dup2(quiet, 1)
@@ -250,7 +250,7 @@ def main(argv):
     except Refused as refused:
         reply = refused.reply
     except BaseException as err:
-        # The class only, for druzhok's log: a message could quote the text.
+        # The class only, for the panel's log: a message could quote the text.
         reply = {"error": "save_failed", "reason": type(err).__name__}
     os.write(out, (json.dumps(reply) + "\n").encode("ascii"))
     # No exit handlers: nothing of hermes's should run after the answer.

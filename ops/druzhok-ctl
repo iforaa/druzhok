@@ -32,6 +32,11 @@
 # (/run/netns/<name>, veth vb<id> to the host, gVisor phase 1): hermes@<name>
 # joins it through the drop-in netns.conf, `exec` joins it too. Without it the
 # bot runs in the host netns, as before.
+# A bot whose env file also has BOT_ROOT=<YYYYMMDD> runs on its own minimal
+# root (gVisor phase 2): /data/opt/root-<date>, built by ops/build-root, through
+# the drop-in root.conf, with a passwd and group of its own under
+# /var/lib/bot-root/<name>; `exec` runs on the same root. BOT_ROOT without
+# BOT_NET_ADDR is refused (the host netns shows the neighbours' sockets).
 #
 # Disk limits are ext4 user quotas on the filesystem that holds $TENANTS
 # (docs/superpowers/specs/2026-11-21-bot-disk-limit-design.md); `quotas_on`
@@ -60,6 +65,13 @@ NFT_APPLY_CONFIRM=/usr/local/sbin/nft-apply-confirm
 # where named netns live.
 GATEWAY=10.77.0.1
 NETNS_DIR=/run/netns
+# The bots' root images (ops/build-root: root-<YYYYMMDD>, bound whole into every
+# bot with /data/opt), each root bot's own passwd and group, and the host files
+# bound into a root at the same paths (the soffice shim, the panel's save script).
+ROOTS_DIR=/data/opt
+ROOT_STATE=/var/lib/bot-root
+SOFFICE_SHIM=/usr/local/bin/soffice
+BOT_TOOLS=/usr/local/lib/bot-tools
 
 die() { echo "druzhok-ctl: $*" >&2; exit 1; }
 
@@ -389,6 +401,91 @@ remove_netns_dropin() {
   systemctl daemon-reload
 }
 
+# The bot's root image date, as druzhok wrote it (instances.root_image); empty
+# for a bot on the host's root. Any value counts here: root_props refuses a bad one.
+bot_root() {
+  sed -n 's/^BOT_ROOT="\(.*\)"$/\1/p' "$envf" 2>/dev/null | head -n 1 || true
+}
+
+# The unit settings that put the bot on its root image, one KEY=VALUE per line:
+# root.conf is exactly these under [Service], and `exec` passes each one as a
+# `-p` (druzhok_ctl_test.exs checks both against this function). Nothing is
+# reset but InaccessiblePaths: every entry of the base unit's is a host path the
+# image does not have, and systemd 255 drops entries outside the root anyway.
+# The base unit's other mounts stay and apply inside the root. Every target is
+# under /data, /proc, /sys, or a mount point the image has (ops/build-root):
+# systemd makes a missing target in the image, which every bot shares.
+root_props() {
+  local date=$1 image
+  [[ "$date" =~ ^[0-9]{8}$ ]] || die "BOT_ROOT is not a date (YYYYMMDD): $date"
+  [ -n "$(bot_net_addr)" ] || die "BOT_ROOT without BOT_NET_ADDR: a root image runs only in the bot's own netns"
+  image="$ROOTS_DIR/root-$date"
+  if [ -L "$image" ] || [ ! -d "$image" ]; then die "no root image $image (ops/build-root)"; fi
+  printf '%s\n' \
+    "RootDirectory=$image" \
+    "InaccessiblePaths=" \
+    "BindReadOnlyPaths=$ROOT_STATE/$name/passwd:/etc/passwd" \
+    "BindReadOnlyPaths=$ROOT_STATE/$name/group:/etc/group" \
+    "BindReadOnlyPaths=$SOFFICE_SHIM:/usr/local/bin/soffice" \
+    "BindReadOnlyPaths=$SOFFICE_SHIM:/usr/local/bin/libreoffice" \
+    "BindReadOnlyPaths=$BOT_TOOLS:/usr/local/lib/bot-tools" \
+    "TemporaryFileSystem=/sys/block:ro" \
+    "TemporaryFileSystem=/sys/devices/virtual/block:ro"
+}
+
+# The passwd and group a root bot sees: root, nobody and itself, with its real
+# uid and gid. Shell bash (the host's passwd keeps nologin), home its own.
+write_root_users() {
+  local dir="$ROOT_STATE/$name" uid gid
+  uid=$(uid_of); gid=$(id -g "$user")
+  mkdir -p "$dir"; chmod 0755 "$ROOT_STATE" "$dir"
+  printf '%s\n' "root:x:0:0:root:/root:/usr/sbin/nologin" \
+    "nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin" \
+    "$user:x:$uid:$gid::$root/home:/bin/bash" > "$dir/.passwd.tmp"
+  printf '%s\n' "root:x:0:" "nogroup:x:65534:" "$user:x:$gid:" > "$dir/.group.tmp"
+  chmod 0644 "$dir/.passwd.tmp" "$dir/.group.tmp"
+  chown root:root "$dir" "$dir/.passwd.tmp" "$dir/.group.tmp"
+  mv -f "$dir/.passwd.tmp" "$dir/passwd"
+  mv -f "$dir/.group.tmp" "$dir/group"
+}
+
+# hermes@<name> runs on its root image through this drop-in when BOT_ROOT is
+# set, and loses it (and its passwd) when not, like netns.conf; daemon-reload
+# only when the file changed.
+root_dropin() {
+  local dir="$UNIT_DIR/$unit.d" date props want
+  date=$(bot_root)
+  if [ -n "$date" ]; then
+    props=$(root_props "$date") || exit 1
+    write_root_users
+    want=$(printf '%s\n' "[Service]" "$props")
+    if [ -f "$dir/root.conf" ] && [ "$(cat "$dir/root.conf")" = "$want" ]; then return 0; fi
+    mkdir -p "$dir"
+    printf '%s\n' "$want" > "$dir/.root.conf.tmp"
+    mv -f "$dir/.root.conf.tmp" "$dir/root.conf"
+    systemctl daemon-reload
+  else
+    remove_root_dropin
+  fi
+}
+
+remove_root_dropin() {
+  local dir="$UNIT_DIR/$unit.d"
+  rm -rf -- "${ROOT_STATE:?}/$name"
+  [ -f "$dir/root.conf" ] || return 0
+  rm -f "$dir/root.conf"
+  rmdir "$dir" 2>/dev/null || true
+  systemctl daemon-reload
+}
+
+# exec's arguments for the root: root_props, each as a -p, in EXEC_ROOT_ARGS.
+exec_root_args() {
+  local props line
+  props=$(root_props "$1") || exit 1
+  EXEC_ROOT_ARGS=()
+  while IFS= read -r line; do EXEC_ROOT_ARGS+=(-p "$line"); done <<<"$props"
+}
+
 # A bot back in the host netns, or destroyed: its netns from an earlier
 # isolated start goes, once hermes is down (stopping bot-netns@ runs
 # netns-down, which refuses while anything still runs in it; a unit that
@@ -473,6 +570,7 @@ case "$cmd" in
     members_lock nft_sync_bot
     remove_bind_lock
     netns_dropin
+    root_dropin
     if [ -z "$(bot_net_addr)" ] && ! systemctl is-active --quiet "$unit"; then netns_release; fi
     ;;
   start|restart)
@@ -486,6 +584,7 @@ case "$cmd" in
     # them back too.
     members_lock nft_sync_bot
     netns_dropin
+    root_dropin
     if [ -n "$(bot_net_addr)" ]; then
       # bot-netns@ comes up with the unit (Requires=) and outlives its stops.
       systemctl "$cmd" "$unit"
@@ -540,15 +639,36 @@ case "$cmd" in
     # bot's own unit refuses it — setuid binaries, other users' processes, the
     # host's /tmp, D-Bus, namespaces, unlimited memory. It runs as the bot's
     # uid, so the bot can read its filesystem through /proc/<pid>/root: it
-    # hides what the unit hides. Differences: no notify socket, an empty
-    # cgroup tree, and of /usr/local/lib/druzhok only panel-save.py, which
-    # panel saves run here (so the bot can read that one script).
+    # hides what the unit hides. Differences: no notify socket and an empty
+    # cgroup tree.
     # An isolated bot's job runs in its netns (the unit gets it from the
     # netns.conf drop-in), brought up first: it lives on while the bot sleeps.
+    # A bot on its own root (BOT_ROOT) runs the job on that root, with the
+    # arguments root.conf is made of (root_props); the host-path masks below
+    # are left out there, as root.conf resets the unit's: the image has none
+    # of those paths, and a mount onto a path it lacks would make it in the
+    # image every bot shares.
     netns_args=()
     if [ -n "$(bot_net_addr)" ]; then
       systemctl start "bot-netns@$name.service" || die "the netns of $name did not come up"
       netns_args=(-p "NetworkNamespacePath=$NETNS_DIR/$name" )
+    fi
+    EXEC_ROOT_ARGS=()
+    host_view=()
+    date=$(bot_root)
+    if [ -n "$date" ]; then
+      exec_root_args "$date"
+    else
+      host_view=(
+        -p InaccessiblePaths=/etc/druzhok -p InaccessiblePaths=/etc/caddy
+        -p InaccessiblePaths=/etc/systemd -p InaccessiblePaths=-/etc/nftables.d
+        -p InaccessiblePaths=-/etc/nftables.conf
+        -p InaccessiblePaths=-/usr/local/lib/druzhok -p InaccessiblePaths=-/opt/druzhok-fetch
+        -p InaccessiblePaths=-/boot -p InaccessiblePaths=-/srv
+        -p InaccessiblePaths=-/mnt -p InaccessiblePaths=-/media
+        -p InaccessiblePaths=-/run/dbus -p InaccessiblePaths=-/run/snapd.socket
+        -p InaccessiblePaths=-/run/snapd-snap.socket
+      )
     fi
     exec systemd-run --quiet --wait --pipe --collect \
       --uid="$user" --gid="$user" --slice=system-hermes.slice \
@@ -565,24 +685,16 @@ case "$cmd" in
       -p TemporaryFileSystem=/run:ro -p TemporaryFileSystem=/var:ro \
       -p BindReadOnlyPaths=/usr/local/share/bot-net/resolv.conf:/run/systemd/resolve/stub-resolv.conf \
       -p TemporaryFileSystem=/sys/fs/cgroup:ro \
-      -p InaccessiblePaths=/etc/druzhok -p InaccessiblePaths=/etc/caddy \
-      -p InaccessiblePaths=/etc/systemd -p InaccessiblePaths=-/etc/nftables.d \
-      -p InaccessiblePaths=-/etc/nftables.conf \
       -p TemporaryFileSystem=/usr/local/sbin:ro \
-      -p TemporaryFileSystem=/usr/local/lib/druzhok:ro \
-      -p BindReadOnlyPaths=/usr/local/lib/druzhok/panel-save.py \
-      -p InaccessiblePaths=-/opt/druzhok-fetch \
-      -p InaccessiblePaths=-/boot -p InaccessiblePaths=-/srv \
-      -p InaccessiblePaths=-/mnt -p InaccessiblePaths=-/media \
       -p RestrictSUIDSGID=yes -p RestrictRealtime=yes -p RestrictNamespaces=yes \
       -p LockPersonality=yes \
       -p SystemCallFilter=@system-service -p SystemCallErrorNumber=EPERM \
       -p RestrictAddressFamilies="AF_INET AF_INET6 AF_UNIX" \
       -p CapabilityBoundingSet= \
       -p ProtectProc=invisible -p PrivateIPC=yes \
-      -p InaccessiblePaths=-/run/dbus -p InaccessiblePaths=-/run/snapd.socket \
-      -p InaccessiblePaths=-/run/snapd-snap.socket \
       -p MemoryMax=1G -p MemoryHigh=800M -p CPUQuota=100% -p TasksMax=256 \
+      ${host_view[@]+"${host_view[@]}"} \
+      ${EXEC_ROOT_ARGS[@]+"${EXEC_ROOT_ARGS[@]}"} \
       ${netns_args[@]+"${netns_args[@]}"} \
       -- "$@" 2>&1
     ;;
@@ -607,6 +719,8 @@ case "$cmd" in
       userdel "$user"
     fi
     # Only now: nothing runs as the user any more, so netns-down can delete it.
+    # root.conf first: the drop-in dir goes with the last file in it.
+    remove_root_dropin
     remove_netns_dropin
     netns_release
     nft_persist

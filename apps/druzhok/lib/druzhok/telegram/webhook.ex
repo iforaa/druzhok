@@ -43,8 +43,21 @@ defmodule Druzhok.Telegram.Webhook do
 
   def path(%{name: name}), do: @path_prefix <> name
 
-  @doc "The URL hermes registers with Telegram (`setWebhook`)."
-  def public_url(instance), do: "https://" <> public_host() <> path(instance)
+  @doc """
+  The URL hermes registers with Telegram (`setWebhook`). Its host is
+  `BOT_WEBHOOK_HOST` when set, a brand-free name whose Caddy block passes only
+  `/telegram/webhook/*` to druzhok (a bot can read its own webhook URL back
+  from Telegram); else `PHX_HOST`. The panel stays on `PHX_HOST`. A change
+  reaches each bot at its next start.
+  """
+  def public_url(instance), do: "https://" <> webhook_host() <> path(instance)
+
+  defp webhook_host do
+    case System.get_env("BOT_WEBHOOK_HOST") do
+      host when host not in [nil, ""] -> host
+      _ -> public_host()
+    end
+  end
 
   defp public_host,
     do: System.get_env("PHX_HOST") || Application.get_env(:druzhok, :public_host, "localhost")

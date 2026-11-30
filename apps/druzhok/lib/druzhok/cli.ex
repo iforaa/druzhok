@@ -139,8 +139,9 @@ defmodule Druzhok.CLI do
       if inst.disk_limit_result == :no_user,
         do: IO.puts("disk limit: set at first start (the bot never started)")
 
-      if Enum.any?(Map.keys(attrs), &(to_string(&1) == "net_isolated")),
-        do: IO.puts("net_isolated: takes effect at the bot's next start (restart it when idle)")
+      for key <- ~w(net_isolated root_image),
+          Enum.any?(Map.keys(attrs), &(to_string(&1) == key)),
+          do: IO.puts("#{key}: takes effect at the bot's next start (restart it when idle)")
 
       :ok
     end

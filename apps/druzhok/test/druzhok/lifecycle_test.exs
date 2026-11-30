@@ -216,6 +216,23 @@ defmodule Druzhok.LifecycleTest do
       assert eventually(fn -> not reload(inst).started_net_isolated end)
     end
 
+    test "a start records the root image it ran on; a root without the netns fails the start", %{root: root} do
+      HostStub.set_net_isolation(true)
+
+      inst =
+        idle_bot(root, %{sleep_enabled: false, unit: :inactive, net_isolated: true, root_image: "20261201"})
+
+      poke(inst)
+      assert eventually(fn -> reload(inst).started_root_image == "20261201" end)
+
+      set(inst, net_isolated: false)
+      HostStub.set_unit(inst.name, :inactive)
+      BotManager.restart(inst.name)
+      assert eventually(fn -> reload(inst).start_failures > 0 end)
+      assert reload(inst).start_error =~ "needs net_isolated"
+      assert reload(inst).started_root_image == "20261201"
+    end
+
     test "a request during an activation waits for it to settle", %{root: root} do
       inst = idle_bot(root, %{sleep_enabled: false})
       HostStub.set_unit(inst.name, :activating)

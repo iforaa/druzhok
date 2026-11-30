@@ -38,6 +38,12 @@ started_iso=$(sqlite3 "$db" "select started_net_isolated from instances where na
 if [ -n "$netaddr" ] && [ "$started_iso" != 1 ]; then
   echo "BOT_NET_ADDR is set but the bot was not started isolated: restart it"; exit 1
 fi
+# A bot on its own root image (gVisor phase 2): the date, from the same env file.
+botroot=$(sed -n 's/^BOT_ROOT="\(.*\)"$/\1/p' "$envf" | head -n 1)
+started_root=$(sqlite3 "$db" "select coalesce(started_root_image, '') from instances where name='$name'")
+if [ -n "$botroot" ] && [ "$started_root" != "$botroot" ] && [ "$asleep" != 1 ]; then
+  echo "BOT_ROOT=$botroot but the bot was started on '${started_root:-the host root}': restart it"; exit 1
+fi
 
 echo "== egress locked"
 if [ "$asleep" = 1 ]; then
@@ -63,8 +69,10 @@ info=$(curl -s -m 20 "https://api.telegram.org/bot$token/getWebhookInfo")
 hook_url=$(echo "$info" | sed -n 's/.*"url":"\([^"]*\)".*/\1/p')
 echo "mode $mode, webhook url '${hook_url}'"
 if [ "$mode" = webhook ]; then
-  host=$(. /etc/druzhok/druzhok.env; echo "$PHX_HOST")
-  [ "$hook_url" = "https://$host/telegram/webhook/$name" ] || { echo "webhook not registered to druzhok"; exit 1; }
+  # Webhook.public_url/1: BOT_WEBHOOK_HOST when set, else PHX_HOST. A bot
+  # registers at its start, so one started before a change still has the old host.
+  host=$(. /etc/druzhok/druzhok.env; echo "${BOT_WEBHOOK_HOST:-$PHX_HOST}")
+  [ "$hook_url" = "https://$host/telegram/webhook/$name" ] || { echo "webhook registered to '$hook_url', expected https://$host/telegram/webhook/$name (restart the bot after a host change)"; exit 1; }
   err_at=$(echo "$info" | sed -n 's/.*"last_error_date":\([0-9]*\).*/\1/p')
   if [ -n "$err_at" ] && [ $(( $(date +%s) - err_at )) -lt 600 ]; then
     echo "Telegram reports a delivery error in the last 10 min: $(echo "$info" | sed -n 's/.*"last_error_message":"\([^"]*\)".*/\1/p')"; exit 1
@@ -110,7 +118,7 @@ echo "== hermes install: $hermes_tree (python: $venv_bin/python)"
 # --check imports every private hermes name the script uses, so a hermes update
 # that renames one fails here instead of in an owner's save.
 echo "== panel save script"
-script=/usr/local/lib/druzhok/panel-save.py
+script=/usr/local/lib/bot-tools/panel-save.py
 cmp -s "$ops/../apps/druzhok/priv/panel-save/save.py" "$script" || { echo "$script is missing or stale: install it (CLAUDE.md, deploy recipe)"; exit 1; }
 [ "$(stat -c %U "$script")" = root ] || { echo "$script is not root's"; exit 1; }
 check=$(druzhok-ctl exec "$name" "$venv_bin/python" -I "$script" --check || true)
@@ -121,7 +129,7 @@ echo "$check"
 # read_file's scan hints and PDF compression need poppler and ghostscript.
 echo "== document libraries"
 druzhok-ctl exec "$name" "$venv_bin/python" -I -c 'import docx, openpyxl, pptx, pypdf, pdfplumber, pypdfium2, reportlab, matplotlib, segno' \
-  || { echo "document libraries missing: install hermes with --extra documents --extra documents-pdf --extra druzhok-docs"; exit 1; }
+  || { echo "document libraries missing: install hermes with --extra documents --extra documents-pdf --extra docs-convert"; exit 1; }
 for bin in gs pdftoppm pdftotext; do
   command -v "$bin" >/dev/null || { echo "$bin missing: apt-get install ghostscript poppler-utils"; exit 1; }
 done
@@ -188,7 +196,8 @@ check_view "exec" "$(druzhok-ctl exec "$name" /bin/sh -c "$probe" || true)"
 if [ "$asleep" != 1 ]; then
   pid=$(systemctl show -p MainPID --value "hermes@$name.service")
   if [ "${pid:-0}" -gt 0 ] && awk '$5 == "/data" { for (i = 6; i <= NF; i++) if ($i == "-") { if ($(i+1) == "tmpfs") f = 1; break } } END { exit !f }' "/proc/$pid/mountinfo"; then
-    check_view "unit" "$(nsenter -t "$pid" -m -S "$uid" -G "$(id -g "bot-$name")" -- /bin/sh -c "$probe" || true)"
+    # -r: a root bot's own / (its image), not the host's.
+    check_view "unit" "$(nsenter -t "$pid" -m -r -S "$uid" -G "$(id -g "bot-$name")" -- /bin/sh -c "$probe" || true)"
   else
     echo "unit: old unit (started before the sandbox), restart to apply"
   fi
@@ -259,6 +268,66 @@ print(json.dumps(out))'
   cfg=$(druzhok-ctl exec "$name" /bin/grep -c '127\.0\.0\.1:4000' "/data/tenants/$name/config.yaml" || true)
   [ "${cfg:-0}" = 0 ] || { echo "config.yaml still names 127.0.0.1:4000 ($cfg line(s)): restart the bot"; exit 1; }
   echo "netns $name: $netaddr, gateway and Telegram only"
+fi
+
+# A bot on its own minimal root (gVisor phase 2, ops/build-root): only its own
+# name, no host software, no druzhok in what it can read. As the bot, in its
+# unit's namespaces (exec when asleep, which runs on the same root).
+echo "== own root image"
+if [ -z "$botroot" ]; then
+  echo "host root (root_image unset)"
+else
+  [ -d "/data/opt/root-$botroot" ] || { echo "no image /data/opt/root-$botroot"; exit 1; }
+  rootprobe='
+echo "passwd:$(wc -l < /etc/passwd)"
+echo "localbin:$(ls -A /usr/local/bin | tr "\n" " ")"
+echo "net:$(ls -A /sys/class/net | tr "\n" " ")"
+others=$(grep -o "/data/tenants/[^/ ]*" /proc/net/unix | sort -u | grep -vx "/data/tenants/$1" || true)
+echo "unix:${others:-own}"
+for p in /usr/lib/libreoffice /usr/bin/python3 /usr/local/sbin/druzhok-ctl /etc/druzhok /usr/lib/systemd/systemd; do
+  [ -e "$p" ] && echo "hostsw:$p"
+done
+for t in "ffmpeg -version" "gs -v" "pdftotext -v" "git --version" "bash -c true" "soffice --version"; do
+  $t >/dev/null 2>&1 || echo "tool:$t"
+done
+hits=$( { grep -Il -i druzhok /proc/self/environ "$HERMES_HOME/config.yaml" /proc/self/mountinfo 2>/dev/null
+  grep -rIl -i druzhok "$HERMES_HOME/locales" /usr/local/lib/bot-tools /usr/local/bin /sys/block /sys/devices/virtual/block 2>/dev/null
+  grep -rIl -i druzhok --exclude-dir=tests --exclude-dir=__pycache__ /opt/hermes/ 2>/dev/null; } | tr "\n" " ")
+echo "druzhok:$hits"
+true'
+  if [ "$asleep" = 1 ]; then
+    res=$(druzhok-ctl exec "$name" /bin/bash -c "$rootprobe" probe "$name" || true)
+  else
+    pid=$(systemctl show -p MainPID --value "hermes@$name.service")
+    # By identity: inside its own mount namespace the unit's root reads as "/".
+    [ "$(stat -L -c %d:%i "/proc/$pid/root/")" = "$(stat -c %d:%i "/data/opt/root-$botroot/")" ] ||
+      { echo "hermes does not run on root-$botroot: restart it"; exit 1; }
+    # The probe's own environ is nsenter's: read hermes's from the host.
+    envhits=$(tr '\0' '\n' < "/proc/$pid/environ" | grep -i druzhok | grep -v '^DRUZHOK_\(GROUP_CHATS\|SITES_ENABLED\)=' || true)
+    [ -z "$envhits" ] || { echo "hermes's environment names druzhok: $(echo "$envhits" | cut -d= -f1 | tr '\n' ' ')"; exit 1; }
+    res=$(nsenter -t "$pid" -m -n -r -S "$uid" -G "$(id -g "bot-$name")" -- /usr/bin/env -i PATH=/opt/hermes/.venv/bin:/usr/local/bin:/usr/bin:/bin \
+      HERMES_HOME="/data/tenants/$name" /bin/bash -c "$rootprobe" probe "$name" || true)
+  fi
+  echo "$res"
+  rf() { printf '%s\n' "$res" | sed -n "s/^$1://p"; }
+  [ "$(rf passwd)" = 3 ] || { echo "/etc/passwd has $(rf passwd) line(s), not 3"; exit 1; }
+  [ "$(rf localbin)" = "libreoffice soffice " ] || { echo "/usr/local/bin holds: $(rf localbin)"; exit 1; }
+  [ "$(rf net)" = "eth0 lo " ] || { echo "/sys/class/net shows: $(rf net)"; exit 1; }
+  [ "$(rf unix)" = own ] || { echo "/proc/net/unix shows other bots' sockets: $(rf unix)"; exit 1; }
+  ! printf '%s\n' "$res" | grep '^hostsw:' || { echo "host software is visible in the root"; exit 1; }
+  ! printf '%s\n' "$res" | grep '^tool:' || { echo "the tools above do not run in the root"; exit 1; }
+  # Until the cleanup step drops them, the env file still carries DRUZHOK_GROUP_CHATS and
+  # DRUZHOK_SITES_ENABLED, so /proc/self/environ of an exec job names them: an asleep bot's
+  # environ hit is the env file's and is reported, not failed, while they are written.
+  hits=$(rf druzhok)
+  if [ "$asleep" = 1 ] && [ "$hits" = "/proc/self/environ " ] && grep -q '^DRUZHOK_\(GROUP_CHATS\|SITES_ENABLED\)=' "$envf"; then
+    echo "environ: only the old DRUZHOK_* env names (dropped at the cleanup step)"; hits=""
+  fi
+  [ -z "$hits" ] || { echo "druzhok is readable by the bot in: $hits"; exit 1; }
+  # Every hermes tree a bot can read under /data/opt (the old unsanitized ones are removed at rollout).
+  trees=$(for t in /data/opt/hermes-*/; do grep -rIl -i druzhok --exclude-dir=tests --exclude-dir=__pycache__ "$t" 2>/dev/null | head -n 1 || true; done)
+  [ -z "$trees" ] || { echo "a hermes tree under /data/opt names druzhok: $trees"; exit 1; }
+  echo "root-$botroot: own passwd, image tools only, nothing names druzhok"
 fi
 
 # The backup copies a bot's databases with this helper, as the bot and

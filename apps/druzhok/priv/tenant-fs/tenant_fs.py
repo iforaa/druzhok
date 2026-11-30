@@ -257,7 +257,7 @@ def op_write(root, op):
         # Written under a name of our own, then renamed over the target
         # (rename replaces a link, never follows it) or, for a seed, linked
         # into place (link fails if anything is there).
-        tmp = ".druzhok-tmp-" + os.urandom(12).hex()
+        tmp = ".tenant-fs-tmp-" + os.urandom(12).hex()
         try:
             f = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=fd)
         except OSError as e:
