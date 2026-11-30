@@ -210,8 +210,18 @@ install -m 0755 -o root -g root "$OPS/docs-convert" /usr/local/lib/druzhok/docs-
 install -m 0755 -o root -g root "$OPS/../apps/druzhok/priv/tenant-fs/tenant_fs.py" /usr/local/lib/druzhok/tenant-fs
 # The backup's database copies, made as each file's owner (ops/druzhok-backup).
 install -m 0755 -o root -g root "$OPS/../apps/druzhok/priv/sqlite-copy/sqlite_copy.py" /usr/local/lib/druzhok/sqlite-copy
+# The same helper inside a gvisor bot's sandbox (druzhok-ctl db-copy), on the
+# hermes venv's python: the image has none.
+install -m 0644 -o root -g root "$OPS/../apps/druzhok/priv/sqlite-copy/sqlite_copy.py" /usr/local/lib/bot-tools/sqlite-copy.py
 install -m 0755 -o root -g root "$OPS/soffice-shim" /usr/local/bin/soffice
 ln -sfn soffice /usr/local/bin/libreoffice
+
+step "gVisor (runsc, for bots with runtime=gvisor)"
+# The pinned release, sha512 checked (ops/install-runsc). No bot uses it until
+# one is set to runtime=gvisor on an image with tini (sudo ops/build-root).
+apt-get install -y -q --no-install-recommends bzip2 >/dev/null
+"$OPS/install-runsc"
+install -d -m 0711 -o root -g root /data/sandbox-stage
 
 step "off-site backups (restic to Beget S3)"
 # Keys and the encryption password come from `druzhok-backup set-keys`, by hand;

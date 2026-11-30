@@ -844,9 +844,10 @@ defmodule Druzhok.Ops.DruzhokCtlTest do
     # root_props' output, run alone with the same stubs' paths.
     defp props(dir) do
       script =
-        File.read!(@ctl)
-        |> then(&Regex.run(~r/^root_props\(\) \{.*?^\}\n/ms, &1))
-        |> hd()
+        for f <- ~w(root_props root_mounts), into: "" do
+          [fun] = Regex.run(~r/^#{f}\(\) \{.*?^\}\n/ms, File.read!(@ctl))
+          fun
+        end
 
       body = """
       die() { echo "$*" >&2; exit 1; }

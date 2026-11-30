@@ -48,6 +48,7 @@ defmodule Druzhok.Ops.BuildRootTest do
       printf 'root:x:0:\\n' > "$t"/etc/group
       echo 'root:*:1::::::' > "$t"/etc/shadow
       : > "$t"/dev/null
+      : > "$t"/usr/bin/tini
       echo copyright > "$t"/usr/share/doc/bash/copyright
       echo x > "$t"/var/lib/apt/lists/x
       echo 127.0.0.53 > "$t"/etc/resolv.conf
@@ -120,6 +121,12 @@ defmodule Druzhok.Ops.BuildRootTest do
     assert {out, 1, log} = build_root(dir, [])
     assert out =~ "never rebuilt in place"
     assert log == ""
+  end
+
+  test "an image without tini fails the build: a gvisor bot's PID 1", %{dir: dir} do
+    assert {out, 1, _} = build_root(dir, [], debootstrap_extra: ~s(rm -f "$t"/usr/bin/tini))
+    assert out =~ "/usr/bin/tini is not a plain file"
+    assert File.read!(@script) =~ ~r/^PACKAGES=\(.* tini/m
   end
 
   test "a forbidden tool or the word druzhok fails the build and leaves nothing", %{dir: dir} do

@@ -1,8 +1,10 @@
 #!/usr/bin/python3 -I
 """sqlite-copy: a consistent copy of one SQLite file, made as the file's owner.
 
-Installed root-owned at /usr/local/lib/druzhok/sqlite-copy and run by
-ops/druzhok-backup as root, with an empty environment:
+Installed root-owned twice: in the host's helper dir, run by the nightly
+backup as root with an empty environment, and in bot-tools, run as the bot
+itself inside its sandbox with the hermes venv's python (gVisor bots, whose
+files the host must not open while the sandbox runs):
 
     sqlite-copy <uid> <gid> <src> <dest>
 

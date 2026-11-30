@@ -24,16 +24,19 @@ SUITE=noble
 DRUZHOK_ENV=/etc/druzhok/druzhok.env
 # Only these, with their dependencies, on top of debootstrap's minbase. No
 # python3 (hermes and the shim use the hermes venv), no LibreOffice (the host's
-# converter), no build tools, nftables, systemd, sudo, curl or wget.
-PACKAGES=(bash coreutils findutils grep sed gawk procps ca-certificates tzdata git sqlite3
+# converter), no build tools, nftables, systemd, sudo, curl or wget. tini is a
+# gvisor bot's PID 1 (it reaps the orphans hermes would not; druzhok-ctl
+# root-check refuses an image without it for gvisor).
+PACKAGES=(bash coreutils findutils grep sed gawk procps ca-certificates tzdata git sqlite3 tini
   ffmpeg ghostscript poppler-utils fonts-liberation fonts-dejavu-core
   fonts-crosextra-carlito fonts-crosextra-caladea fontconfig)
 # What must never be in an image, whatever pulled it in.
 FORBIDDEN=(usr/bin/python3 usr/bin/soffice usr/lib/libreoffice usr/bin/sudo usr/bin/curl
   usr/bin/wget usr/sbin/nft bin/systemctl usr/bin/systemctl usr/bin/gcc usr/bin/make)
-# The paths druzhok-ctl and the base unit mount onto. systemd makes a missing
-# target inside the image, which every bot shares, so each must be here.
-MOUNT_POINTS=(data run var tmp proc sys dev usr/local/sbin usr/local/bin/soffice
+# The paths druzhok-ctl and the base unit mount onto. systemd (and runsc, for a
+# gvisor bot's sandbox) makes a missing target inside the image, which every
+# bot shares, so each must be here.
+MOUNT_POINTS=(data run var tmp var/tmp var/backups proc sys dev usr/local/sbin usr/local/bin/soffice
   usr/local/bin/libreoffice usr/local/lib/bot-tools etc/passwd etc/group)
 
 die() { echo "build-root: $*" >&2; exit 1; }
@@ -118,7 +121,7 @@ fix_up() {
   rm -f "$d/etc/shadow" "$d/etc/gshadow" "$d/etc/passwd-" "$d/etc/group-" "$d/etc/shadow-" "$d/etc/gshadow-"
   # The symlink update-hermes flips, resolved at exec time on the host and here.
   mkdir -p "$d/opt"; rm -rf "$d/opt/hermes"; ln -s /data/opt/hermes "$d/opt/hermes"
-  mkdir -p "$d/data" "$d/usr/local/lib/bot-tools" "$d/usr/local/bin" "$d/usr/local/sbin"
+  mkdir -p "$d/data" "$d/usr/local/lib/bot-tools" "$d/usr/local/bin" "$d/usr/local/sbin" "$d/var/backups" "$d/var/tmp"
   : > "$d/usr/local/bin/soffice"; : > "$d/usr/local/bin/libreoffice"
   chmod 0755 "$d/usr/local/bin/soffice" "$d/usr/local/bin/libreoffice"
   # PrivateDevices= gives every bot its own /dev.
@@ -139,6 +142,7 @@ self_check_run() {
   in_root pdftoppm -v >/dev/null 2>&1
   in_root git --version >/dev/null
   in_root sqlite3 -version >/dev/null
+  in_root tini --version >/dev/null
   in_root bash -c true
   local fonts
   fonts=$(in_root fc-list | grep -c . || true)
@@ -156,6 +160,7 @@ self_check_tree() {
   done
   [ ! -s "$build/etc/passwd" ] && [ ! -s "$build/etc/group" ] || die "passwd or group is not empty"
   [ "$(readlink "$build/opt/hermes")" = /data/opt/hermes ] || die "/opt/hermes is not the link to /data/opt/hermes"
+  [ -f "$build/usr/bin/tini" ] && [ ! -L "$build/usr/bin/tini" ] || die "/usr/bin/tini is not a plain file"
   hits=$(grep -rIl -i druzhok "$build" 2>/dev/null || true)
   [ -z "$hits" ] || die "the image names druzhok: $hits"
   echo "image checked: no forbidden tools, every mount point, no druzhok"
