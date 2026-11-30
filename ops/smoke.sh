@@ -290,7 +290,10 @@ done
 for t in "ffmpeg -version" "gs -v" "pdftotext -v" "git --version" "bash -c true" "soffice --version"; do
   $t >/dev/null 2>&1 || echo "tool:$t"
 done
-hits=$( { grep -Il -i druzhok /proc/self/environ "$HERMES_HOME/config.yaml" /proc/self/mountinfo 2>/dev/null
+# A bot whose own name holds the word (druzhok_dc0e) may see its own name: that is not a leak.
+nm="$1"
+own() { local f; for f in "$@"; do [ -r "$f" ] && tr "\0" "\n" < "$f" | sed "s/$nm//g" | grep -qi druzhok && echo "$f"; done; true; }
+hits=$( { own /proc/self/environ "$HERMES_HOME/config.yaml" /proc/self/mountinfo
   grep -rIl -i druzhok "$HERMES_HOME/locales" /usr/local/lib/bot-tools /usr/local/bin /sys/block /sys/devices/virtual/block 2>/dev/null
   grep -rIl -i druzhok --exclude-dir=tests --exclude-dir=__pycache__ /opt/hermes/ 2>/dev/null; } | tr "\n" " ")
 echo "druzhok:$hits"
@@ -303,7 +306,7 @@ true'
     [ "$(stat -L -c %d:%i "/proc/$pid/root/")" = "$(stat -c %d:%i "/data/opt/root-$botroot/")" ] ||
       { echo "hermes does not run on root-$botroot: restart it"; exit 1; }
     # The probe's own environ is nsenter's: read hermes's from the host.
-    envhits=$(tr '\0' '\n' < "/proc/$pid/environ" | grep -i druzhok | grep -v '^DRUZHOK_\(GROUP_CHATS\|SITES_ENABLED\)=' || true)
+    envhits=$(tr '\0' '\n' < "/proc/$pid/environ" | sed "s/$name//g" | grep -i druzhok | grep -v '^DRUZHOK_\(GROUP_CHATS\|SITES_ENABLED\)=' || true)
     [ -z "$envhits" ] || { echo "hermes's environment names druzhok: $(echo "$envhits" | cut -d= -f1 | tr '\n' ' ')"; exit 1; }
     res=$(nsenter -t "$pid" -m -n -r -S "$uid" -G "$(id -g "bot-$name")" -- /usr/bin/env -i PATH=/opt/hermes/.venv/bin:/usr/local/bin:/usr/bin:/bin \
       HERMES_HOME="/data/tenants/$name" /bin/bash -c "$rootprobe" probe "$name" || true)
