@@ -299,7 +299,9 @@ true'
     res=$(druzhok-ctl exec "$name" /bin/bash -c "$rootprobe" probe "$name" || true)
   else
     pid=$(systemctl show -p MainPID --value "hermes@$name.service")
-    [ "$(readlink "/proc/$pid/root")" = "/data/opt/root-$botroot" ] || { echo "hermes runs on $(readlink "/proc/$pid/root"), not root-$botroot: restart it"; exit 1; }
+    # By identity: inside its own mount namespace the unit's root reads as "/".
+    [ "$(stat -L -c %d:%i "/proc/$pid/root/")" = "$(stat -c %d:%i "/data/opt/root-$botroot/")" ] ||
+      { echo "hermes does not run on root-$botroot: restart it"; exit 1; }
     # The probe's own environ is nsenter's: read hermes's from the host.
     envhits=$(tr '\0' '\n' < "/proc/$pid/environ" | grep -i druzhok | grep -v '^DRUZHOK_\(GROUP_CHATS\|SITES_ENABLED\)=' || true)
     [ -z "$envhits" ] || { echo "hermes's environment names druzhok: $(echo "$envhits" | cut -d= -f1 | tr '\n' ' ')"; exit 1; }
@@ -323,7 +325,7 @@ true'
   fi
   [ -z "$hits" ] || { echo "druzhok is readable by the bot in: $hits"; exit 1; }
   # Every hermes tree a bot can read under /data/opt (the old unsanitized ones are removed at rollout).
-  trees=$(for t in /data/opt/hermes-*/; do grep -rIl -i druzhok --exclude-dir=tests --exclude-dir=__pycache__ "$t" 2>/dev/null | head -n 1; done)
+  trees=$(for t in /data/opt/hermes-*/; do grep -rIl -i druzhok --exclude-dir=tests --exclude-dir=__pycache__ "$t" 2>/dev/null | head -n 1 || true; done)
   [ -z "$trees" ] || { echo "a hermes tree under /data/opt names druzhok: $trees"; exit 1; }
   echo "root-$botroot: own passwd, image tools only, nothing names druzhok"
 fi

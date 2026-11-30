@@ -16,6 +16,10 @@
 set -euo pipefail
 
 OPT=/data/opt
+# Where an image is built: root-only and outside /data/opt, which every bot has
+# bound (recursively) while the build has /proc mounted in it. On /data, so the
+# finished image moves into /data/opt with a rename.
+BUILD_ROOT_DIR=/data/.bot-root-build
 SUITE=noble
 DRUZHOK_ENV=/etc/druzhok/druzhok.env
 # Only these, with their dependencies, on top of debootstrap's minbase. No
@@ -62,10 +66,11 @@ build_image() {
   local date image mirror_url
   date=$(date -u +%Y%m%d)
   image="$OPT/root-$date"
-  build="$OPT/.root-$date.build"
+  build="$BUILD_ROOT_DIR/root-$date"
   [ ! -e "$image" ] || die "$image exists: an image is never rebuilt in place (build tomorrow, or remove it if no bot uses it)"
   command -v debootstrap >/dev/null || die "debootstrap missing: apt-get install debootstrap"
   mirror_url=$(mirror)
+  install -d -m 0700 -o root -g root "$BUILD_ROOT_DIR"
   # A build that died earlier the same day.
   if [ -e "$build" ]; then unmount_build; rm -rf --one-file-system -- "$build"; fi
   trap cleanup EXIT
@@ -94,6 +99,7 @@ build_image() {
   self_check_tree
   chown -R root:root "$build"
   chmod -R a+rX "$build"
+  mountpoint -q "$build/proc" && die "$build/proc is still mounted"
   mv "$build" "$image"
   trap - EXIT
   echo "built $image: set a bot to it with ops/druzhok set <bot> root_image=$date"
@@ -155,17 +161,18 @@ self_check_tree() {
 
 # The dates the rows name, and the images processes run on.
 prune() {
-  local db names live newest img date pid r images
+  local db names live newest img date r images
   # shellcheck source=/dev/null
   db=$(. "$DRUZHOK_ENV"; echo "${DATABASE_PATH:-}")
   [ -n "$db" ] && [ -r "$db" ] || die "cannot read the druzhok database ($DRUZHOK_ENV DATABASE_PATH): nothing pruned"
   names=$(sqlite3 "$db" "select root_image from instances where root_image is not null union select started_root_image from instances where started_root_image is not null") ||
     die "the database query failed: nothing pruned"
-  live=""
+  # By identity, not by name: a unit's (or an exec job's) root is its mount
+  # namespace's root mount, so readlink of /proc/<pid>/root says "/".
+  live=" "
   for r in /proc/[0-9]*/root; do
-    pid=${r#/proc/}; pid=${pid%/root}
-    r=$(readlink "/proc/$pid/root" 2>/dev/null || true)
-    case "$r" in "$OPT"/root-*) live="$live ${r#"$OPT"/root-}" ;; esac
+    r=$(stat -L -c %d:%i "$r/" 2>/dev/null || true)
+    [ -n "$r" ] && live="$live$r "
   done
   images=()
   for img in "$OPT"/root-[0-9]*; do
@@ -178,7 +185,7 @@ prune() {
     [[ "$date" =~ ^[0-9]{8}$ ]] || continue
     if [ "$img" = "$newest" ]; then echo "keep $img (newest)"; continue; fi
     if printf '%s\n' "$names" | grep -qx "$date"; then echo "keep $img (named by a bot)"; continue; fi
-    case " $live " in *" $date "*) echo "keep $img (a process runs on it)"; continue ;; esac
+    case "$live" in *" $(stat -c %d:%i "$OPT/$img/") "*) echo "keep $img (a process runs on it)"; continue ;; esac
     rm -rf --one-file-system -- "${OPT:?}/$img"
     echo "removed $img"
   done

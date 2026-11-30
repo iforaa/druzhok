@@ -28,6 +28,16 @@ defmodule Druzhok.Ops.BuildRootTest do
     mount() { echo "mount $*" >> #{calls}; }
     umount() { echo "umount $*" >> #{calls}; }
     mountpoint() { return 1; }
+    install() { mkdir -p "${@: -1}"; }
+    # GNU stat's %d:%i, from the path's name: /proc/<pid>/root/ is "live" when the
+    # file proc/<pid> under the test dir names an image.
+    stat() {
+      local p=${@: -1}
+      case "$p" in
+        /proc/*/root/) cat "#{dir}/proc/$(echo "$p" | cut -d/ -f3)" 2>/dev/null || return 1 ;;
+        *) echo "1:$(basename "$p")" ;;
+      esac
+    }
     debootstrap() {
       echo "debootstrap $*" >> #{calls}
       local t=$4
@@ -52,9 +62,10 @@ defmodule Druzhok.Ops.BuildRootTest do
     """
 
     script =
-      File.read!(@script)
+      File.read!(Keyword.get(opts, :script, @script))
       |> String.replace(~S<[ "$(id -u)" -eq 0 ] || die "must run as root">, "")
       |> String.replace("OPT=/data/opt", "OPT=#{dir}/opt")
+      |> String.replace("BUILD_ROOT_DIR=/data/.bot-root-build", "BUILD_ROOT_DIR=#{dir}/build")
       |> String.replace("DRUZHOK_ENV=/etc/druzhok/druzhok.env", "DRUZHOK_ENV=#{dir}/druzhok.env")
 
     File.write!(Path.join(dir, "druzhok.env"), "DATABASE_PATH=#{dir}/db\n")
@@ -98,8 +109,10 @@ defmodule Druzhok.Ops.BuildRootTest do
 
     # The sources include the security pocket.
     assert File.read!(Path.join(image, "etc/apt/sources.list")) =~ "noble-security"
-    # No build dir left.
+    # Built outside /data/opt (bots have it bound), and nothing left there.
+    assert log =~ "debootstrap --variant=minbase --components=main,universe noble #{dir}/build/root-#{today()}"
     assert File.ls!(Path.join(dir, "opt")) == ["root-#{today()}"]
+    assert File.ls!(Path.join(dir, "build")) == []
   end
 
   test "an existing image is never rebuilt", %{dir: dir} do
@@ -114,6 +127,7 @@ defmodule Druzhok.Ops.BuildRootTest do
       assert {out, 1, _} = build_root(dir, [], debootstrap_extra: extra)
       assert out =~ "python3 is in the image" or out =~ "names druzhok", out
       assert File.ls!(Path.join(dir, "opt")) == []
+      assert File.ls!(Path.join(dir, "build")) == []
     end
   end
 
@@ -134,6 +148,23 @@ defmodule Druzhok.Ops.BuildRootTest do
                ~w(hermes-0.23.1-6 root-20261115 root-20261201)
     end
 
+    # A unit's root is its mount namespace's root: readlink says "/", so it is
+    # matched by device and inode, which the stat stub fakes by name.
+    test "keeps an image a process runs on, which no row names", %{dir: dir} do
+      images(dir, ~w(20261101 20261115 20261201))
+      File.mkdir_p!(Path.join(dir, "proc"))
+      File.write!(Path.join(dir, "proc/1"), "1:root-20261101\n")
+
+      script =
+        File.read!(@script)
+        |> String.replace("for r in /proc/[0-9]*/root; do", "for r in /proc/1/root; do")
+
+      File.write!(Path.join(dir, "patched"), script)
+      assert {out, 0, _} = build_root(dir, ["--prune"], script: Path.join(dir, "patched"))
+      assert out =~ "keep root-20261101 (a process runs on it)"
+      assert out =~ "removed root-20261115"
+    end
+
     test "without a readable database nothing is pruned", %{dir: dir} do
       images(dir, ~w(20261101 20261201))
       File.write!(Path.join(dir, "druzhok.env"), "DATABASE_PATH=#{dir}/missing\n")
@@ -142,6 +173,7 @@ defmodule Druzhok.Ops.BuildRootTest do
         File.read!(@script)
         |> String.replace(~S<[ "$(id -u)" -eq 0 ] || die "must run as root">, "")
         |> String.replace("OPT=/data/opt", "OPT=#{dir}/opt")
+      |> String.replace("BUILD_ROOT_DIR=/data/.bot-root-build", "BUILD_ROOT_DIR=#{dir}/build")
         |> String.replace("DRUZHOK_ENV=/etc/druzhok/druzhok.env", "DRUZHOK_ENV=#{dir}/druzhok.env")
 
       {out, 1} = System.cmd("bash", ["-c", script, "build-root", "--prune"], stderr_to_stdout: true)
