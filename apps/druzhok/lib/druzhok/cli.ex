@@ -139,7 +139,7 @@ defmodule Druzhok.CLI do
       if inst.disk_limit_result == :no_user,
         do: IO.puts("disk limit: set at first start (the bot never started)")
 
-      for key <- ~w(net_isolated root_image),
+      for key <- ~w(net_isolated root_image runtime),
           Enum.any?(Map.keys(attrs), &(to_string(&1) == key)),
           do: IO.puts("#{key}: takes effect at the bot's next start (restart it when idle)")
 
@@ -427,6 +427,9 @@ defmodule Druzhok.CLI do
     do:
       {:error,
        "saved, but the disk limit was not set on the host: #{inspect(reason)}; try disk-apply"}
+
+  defp explain({:error, {:sandbox_check, date, why}}),
+    do: {:error, "not saved: this host cannot run a gvisor bot on root-#{date}: #{why}"}
 
   defp explain({:error, reason}) when not is_binary(reason), do: {:error, inspect(reason)}
   defp explain(other), do: other

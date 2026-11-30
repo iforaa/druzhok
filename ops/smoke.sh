@@ -44,6 +44,14 @@ started_root=$(sqlite3 "$db" "select coalesce(started_root_image, '') from insta
 if [ -n "$botroot" ] && [ "$started_root" != "$botroot" ] && [ "$asleep" != 1 ]; then
   echo "BOT_ROOT=$botroot but the bot was started on '${started_root:-the host root}': restart it"; exit 1
 fi
+# A bot in its own gVisor sandbox (gVisor phase 3): from the same env file.
+runtime=$(sed -n 's/^BOT_RUNTIME="\(.*\)"$/\1/p' "$envf" | head -n 1)
+runtime=${runtime:-native}
+started_rt=$(sqlite3 "$db" "select coalesce(started_runtime, 'native') from instances where name='$name'")
+if [ "$runtime" != "$started_rt" ] && [ "$asleep" != 1 ]; then
+  echo "BOT_RUNTIME=$runtime but the bot was started $started_rt: restart it"; exit 1
+fi
+gvisor() { [ "$runtime" = gvisor ]; }
 
 echo "== egress locked"
 if [ "$asleep" = 1 ]; then
@@ -87,8 +95,13 @@ if [ "$mode" = webhook ]; then
     [ -z "$paused" ] || { echo "relay paused: $paused"; exit 1; }
     echo "webhook registered to druzhok, nothing stuck in the queue"
   else
-    # An isolated bot's listener is in its netns, on its own address.
-    if [ -n "$netaddr" ]; then
+    # An isolated bot's listener is in its netns, on its own address; a gvisor
+    # bot's is in its sandbox's own network stack, which the host's ss does not
+    # see: the relay's own connect is the check (only that netns has the address).
+    if gvisor; then
+      timeout 5 bash -c "exec 3<>/dev/tcp/$netaddr/$port" 2>/dev/null || { echo "nothing answers on $netaddr:$port"; exit 1; }
+      owners="uid:$uid"
+    elif [ -n "$netaddr" ]; then
       owners=$(ip netns exec "$name" ss -ltnHe "sport = :$port" | grep -o 'uid:[0-9]*' | sort -u || true)
       ip netns exec "$name" ss -ltnH "sport = :$port" | awk '{print $4}' | grep -qx "$netaddr:$port" ||
         { echo "no listener on $netaddr:$port in netns $name"; exit 1; }
@@ -109,7 +122,14 @@ fi
 # The hermes install the unit runs (its ExecStart, so a canary drop-in on a new
 # install is the one tested, not /opt/hermes before the flip). druzhok-ctl exec's
 # own PATH is /opt/hermes's, so every check below names this python itself.
-venv_bin=$(systemctl show -p ExecStart --value "hermes@$name.service" | sed -n 's|.*path=\([^ ;]*\)/hermes .*|\1|p' | head -1 || true)
+# A gvisor bot's ExecStart is druzhok-ctl sandbox-run: its tree is update-hermes's
+# per-bot file, else /opt/hermes.
+if gvisor; then
+  venv_bin=$(head -n 1 "/var/lib/bot-root/$name/hermes-tree" 2>/dev/null || true)
+  venv_bin=${venv_bin:+$venv_bin/.venv/bin}
+else
+  venv_bin=$(systemctl show -p ExecStart --value "hermes@$name.service" | sed -n 's|.*path=\([^ ;]*\)/hermes .*|\1|p' | head -1 || true)
+fi
 venv_bin=${venv_bin:-/opt/hermes/.venv/bin}
 hermes_tree=${venv_bin%/.venv/bin}
 echo "== hermes install: $hermes_tree (python: $venv_bin/python)"
@@ -193,7 +213,10 @@ check_view() { # where, output
 }
 echo "== what the bot can see"
 check_view "exec" "$(druzhok-ctl exec "$name" /bin/sh -c "$probe" || true)"
-if [ "$asleep" != 1 ]; then
+if gvisor; then
+  # exec above ran inside the running sandbox (or, asleep, on the same root).
+  echo "unit: gvisor, the exec view is the sandbox's"
+elif [ "$asleep" != 1 ]; then
   pid=$(systemctl show -p MainPID --value "hermes@$name.service")
   if [ "${pid:-0}" -gt 0 ] && awk '$5 == "/data" { for (i = 6; i <= NF; i++) if ($i == "-") { if ($(i+1) == "tmpfs") f = 1; break } } END { exit !f }' "/proc/$pid/mountinfo"; then
     # -r: a root bot's own / (its image), not the host's.
@@ -239,7 +262,9 @@ for spec in ["10.77.0.1:4000", tg + ":443"] + sys.argv[1:]:
         s.close()
 out["_tg"] = tg
 print(json.dumps(out))'
-  if [ "$asleep" = 1 ]; then
+  if [ "$asleep" = 1 ] || gvisor; then
+    # Asleep: the netns itself. A gvisor bot: inside its sandbox, whose network
+    # stack is its own (exec runs there while it is awake).
     # shellcheck disable=SC2086
     res=$(druzhok-ctl exec "$name" "$venv_bin/python" -I -c "$netprobe" $closed || true)
   else
@@ -298,7 +323,15 @@ hits=$( { own /proc/self/environ "$HERMES_HOME/config.yaml" /proc/self/mountinfo
   grep -rIl -i druzhok --exclude-dir=tests --exclude-dir=__pycache__ /opt/hermes/ 2>/dev/null; } | tr "\n" " ")
 echo "druzhok:$hits"
 true'
-  if [ "$asleep" = 1 ]; then
+  if gvisor && [ "$asleep" != 1 ]; then
+    # The sandbox's root is the bundle's (sandbox-run), and hermes's environment the bundle's too.
+    bundle=/run/bot-sandbox/$name/config.json
+    [ "$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["root"]["path"])' "$bundle")" = "/data/opt/root-$botroot" ] ||
+      { echo "the sandbox does not run on root-$botroot: restart it"; exit 1; }
+    envhits=$(python3 -I -c 'import json, sys; print("\n".join(json.load(open(sys.argv[1]))["process"]["env"]))' "$bundle" | sed "s/$name//g" | grep -i druzhok || true)
+    [ -z "$envhits" ] || { echo "hermes's environment names druzhok: $(echo "$envhits" | cut -d= -f1 | tr '\n' ' ')"; exit 1; }
+    res=$(druzhok-ctl exec "$name" /bin/bash -c "$rootprobe" probe "$name" || true)
+  elif [ "$asleep" = 1 ]; then
     res=$(druzhok-ctl exec "$name" /bin/bash -c "$rootprobe" probe "$name" || true)
   else
     pid=$(systemctl show -p MainPID --value "hermes@$name.service")
@@ -327,6 +360,47 @@ true'
   echo "root-$botroot: own passwd, image tools only, nothing names druzhok"
 fi
 
+# A bot in its own gVisor sandbox (gVisor phase 3): gVisor's kernel, its own
+# host name, no host CPU model, its own memory limit; tini reaping for hermes;
+# the shared image untouched by the start.
+echo "== gvisor sandbox"
+if ! gvisor; then
+  echo "native (runtime unset)"
+elif [ "$asleep" = 1 ]; then
+  echo "asleep: the sandbox comes with the next wake"
+else
+  runsc=/usr/local/lib/runsc/runsc
+  ps_out=$("$runsc" --root=/run/runsc ps "bot-$name")
+  echo "$ps_out"
+  printf '%s\n' "$ps_out" | awk 'NR > 1 { print $NF }' | grep -qx tini || { echo "no tini in the sandbox"; exit 1; }
+  printf '%s\n' "$ps_out" | awk 'NR > 1 { print $NF }' | grep -q hermes || { echo "no hermes in the sandbox"; exit 1; }
+  [ "$(druzhok-ctl procs "$name")" -ge 1 ] || { echo "procs reads less than 1"; exit 1; }
+  gprobe='
+echo "kernel:$(uname -r)"
+echo "host:$(hostname)"
+echo "cpu:$(grep -m1 "^model name" /proc/cpuinfo | cut -d: -f2- | sed "s/^ *//")"
+echo "mem:$(awk "/^MemTotal:/ {print \$2 * 1024}" /proc/meminfo)"
+echo "init:$(tr "\0" " " < /proc/1/cmdline)"
+true'
+  res=$(druzhok-ctl exec "$name" /bin/bash -c "$gprobe" || true)
+  echo "$res"
+  gf() { printf '%s\n' "$res" | sed -n "s/^$1://p"; }
+  # gVisor reports its own fixed release (seen as 4.19.0-gvisor and plain 4.4.0): it must not be the host's.
+  [ -n "$(gf kernel)" ] && [ "$(gf kernel)" != "$(uname -r)" ] || { echo "uname -r is the host's: $(gf kernel)"; exit 1; }
+  [ "$(gf host)" = bot ] || { echo "hostname is $(gf host), not bot"; exit 1; }
+  host_cpu=$(grep -m1 '^model name' /proc/cpuinfo | cut -d: -f2- | sed 's/^ *//')
+  [ -z "$host_cpu" ] || [ "$(gf cpu)" != "$host_cpu" ] || { echo "the host's CPU model shows: $host_cpu"; exit 1; }
+  max=$(systemctl show -p MemoryMax --value "hermes@$name.service")
+  [[ "$max" =~ ^[0-9]+$ ]] && [ "$(gf mem)" -gt 0 ] && [ "$(gf mem)" -le "$max" ] ||
+    { echo "MemTotal $(gf mem) is not within the unit's MemoryMax $max"; exit 1; }
+  gf init | grep -q '^/usr/bin/tini -- .*/\.venv/bin/hermes gateway run' || { echo "PID 1 is not tini over hermes: $(gf init)"; exit 1; }
+  # runsc makes a missing mount target on the root itself: nothing in the
+  # shared image may be newer than this sandbox's bundle.
+  newer=$(find "/data/opt/root-$botroot" -xdev -newer "/run/bot-sandbox/$name/config.json" -print -quit 2>/dev/null || true)
+  [ -z "$newer" ] || { echo "the start wrote into the shared image: $newer"; exit 1; }
+  echo "gVisor $(gf kernel), host bot, memory $(gf mem) <= $max, tini over hermes, image untouched"
+fi
+
 # The backup copies a bot's databases with this helper, as the bot and
 # non-dumpable (ops/druzhok-backup). One real copy, shaped like stage_db: into
 # a dir the bot owns, then checked by root without trusting that dir.
@@ -336,7 +410,11 @@ cmp -s "$ops/../apps/druzhok/priv/sqlite-copy/sqlite_copy.py" "$helper" || { ech
 cmp -s "$ops/druzhok-backup" /usr/local/sbin/druzhok-backup || { echo "/usr/local/sbin/druzhok-backup is missing or stale: install it (CLAUDE.md, deploy recipe)"; exit 1; }
 [ "$(stat -c %U "$helper")" = root ] && [ "$(stat -c %U /usr/local/sbin/druzhok-backup)" = root ] || { echo "the backup helper or script is not root's"; exit 1; }
 src_db=$(find "/data/tenants/$name" -mindepth 1 -maxdepth 1 -type f -name '*.db' -user "bot-$name" | head -n 1)
-if [ -n "$src_db" ]; then
+if [ -n "$src_db" ] && gvisor; then
+  # Never past the bot's lock (a wake may start the sandbox mid-copy, and SQLite
+  # locks do not cross it): db-copy below, which takes it, only.
+  echo "gvisor: the host helper runs only through db-copy"
+elif [ -n "$src_db" ]; then
   work=$(mktemp -d /data/.smoke-copy.XXXXXX)
   chown "bot-$name:bot-$name" "$work"; chmod 0700 "$work"
   if env -i PATH=/usr/bin:/bin timeout -k 5 60 "$helper" "$uid" "$(id -g "bot-$name")" "$src_db" "$work/copy" \
@@ -346,6 +424,19 @@ if [ -n "$src_db" ]; then
   else
     rm -rf "$work"; echo "the backup helper did not copy $src_db as the bot"; exit 1
   fi
+fi
+if [ -n "$src_db" ]; then
+  # And as druzhok-backup does now: through druzhok-ctl db-copy (inside a
+  # running sandbox for a gvisor bot), into a dir only root may write.
+  work=$(mktemp -d /data/.smoke-copy.XXXXXX)
+  if druzhok-ctl db-copy "$name" "$src_db" "$work/copy" && [ -f "$work/copy" ] && [ ! -L "$work/copy" ] \
+      && [ "$(stat -c %u "$work/copy")" = 0 ] && [ "$(head -c 15 "$work/copy")" = "SQLite format 3" ]; then
+    rm -rf "$work"; echo "db-copy made $(basename "$src_db")"
+  else
+    rm -rf "$work"; echo "druzhok-ctl db-copy did not copy $src_db"; exit 1
+  fi
+  cmp -s "$ops/../apps/druzhok/priv/sqlite-copy/sqlite_copy.py" /usr/local/lib/bot-tools/sqlite-copy.py ||
+    { echo "/usr/local/lib/bot-tools/sqlite-copy.py is missing or stale: install it (CLAUDE.md, deploy recipe)"; exit 1; }
 else
   echo "no database in the bot's dir; skipped"
 fi

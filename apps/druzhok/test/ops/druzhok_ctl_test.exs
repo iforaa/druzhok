@@ -263,6 +263,8 @@ defmodule Druzhok.Ops.DruzhokCtlTest do
   defp ctl(tenants, exists, args) do
     script =
       File.read!(@ctl)
+      # the PATH a root run pins; the stubs here are found on the test PATH
+      |> String.replace(~r/^export PATH=.*$/m, "")
       |> String.replace(~S<[ "$(id -u)" -eq 0 ] || die "must run as root">, "")
       |> String.replace("TENANTS=/data/tenants", "TENANTS=#{tenants}")
 
@@ -329,6 +331,8 @@ defmodule Druzhok.Ops.DruzhokCtlTest do
 
     script =
       File.read!(@ctl)
+      # the PATH a root run pins; the stubs here are found on the test PATH
+      |> String.replace(~r/^export PATH=.*$/m, "")
       |> String.replace(~S<[ "$(id -u)" -eq 0 ] || die "must run as root">, "")
       |> String.replace("TENANTS=/data/tenants", "TENANTS=#{dir}/tenants")
       |> String.replace("ENVDIR=/etc/druzhok", "ENVDIR=#{dir}/envs")
@@ -511,6 +515,8 @@ defmodule Druzhok.Ops.DruzhokCtlTest do
 
     script =
       File.read!(@ctl)
+      # the PATH a root run pins; the stubs here are found on the test PATH
+      |> String.replace(~r/^export PATH=.*$/m, "")
       |> String.replace(~S<[ "$(id -u)" -eq 0 ] || die "must run as root">, "")
       |> String.replace("TENANTS=/data/tenants", "TENANTS=#{dir}/tenants")
       |> String.replace("ENVDIR=/etc/druzhok", "ENVDIR=#{dir}/envs")
@@ -522,6 +528,8 @@ defmodule Druzhok.Ops.DruzhokCtlTest do
       |> String.replace("NETNS_DIR=/run/netns", "NETNS_DIR=#{dir}/netns")
       |> String.replace("ROOTS_DIR=/data/opt", "ROOTS_DIR=#{dir}/opt")
       |> String.replace("ROOT_STATE=/var/lib/bot-root", "ROOT_STATE=#{dir}/bot-root")
+      |> String.replace("SANDBOX_DIR=/run/bot-sandbox", "SANDBOX_DIR=#{dir}/run/bot-sandbox")
+      |> String.replace("SANDBOX_STAGE=/data/sandbox-stage", "SANDBOX_STAGE=#{dir}/sandbox-stage")
 
     uids = Keyword.get(opts, :live_uids, "990, 991, 992")
     pairs = Keyword.get(opts, :live_pairs, "990 . 20005")
@@ -534,6 +542,7 @@ defmodule Druzhok.Ops.DruzhokCtlTest do
     install() { mkdir -p "${@: -1}"; }
     pkill() { echo "pkill $*" >> #{calls}; }
     pgrep() { return 1; }
+    flock() { :; }
     userdel() { echo "userdel $*" >> #{calls}; }
     sysctl() { echo "sysctl $*" >> #{calls}; }
     systemctl() {
@@ -844,9 +853,10 @@ defmodule Druzhok.Ops.DruzhokCtlTest do
     # root_props' output, run alone with the same stubs' paths.
     defp props(dir) do
       script =
-        File.read!(@ctl)
-        |> then(&Regex.run(~r/^root_props\(\) \{.*?^\}\n/ms, &1))
-        |> hd()
+        for f <- ~w(root_props root_mounts), into: "" do
+          [fun] = Regex.run(~r/^#{f}\(\) \{.*?^\}\n/ms, File.read!(@ctl))
+          fun
+        end
 
       body = """
       die() { echo "$*" >&2; exit 1; }

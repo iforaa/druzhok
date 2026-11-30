@@ -2,7 +2,8 @@
 # Off-site backups with restic to Beget S3 (bucket 71e89eb48ab5-druzhok-backups).
 #
 #   druzhok-backup nightly        bots' data, druzhok's db, /etc/druzhok, Caddy config
-#   druzhok-backup db             druzhok's db only (hourly)
+#   druzhok-backup db             druzhok's db only (hourly); the whole nightly again
+#                                 while the last nightly missed a database
 #   druzhok-backup set-keys       asks for the S3 access and secret key, saves them
 #   druzhok-backup restore-bot <bot> <dir> [snapshot]
 #                                 puts a bot's files, its databases in place, in <dir>
@@ -21,6 +22,11 @@
 # (apps/druzhok/priv/sqlite-copy), which drops to the owner and stays
 # non-dumpable: a process running as a bot's uid that the bot could open
 # through /proc/<pid>/root would hand it the host's whole filesystem.
+# A bot's own databases go through `druzhok-ctl db-copy`, which takes the
+# bot's host-access lock: for a gvisor bot whose sandbox runs, the same helper
+# runs inside the sandbox (SQLite locks do not reach across its boundary), for
+# any other the same helper runs as the bot's uid. A copy that could not be made fails the
+# run, and the next hourly run does the nightly one again.
 #
 # A successful nightly run touches /var/lib/druzhok-backup/last-ok, which
 # Druzhok.HostUpdates watches (alert after 26 h).
@@ -36,6 +42,7 @@ STATE=/var/lib/druzhok-backup
 TENANTS=/data/tenants
 DRUZHOK_DB=/data/druzhok/druzhok.db
 SQLITE_COPY=/usr/local/lib/druzhok/sqlite-copy
+CTL=/usr/local/sbin/druzhok-ctl
 
 die() { echo "druzhok-backup: $*" >&2; exit 1; }
 [ "$(id -u)" = 0 ] || die "run as root"
@@ -94,11 +101,29 @@ fresh_stage() {
   install -d -m 0711 "$STAGE/.w"
 }
 
+# One of a bot's databases, through druzhok-ctl (its lock, its sandbox). A dir
+# under $TENANTS that is no bot's (a deleted bot's kept data, a dir set aside
+# by hand) has no sandbox and no lock: copied as its file's owner, as always.
+stage_bot_db() {
+  local src=$1 rel=${1#"$TENANTS"/} bot dest
+  bot=${rel%%/*}
+  dest=$STAGE/tenants/$rel
+  if ! [[ "$bot" =~ ^[a-z0-9][a-z0-9_-]{0,30}$ ]] || [ "$bot" = druzhok ] || ! id -u "bot-$bot" >/dev/null 2>&1; then
+    stage_db "$src" "tenants/$rel"
+    return 0
+  fi
+  install -d -m 0700 "$(dirname "$dest")"
+  if ! env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin "$CTL" db-copy "$bot" "$src" "$dest"; then
+    echo "druzhok-backup: could not copy $src" >&2
+    FAILED=1
+  fi
+}
+
 stage_all_dbs() {
   local f
   stage_db "$DRUZHOK_DB" druzhok/druzhok.db
   while IFS= read -r -d '' f; do
-    stage_db "$f" "tenants/${f#$TENANTS/}"
+    stage_bot_db "$f"
   done < <(find "$TENANTS" -mindepth 2 -type f -name '*.db' -print0)
   rm -rf "$STAGE/.w"
 }
@@ -120,8 +145,12 @@ nightly() {
     --exclude "$CONF/backup-password" --exclude "$KEYS" \
     "$TENANTS" "$STAGE" "$CONF" /etc/caddy
   rm -rf "$STAGE"
-  [ "$FAILED" = 0 ] || die "some databases were not copied (see above); last-ok not updated"
   install -d -m 0755 "$STATE"
+  if [ "$FAILED" != 0 ]; then
+    touch "$STATE/retry"
+    die "some databases were not copied (see above); last-ok not updated, the next hourly run tries again"
+  fi
+  rm -f "$STATE/retry"
   touch "$STATE/last-ok"; chmod 0644 "$STATE/last-ok"
   # Sundays: retention and prune.
   if [ "$(date -u +%u)" = 7 ]; then forget; fi
@@ -191,7 +220,9 @@ restore_bot() {
 
 case ${1:-} in
   nightly) nightly ;;
-  db) db_only ;;
+  # A nightly run that missed a database (a gvisor bot busy past the lock's
+  # wait) is done again whole: its snapshot is the one restore-bot reads.
+  db) if [ -e "$STATE/retry" ]; then nightly; else db_only; fi ;;
   forget) forget ;;
   set-keys) set_keys ;;
   restore-bot) shift; restore_bot "$@" ;;

@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/bash
 # druzhok-ctl — the single privileged entry point Druzhok uses to manage
 # per-bot Linux users + systemd units. Invoked as root via sudo.
 #
@@ -7,7 +7,8 @@
 #   start|stop|restart|destroy <name>
 #   status <name>      → active|activating|restarting|stopping|inactive|failed|unknown
 #   stats <name>       → <mem_bytes>|<cpu_usec>
-#   procs <name>       → number of processes in the unit's cgroup (0 when stopped)
+#   procs <name>       → number of processes in the unit's cgroup (0 when stopped); a
+#                        running sandbox's from `runsc ps`, tini not counted
 #   logs <name> <n>
 #   exec <name> <cmd> [args…]                run as the bot user (stdin is passed on)
 #   purge <name>                             remove a destroyed bot's tenant dir
@@ -28,6 +29,16 @@
 #   disk <name>        → <used_kb>|<limit_kb>|<files>|<file_limit>, or - when quotas are off
 #   disk-all           → <name>|<used_kb>|<limit_kb>|<files>|<file_limit> per bot user
 #                        (no name), or - when quotas are off
+#   netns-addr <name>                        put eth0's /32 and its routes back in the bot's
+#                                            netns, only what is missing (runsc strips them)
+#   root-check <date>                        whether this host can run a gvisor bot on
+#                                            /data/opt/root-<date>: runsc, tini, every mount point
+#   sandbox-pre|sandbox-run|sandbox-post <name>
+#                                            a gvisor bot's ExecStartPre, ExecStart and
+#                                            ExecStopPost (the drop-in zz-gvisor.conf)
+#   db-copy <name> <src> <dest>              a consistent copy of the bot's SQLite file <src>
+#                                            at <dest> (in a root-owned dir), made as the bot:
+#                                            in its sandbox when one runs (backups, update-hermes)
 # A bot whose env file has BOT_NET_ADDR runs in its own network namespace
 # (/run/netns/<name>, veth vb<id> to the host, gVisor phase 1): hermes@<name>
 # joins it through the drop-in netns.conf, `exec` joins it too. Without it the
@@ -37,12 +48,23 @@
 # the drop-in root.conf, with a passwd and group of its own under
 # /var/lib/bot-root/<name>; `exec` runs on the same root. BOT_ROOT without
 # BOT_NET_ADDR is refused (the host netns shows the neighbours' sockets).
+# A bot whose env file also has BOT_RUNTIME="gvisor" runs in its own gVisor
+# sandbox (gVisor phase 3) on that root: the drop-in zz-gvisor.conf (instead of
+# root.conf) makes the unit run runsc through sandbox-run, which writes the OCI
+# bundle from its own environment. Host jobs that open its files as programs
+# (exec, db-copy: SQLite above all) take the host-access lock (host_access) and
+# run natively while no sandbox runs, through `runsc exec` while one does;
+# tenant-fs reads and writes plain files from the host as before (the tenant
+# mount is shared), and must never open a SQLite file.
 #
 # Disk limits are ext4 user quotas on the filesystem that holds $TENANTS
 # (docs/superpowers/specs/2026-11-21-bot-disk-limit-design.md); `quotas_on`
 # alone decides whether they are on, and every quota command does nothing
 # when they are not.
 set -euo pipefail
+# A gvisor bot's unit runs this as root with the bot's env file in its
+# environment (the `+` helpers): never take a command from that PATH.
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 TENANTS=/data/tenants
 ENVDIR=/etc/druzhok
@@ -72,17 +94,42 @@ ROOTS_DIR=/data/opt
 ROOT_STATE=/var/lib/bot-root
 SOFFICE_SHIM=/usr/local/bin/soffice
 BOT_TOOLS=/usr/local/lib/bot-tools
+BOT_RESOLV=/usr/local/share/bot-net/resolv.conf
+# gVisor (phase 3): the pinned runsc (ops/install-runsc), its container state,
+# each sandbox's bundle and lock, each bot's stage dir for database copies
+# (outside /data/backup-stage, which every backup run wipes), the root helpers
+# that work as the bot, and the python that writes the bundle's JSON.
+RUNSC=/usr/local/lib/runsc/runsc
+RUNSC_ROOT=/run/runsc
+SANDBOX_DIR=/run/bot-sandbox
+SANDBOX_STAGE=/data/sandbox-stage
+TENANT_FS=/usr/local/lib/druzhok/tenant-fs
+SQLITE_COPY=/usr/local/lib/druzhok/sqlite-copy
+PYTHON=/usr/bin/python3
+# Where db-copy may put a copy: druzhok-backup's stage, update-hermes's
+# snapshots, smoke's scratch dirs. Nothing else, though root runs it.
+DB_COPY_DESTS="/data/backup-stage/ /data/backups/ /data/.smoke-copy."
+# How long sandbox-run waits for the host-access lock, and a host operation
+# for a sandbox to be running or gone (spec "Host access lock").
+SANDBOX_LOCK_WAIT=120
+HOST_LOCK_WAIT=60
 
 die() { echo "druzhok-ctl: $*" >&2; exit 1; }
 
 [ "$(id -u)" -eq 0 ] || die "must run as root"
 # The commands without a bot name.
 case "${1:-}" in sync-nft|disk-all|quotas|nft-reload|nft-members) set -- "$1" - "${@:2}" ;; esac
+# root-check names an image date where the others name a bot.
+if [ "${1:-}" = root-check ]; then
+  [ $# -eq 2 ] || die "usage: druzhok-ctl root-check <YYYYMMDD>"
+  root_check_only=$2
+  set -- root-check -
+fi
 [ $# -ge 2 ] || die "usage: druzhok-ctl <cmd> <name> [args]"
 
 cmd=$1; name=$2; shift 2
 case "$cmd" in
-  sync-nft|disk-all|quotas|nft-reload|nft-members) ;;
+  sync-nft|disk-all|quotas|nft-reload|nft-members|root-check) ;;
   *) [[ "$name" =~ ^[a-z0-9][a-z0-9_-]{0,30}$ ]] || die "invalid bot name: $name" ;;
 esac
 # A bot's env file is $ENVDIR/<name>.env, and druzhok.env there is the service's
@@ -104,6 +151,11 @@ write_env() {
   cat > "$tmp"
   if grep -vqE '^[A-Z_][A-Z0-9_]*=".*"$' "$tmp"; then
     rm -f "$tmp"; die "env file must contain only KEY=\"value\" lines"
+  fi
+  # A gvisor bot's unit hands this file to root helpers (zz-gvisor.conf's `+`
+  # commands): nothing the loader, a shell or an interpreter acts on at startup.
+  if grep -qE '^(LD_[A-Z0-9_]*|BASH_[A-Z0-9_]*|BASHOPTS|SHELLOPTS|ENV|PS4|IFS|PATH|CDPATH|GLOBIGNORE|GLIBC_TUNABLES|GCONV_PATH|NLSPATH|LOCPATH|HOSTALIASES|LOCALDOMAIN|RES_OPTIONS|PYTHON[A-Z0-9_]*|PERL5[A-Z0-9_]*|NODE_OPTIONS|GODEBUG|GOTRACEBACK)=' "$tmp"; then
+    rm -f "$tmp"; die "env file sets a variable that changes how programs start: refused"
   fi
   chmod 0600 "$tmp"; chown root:root "$tmp"
   mv -f "$tmp" "$envf"
@@ -416,21 +468,65 @@ bot_root() {
 # under /data, /proc, /sys, or a mount point the image has (ops/build-root):
 # systemd makes a missing target in the image, which every bot shares.
 root_props() {
-  local date=$1 image
+  local date=$1 image kind src dst _opts
   [[ "$date" =~ ^[0-9]{8}$ ]] || die "BOT_ROOT is not a date (YYYYMMDD): $date"
   [ -n "$(bot_net_addr)" ] || die "BOT_ROOT without BOT_NET_ADDR: a root image runs only in the bot's own netns"
   image="$ROOTS_DIR/root-$date"
   if [ -L "$image" ] || [ ! -d "$image" ]; then die "no root image $image (ops/build-root)"; fi
+  printf '%s\n' "RootDirectory=$image" "InaccessiblePaths="
+  while read -r kind src dst _opts; do
+    [ "$kind" = bind ] || die "root_mounts: $kind is not a bind"
+    echo "BindReadOnlyPaths=$src:$dst"
+  done < <(root_mounts)
+  printf '%s\n' "TemporaryFileSystem=/sys/block:ro" "TemporaryFileSystem=/sys/devices/virtual/block:ro"
+}
+
+# The host files every bot on a root image sees, as "<type> <source>
+# <destination> <options>" (read-only binds): root_props turns them into
+# root.conf and exec's arguments, sandbox_mounts into the sandbox's bundle
+# (druzhok_ctl_test.exs checks every user against this list).
+root_mounts() {
   printf '%s\n' \
-    "RootDirectory=$image" \
-    "InaccessiblePaths=" \
-    "BindReadOnlyPaths=$ROOT_STATE/$name/passwd:/etc/passwd" \
-    "BindReadOnlyPaths=$ROOT_STATE/$name/group:/etc/group" \
-    "BindReadOnlyPaths=$SOFFICE_SHIM:/usr/local/bin/soffice" \
-    "BindReadOnlyPaths=$SOFFICE_SHIM:/usr/local/bin/libreoffice" \
-    "BindReadOnlyPaths=$BOT_TOOLS:/usr/local/lib/bot-tools" \
-    "TemporaryFileSystem=/sys/block:ro" \
-    "TemporaryFileSystem=/sys/devices/virtual/block:ro"
+    "bind $ROOT_STATE/$name/passwd /etc/passwd ro" \
+    "bind $ROOT_STATE/$name/group /etc/group ro" \
+    "bind $SOFFICE_SHIM /usr/local/bin/soffice ro" \
+    "bind $SOFFICE_SHIM /usr/local/bin/libreoffice ro" \
+    "bind $BOT_TOOLS /usr/local/lib/bot-tools ro"
+}
+
+# Every mount of a gvisor bot's sandbox, in the order runsc makes them (it
+# keeps the spec's order). runsc creates a missing mount target on the root
+# itself (runsc/boot/vfs.go makeMountPoint), and the image is shared: so the
+# tmpfs at /data, /run and /var/backups come first, as the base unit's
+# TemporaryFileSystem= do, and every target below them is made in the
+# sentry's memory; every other target is in the image (root_check). Only the
+# notify socket file, never /run/systemd (other units' names, userdb, the
+# journal). /tmp, /var/tmp and /dev/shm are gVisor's own tmpfs and count in
+# the bot's memory. The stage dir is where db-copy writes from inside.
+sandbox_mounts() {
+  local n=$1
+  printf '%s\n' \
+    "tmpfs tmpfs /data nosuid,nodev,mode=0755,size=1m" \
+    "tmpfs tmpfs /run nosuid,nodev,mode=0755,size=1m" \
+    "tmpfs tmpfs /var/backups nosuid,nodev,mode=0755,size=1m"
+  local name=$n
+  root_mounts
+  printf '%s\n' \
+    "bind /data/opt /data/opt ro" \
+    "bind $TENANTS/$n /data/tenants/$n rw" \
+    "bind $BOT_RESOLV /run/systemd/resolve/stub-resolv.conf ro" \
+    "bind /run/systemd/notify /run/systemd/notify rw" \
+    "tmpfs tmpfs /tmp nosuid,nodev,mode=1777,size=256m" \
+    "tmpfs tmpfs /var/tmp nosuid,nodev,mode=1777,size=256m" \
+    "bind $SANDBOX_STAGE/$n /var/backups/self rw" \
+    "tmpfs tmpfs /dev/shm nosuid,nodev,mode=1777,size=64m"
+}
+
+# The identity every process of a gvisor bot runs with, in its bundle and in
+# `runsc exec` alike: "<uid> <gid> <cwd>"; the JSON adds no groups, no
+# capabilities and noNewPrivileges (spec_json).
+bot_identity() {
+  echo "$(uid_of) $(id -g "$user") $root/workspace"
 }
 
 # The passwd and group a root bot sees: root, nobody and itself, with its real
@@ -455,6 +551,8 @@ write_root_users() {
 root_dropin() {
   local dir="$UNIT_DIR/$unit.d" date props want
   date=$(bot_root)
+  # A gvisor bot's root is its sandbox's (gvisor_dropin), never root.conf.
+  if is_gvisor; then return 0; fi
   if [ -n "$date" ]; then
     props=$(root_props "$date") || exit 1
     write_root_users
@@ -469,9 +567,16 @@ root_dropin() {
   fi
 }
 
+# Back on the host's root: root.conf and the passwd go; update-hermes's
+# hermes-tree, if any, stays until its flip step removes it.
 remove_root_dropin() {
+  rm -f -- "${ROOT_STATE:?}/$name/passwd" "${ROOT_STATE:?}/$name/group"
+  rmdir -- "${ROOT_STATE:?}/$name" 2>/dev/null || true
+  remove_root_conf
+}
+
+remove_root_conf() {
   local dir="$UNIT_DIR/$unit.d"
-  rm -rf -- "${ROOT_STATE:?}/$name"
   [ -f "$dir/root.conf" ] || return 0
   rm -f "$dir/root.conf"
   rmdir "$dir" 2>/dev/null || true
@@ -484,6 +589,456 @@ exec_root_args() {
   props=$(root_props "$1") || exit 1
   EXEC_ROOT_ARGS=()
   while IFS= read -r line; do EXEC_ROOT_ARGS+=(-p "$line"); done <<<"$props"
+}
+
+# --- gVisor (phase 3) --------------------------------------------------------
+
+# The bot's runtime as druzhok wrote it (instances.runtime): gvisor, or empty
+# for native. Anything else is refused where it is read.
+bot_runtime() {
+  sed -n 's/^BOT_RUNTIME="\(.*\)"$/\1/p' "$envf" 2>/dev/null | head -n 1 || true
+}
+
+is_gvisor() {
+  local rt
+  rt=$(bot_runtime)
+  case "$rt" in
+    gvisor) return 0 ;;
+    ""|native) return 1 ;;
+    *) die "BOT_RUNTIME is neither native nor gvisor: $rt" ;;
+  esac
+}
+
+# Every runsc call names the same state dir and flags (spec "The unit"),
+# checked against runsc release-20261123.2 (runsc/config/flags.go).
+RUNSC_GLOBAL=(--root="$RUNSC_ROOT" --platform=systrap --network=sandbox --host-uds=open)
+runsc_cmd() { "$RUNSC" "${RUNSC_GLOBAL[@]}" "$@"; }
+
+# The OCI status of the bot's container (creating, created, running,
+# stopped), or absent when there is none (or no runsc on this host).
+sandbox_state() {
+  local out st
+  [ -x "$RUNSC" ] || { echo absent; return 0; }
+  out=$(runsc_cmd state "bot-$name" 2>/dev/null) || { echo absent; return 0; }
+  st=$(sed -n 's/.*"status": *"\([a-z]*\)".*/\1/p' <<<"$out" | head -n 1)
+  echo "${st:-absent}"
+}
+
+# Whether this host can run a gvisor bot on root-<date>: runsc installed, and
+# an image built for it (tini, the resolver link, every mount target that no
+# tmpfs of the sandbox covers). `ops/druzhok set` asks it before it saves
+# runtime=gvisor or a new root_image on a gvisor bot; sandbox-pre asks again.
+root_check() {
+  local date=$1 image kind _src dst _opts under p
+  [[ "$date" =~ ^[0-9]{8}$ ]] || die "not a date (YYYYMMDD): $date"
+  [ -x "$RUNSC" ] || die "runsc is not installed at $RUNSC (sudo ops/install-runsc)"
+  image="$ROOTS_DIR/root-$date"
+  if [ -L "$image" ] || [ ! -d "$image" ]; then die "no root image $image (ops/build-root)"; fi
+  if [ -L "$image/usr/bin/tini" ] || [ ! -f "$image/usr/bin/tini" ] || [ ! -x "$image/usr/bin/tini" ]; then
+    die "root-$date has no /usr/bin/tini: build a new image (sudo ops/build-root) for gvisor"
+  fi
+  [ "$(readlink "$image/etc/resolv.conf" || true)" = /run/systemd/resolve/stub-resolv.conf ] ||
+    die "root-$date: /etc/resolv.conf is not the link to the bots' resolver file"
+  [ "$(readlink "$image/opt/hermes" || true)" = /data/opt/hermes ] ||
+    die "root-$date: /opt/hermes is not the link to /data/opt/hermes"
+  under=" /dev "
+  while read -r kind _src dst _opts; do
+    case "$under" in *" $dst "*) die "sandbox_mounts mounts $dst twice" ;; esac
+    for p in $under; do
+      case "$dst" in "$p"/*) continue 2 ;; esac
+    done
+    if [ ! -e "$image$dst" ] && [ ! -L "$image$dst" ]; then
+      die "root-$date has no $dst: runsc would make it in the shared image (build a new one)"
+    fi
+    if [ "$kind" = tmpfs ]; then under="$under$dst "; fi
+  done < <(sandbox_mounts x)
+}
+
+# The hermes tree a gvisor bot runs: update-hermes's per-bot choice while it
+# moves bots one at a time ($ROOT_STATE/<name>/hermes-tree, root's), else the
+# link every bot follows.
+hermes_tree() {
+  local f="$ROOT_STATE/$name/hermes-tree" t
+  if [ -e "$f" ] || [ -L "$f" ]; then
+    { [ -f "$f" ] && [ ! -L "$f" ]; } || die "$f is not a plain file"
+    t=$(head -n 1 "$f")
+    [[ "$t" =~ ^/data/opt/hermes-[A-Za-z0-9._+-]+$ ]] || die "$f names no hermes tree under /data/opt: $t"
+    [ -x "$t/.venv/bin/hermes" ] || die "no hermes in $t ($f)"
+    echo "$t"
+  else
+    echo /opt/hermes
+  fi
+}
+
+# The bundle's config.json, or a `runsc exec` process.json, on stdout (spec
+# "The bundle"). Written by python, which escapes every value: the env holds
+# tokens and keys. Both share one process identity (bot_identity): no groups,
+# no capabilities, noNewPrivileges.
+#   bundle <user> <uid> <gid> <cwd> <image> <netns> <cgroup> <tenant> <tree>  (mounts on stdin, env from ours)
+#   process <uid> <gid> <cwd> <config.json> -- <args...>                      (env from the bundle)
+# shellcheck disable=SC2016
+SPEC_PY='
+import json, os, sys
+
+# What systemd and bash add for the wrapper itself, never for the bot. WATCHDOG_PID
+# names runsc, so hermes (pid 2 inside) would think the watchdog is not its own.
+DROP = {"PWD", "OLDPWD", "SHLVL", "_", "INVOCATION_ID", "JOURNAL_STREAM", "SYSTEMD_EXEC_PID",
+        "MANAGERPID", "MAINPID", "WATCHDOG_PID", "LISTEN_PID", "LISTEN_FDS", "LISTEN_FDNAMES",
+        "CREDENTIALS_DIRECTORY", "MEMORY_PRESSURE_WATCH", "MEMORY_PRESSURE_WRITE", "SERVICE_RESULT",
+        "EXIT_CODE", "EXIT_STATUS", "RUNTIME_DIRECTORY", "STATE_DIRECTORY", "CACHE_DIRECTORY",
+        "LOGS_DIRECTORY", "CONFIGURATION_DIRECTORY", "FDSTORE"}
+# An exec job is no part of the unit: it has no business with READY or the watchdog.
+EXEC_DROP = {"NOTIFY_SOCKET", "WATCHDOG_USEC", "WATCHDOG_PID"}
+CAPS = ("bounding", "effective", "inheritable", "permitted", "ambient")
+
+
+def identity(uid, gid, cwd):
+    return {"terminal": False, "user": {"uid": int(uid), "gid": int(gid), "additionalGids": []},
+            "cwd": cwd, "capabilities": {k: [] for k in CAPS}, "noNewPrivileges": True}
+
+
+def mount(line):
+    kind, src, dst, opts = line.split()
+    if kind == "bind":
+        return {"destination": dst, "type": "bind", "source": src,
+                "options": ["rbind", "nosuid", "nodev", opts]}
+    if kind == "tmpfs":
+        return {"destination": dst, "type": "tmpfs", "source": "tmpfs", "options": opts.split(",")}
+    raise SystemExit("unknown mount type: " + kind)
+
+
+def env_list(env):
+    return ["%s=%s" % (k, v) for k, v in sorted(env.items())]
+
+
+mode = sys.argv[1]
+if mode == "bundle":
+    user, uid, gid, cwd, image, netns, cgroup, tenant, tree = sys.argv[2:11]
+    env = {k: v for k, v in os.environ.items() if k not in DROP}
+    env.update(PATH=tree + "/.venv/bin:/usr/local/bin:/usr/bin:/bin", USER=user, LOGNAME=user,
+               SHELL="/bin/bash")
+    proc = identity(uid, gid, cwd)
+    proc.update(args=["/usr/bin/tini", "--", tree + "/.venv/bin/hermes", "gateway", "run"],
+                env=env_list(env))
+    hint = "dev.gvisor.spec.mount.tenant."
+    spec = {
+        "ociVersion": "1.0.2",
+        "process": proc,
+        "root": {"path": image, "readonly": True},
+        "hostname": "bot",
+        "mounts": [mount(l) for l in sys.stdin.read().splitlines() if l.strip()],
+        # Files druzhok writes from the host (tenant-fs) must show inside at once.
+        "annotations": {hint + "source": tenant, hint + "type": "bind", hint + "share": "shared"},
+        "linux": {
+            "namespaces": [{"type": "pid"}, {"type": "ipc"}, {"type": "uts"}, {"type": "mount"},
+                           {"type": "network", "path": netns}],
+            # The unit'\''s own cgroup, which runsc finds made and leaves as it is: the
+            # sandbox stays inside the unit'\''s MemoryMax, and runsc reports that limit
+            # as the bot'\''s MemTotal (runsc/sandbox/sandbox.go, --total-memory).
+            "cgroupsPath": cgroup,
+        },
+    }
+elif mode == "process":
+    uid, gid, cwd, config = sys.argv[2:6]
+    if sys.argv[6] != "--" or len(sys.argv) < 8:
+        raise SystemExit("process: no command")
+    with open(config) as f:
+        env = [e for e in json.load(f)["process"]["env"] if e.split("=", 1)[0] not in EXEC_DROP]
+    spec = identity(uid, gid, cwd)
+    spec.update(args=sys.argv[7:], env=env)
+else:
+    raise SystemExit("unknown mode: " + mode)
+json.dump(spec, sys.stdout, indent=1)
+sys.stdout.write("\n")
+'
+
+spec_json() { "$PYTHON" -I -c "$SPEC_PY" "$@"; }
+
+# The bot's cgroup as /proc/self/cgroup names it (v2: "0::<path>"): the unit's
+# own, as sandbox-run runs as its main process.
+own_cgroup() {
+  sed -n 's/^0:://p' /proc/self/cgroup | head -n 1
+}
+
+# The bot's stage dir, where a copy made as the bot lands (inside: /var/backups/self).
+# Root's parent, so the bot cannot swap the dir itself for a link.
+stage_dir() {
+  local d="$SANDBOX_STAGE/$name"
+  install -d -m 0711 -o root -g root "$SANDBOX_STAGE"
+  if [ -L "$d" ] || { [ -e "$d" ] && [ ! -d "$d" ]; }; then rm -f -- "$d"; fi
+  [ -d "$d" ] || mkdir -m 0700 "$d"
+  chown -h "$user:$user" "$d"; chmod 0700 "$d"
+}
+
+# Put back what runsc's --network=sandbox strips from the netns (eth0's /32
+# and the routes through the gateway), and only what is missing; the veth,
+# the host route and nft are never touched. `ip -n` names the netns, so this
+# works from any netns.
+netns_addr() {
+  local addr out
+  addr=$(bot_net_addr)
+  [ -n "$addr" ] || die "no BOT_NET_ADDR in $envf"
+  addr_id "$addr" >/dev/null || die "BOT_NET_ADDR outside 10.78.0.0/16: $addr"
+  [ -e "$NETNS_DIR/$name" ] || die "no netns $name (bot-netns@$name is down)"
+  out=$(ip -n "$name" -4 -o addr show dev eth0 2>/dev/null || true)
+  grep -q " inet $addr/32 " <<<"$out" || ip -n "$name" addr add "$addr/32" dev eth0
+  out=$(ip -n "$name" -o link show dev eth0 2>/dev/null || true)
+  grep -q '[<,]UP[,>]' <<<"$out" || ip -n "$name" link set eth0 up
+  out=$(ip -n "$name" route show 2>/dev/null || true)
+  grep -q "^$GATEWAY dev eth0 scope link" <<<"$out" || ip -n "$name" route add "$GATEWAY" dev eth0 scope link
+  out=$(ip -n "$name" route show default 2>/dev/null || true)
+  grep -q "^default via $GATEWAY dev eth0" <<<"$out" || ip -n "$name" route add default via "$GATEWAY" dev eth0
+}
+
+# The host-access lock: $SANDBOX_DIR/<name>.lock, held exclusively by runsc
+# for its sandbox's whole life (sandbox-run takes it before runsc starts, and
+# runsc inherits it), and shared by every host operation on the bot's files for
+# the operation's (they never wait for each other; a sandbox waits for all of
+# them). Sets HOST_MODE: native when this process holds it on fd 8 (no sandbox
+# runs, and none can start until it ends: do the work as before), sandbox when
+# one runs (go through `runsc exec`). Fails after HOST_LOCK_WAIT seconds of
+# neither. Every bot, native ones too: a native bot's next start may be its
+# first in a sandbox (a wake after `runtime=gvisor` was saved).
+host_access() {
+  local deadline
+  HOST_MODE=native
+  install -d -m 0700 -o root -g root "$SANDBOX_DIR"
+  exec 8>>"$SANDBOX_DIR/$name.lock"
+  deadline=$(( SECONDS + HOST_LOCK_WAIT ))
+  if flock -s -n 8; then host_access_held; return 0; fi
+  while :; do
+    if [ "$(sandbox_state)" = running ]; then exec 8>&-; HOST_MODE=sandbox; return 0; fi
+    [ "$SECONDS" -lt "$deadline" ] || { exec 8>&-; return 1; }
+    if flock -s -w 1 8; then host_access_held; return 0; fi
+  done
+}
+
+# Holding the lock: no sandbox should run. One that does (its runsc died and
+# left the sentry) is still never touched natively.
+host_access_held() {
+  if [ "$(sandbox_state)" = running ]; then
+    exec 8>&-
+    HOST_MODE=sandbox
+  fi
+}
+
+# `exec` into the running sandbox: the shared identity, the bundle's env.
+sandbox_exec() {
+  local dir="$SANDBOX_DIR/$name" proc uid gid cwd rc=0
+  [ -r "$dir/config.json" ] || die "the sandbox of $name runs but its bundle is gone"
+  read -r uid gid cwd < <(bot_identity)
+  proc=$(mktemp "$dir/.exec.XXXXXX")
+  if ! spec_json process "$uid" "$gid" "$cwd" "$dir/config.json" -- "$@" > "$proc"; then
+    rm -f "$proc"; die "could not write the process spec"
+  fi
+  # A time limit (db-copy) is the caller's; runsc forwards the signal to the job.
+  ${EXEC_TIMEOUT:+timeout -k 5 "$EXEC_TIMEOUT"} "$RUNSC" "${RUNSC_GLOBAL[@]}" exec --process "$proc" "bot-$name" 2>&1 || rc=$?
+  rm -f "$proc"
+  return "$rc"
+}
+
+# A gvisor bot's processes as the bot counts them: `runsc ps` without tini, so
+# an idle bot reads 1 (hermes), as a native one does from its cgroup.
+sandbox_procs() {
+  local out
+  out=$(runsc_cmd ps "bot-$name" 2>/dev/null) || return 1
+  awk 'NR > 1 && NF > 0 && $NF != "tini" { n++ } END { print n + 0 }' <<<"$out"
+}
+
+# The drop-in that runs the unit as a sandbox (spec "The unit"). "zz-" sorts
+# after every other drop-in, update-hermes's hermes-new.conf included (which a
+# gvisor bot refuses: its tree is $ROOT_STATE/<name>/hermes-tree). `+` runs
+# the three helpers as root on the host's mount view, outside the base unit's
+# sandbox: runsc is the sandbox. `+` drops the privilege settings, but systemd
+# 255 still applies the unit's mounts (TemporaryFileSystem=, Bind*Paths=,
+# RootDirectory= of a root.conf left by a hand-run create...) to a `+`
+# command, and those hide /usr/local/sbin, /run and /var from the helpers: so
+# every mount, namespace and filter setting of the base unit is reset here
+# (druzhok_ctl_gvisor_test.exs checks it against hermes@.service). Nothing in
+# this unit runs natively. Written instead of root.conf; a bot that leaves
+# gvisor while its unit runs keeps it until the unit stopped, so the stop
+# still runs sandbox-post.
+gvisor_conf() {
+  printf '%s\n' "[Service]" \
+    "ExecStartPre=+/usr/local/sbin/druzhok-ctl sandbox-pre %i" \
+    "ExecStart=" \
+    "ExecStart=+/usr/local/sbin/druzhok-ctl sandbox-run %i" \
+    "ExecStopPost=+/usr/local/sbin/druzhok-ctl sandbox-post %i" \
+    "NotifyAccess=all" \
+    "KillMode=mixed" \
+    "RootDirectory=" \
+    "TemporaryFileSystem=" \
+    "BindPaths=" \
+    "BindReadOnlyPaths=" \
+    "InaccessiblePaths=" \
+    "ReadWritePaths=" \
+    "ProtectSystem=no" \
+    "ProtectHome=no" \
+    "PrivateTmp=no" \
+    "PrivateDevices=no" \
+    "ProtectKernelTunables=no" \
+    "ProtectKernelModules=no" \
+    "ProtectClock=no" \
+    "ProtectHostname=no" \
+    "ProtectControlGroups=no" \
+    "ProtectProc=default" \
+    "PrivateIPC=no" \
+    "NoNewPrivileges=no" \
+    "RestrictSUIDSGID=no" \
+    "RestrictRealtime=no" \
+    "RestrictNamespaces=no" \
+    "LockPersonality=no" \
+    "SystemCallFilter=" \
+    "RestrictAddressFamilies="
+}
+
+gvisor_prereqs() {
+  local date
+  date=$(bot_root)
+  [ -n "$date" ] || die "BOT_RUNTIME=gvisor without BOT_ROOT: a sandbox runs only on a root image"
+  [ -n "$(bot_net_addr)" ] || die "BOT_RUNTIME=gvisor without BOT_NET_ADDR: a sandbox runs only in the bot's own netns"
+  [ ! -e "$UNIT_DIR/$unit.d/hermes-new.conf" ] ||
+    die "$unit.d/hermes-new.conf is there: a gvisor bot's tree is $ROOT_STATE/$name/hermes-tree (update-hermes)"
+  root_check "$date"
+}
+
+gvisor_dropin() {
+  local dir="$UNIT_DIR/$unit.d" want
+  if is_gvisor; then
+    gvisor_prereqs
+    write_root_users
+    remove_root_conf
+    want=$(gvisor_conf)
+    if [ -f "$dir/zz-gvisor.conf" ] && [ "$(cat "$dir/zz-gvisor.conf")" = "$want" ]; then return 0; fi
+    mkdir -p "$dir"
+    printf '%s\n' "$want" > "$dir/.zz-gvisor.conf.tmp"
+    mv -f "$dir/.zz-gvisor.conf.tmp" "$dir/zz-gvisor.conf"
+    systemctl daemon-reload
+  elif [ -f "$dir/zz-gvisor.conf" ] && systemctl is-active --quiet "$unit"; then
+    echo "druzhok-ctl: $name leaves gvisor at its next stop (the running sandbox keeps zz-gvisor.conf)" >&2
+  else
+    remove_gvisor_dropin
+  fi
+}
+
+# Back to native (or destroyed), the unit down: the drop-in, the bundle and
+# any container state go. The lock file stays while the unit exists.
+remove_gvisor_dropin() {
+  local dir="$UNIT_DIR/$unit.d"
+  sandbox_cleanup
+  [ -f "$dir/zz-gvisor.conf" ] || return 0
+  rm -f "$dir/zz-gvisor.conf"
+  rmdir "$dir" 2>/dev/null || true
+  systemctl daemon-reload
+}
+
+# runsc's state and the bundle of this bot only: the exact path, never a glob
+# (foo must not match foobar).
+sandbox_cleanup() {
+  if [ -x "$RUNSC" ]; then runsc_cmd delete --force "bot-$name" >/dev/null 2>&1 || true; fi
+  rm -rf -- "${SANDBOX_DIR:?}/$name"
+}
+
+# sandbox-pre step 3: hermes in a new sandbox is pid 1 again, and these name
+# pid 1 from the last one, so it would think it already runs. Removed as the
+# bot, never following a link (tenant-fs); one that is not there is fine.
+remove_stale_state() {
+  local req answer
+  req=$(printf '{"jobs": [{"name": "%s", "ops": [%s, %s, %s]}]}' "$name" \
+    '{"op": "delete", "path": ["gateway.lock"]}' '{"op": "delete", "path": ["gateway.pid"]}' \
+    '{"op": "delete", "path": ["gateway_state.json"]}')
+  answer=$("$TENANT_FS" <<<"$req") || die "tenant-fs failed on $name"
+  "$PYTHON" -I -c '
+import json, sys
+job = json.loads(sys.argv[1])["jobs"][0]
+bad = [r.get("error") for r in job.get("results", []) if not r.get("ok") and r.get("error") != "enoent"]
+if not job.get("ok") or bad:
+    sys.exit("stale state not removed: %s" % (bad or job.get("error")))
+' "$answer" || die "the last sandbox's gateway state of $name was not removed"
+}
+
+sandbox_pre() {
+  is_gvisor || die "sandbox-pre: $name is not a gvisor bot"
+  gvisor_prereqs
+  sandbox_cleanup
+  netns_addr
+  remove_stale_state
+  stage_dir
+}
+
+sandbox_run() {
+  local dir="$SANDBOX_DIR/$name" tree date image cg uid gid cwd
+  is_gvisor || die "sandbox-run: $name is not a gvisor bot"
+  date=$(bot_root)
+  image="$ROOTS_DIR/root-$date"
+  install -d -m 0700 -o root -g root "$SANDBOX_DIR"
+  # fd 9 has no close-on-exec: runsc inherits it, so the lock is held from
+  # before the sandbox starts until runsc exits; exclusive, so no host
+  # operation (shared) is under way while it runs.
+  exec 9>>"$SANDBOX_DIR/$name.lock"
+  flock -x -w "$SANDBOX_LOCK_WAIT" 9 || die "the host still works on $name's files after ${SANDBOX_LOCK_WAIT} s"
+  tree=$(hermes_tree)
+  cg=$(own_cgroup)
+  [ -n "$cg" ] && [ "$cg" != / ] || die "sandbox-run: not in a unit's cgroup"
+  read -r uid gid cwd < <(bot_identity)
+  rm -rf -- "${SANDBOX_DIR:?}/$name"
+  install -d -m 0700 -o root -g root "$dir"
+  # The bundle holds the bot's secrets: root's only.
+  (umask 077; sandbox_mounts "$name" |
+    spec_json bundle "$user" "$uid" "$gid" "$cwd" "$image" "$NETNS_DIR/$name" "$cg" "$TENANTS/$name" "$tree" \
+      > "$dir/config.json") || die "could not write the bundle of $name"
+  exec "$RUNSC" "${RUNSC_GLOBAL[@]}" run --bundle "$dir" "bot-$name"
+}
+
+# Never fails the unit's stop: each step on its own.
+sandbox_post() {
+  sandbox_cleanup
+  if [ -n "$(bot_net_addr)" ] && [ -e "$NETNS_DIR/$name" ]; then
+    ( netns_addr ) || echo "druzhok-ctl: the addresses of netns $name were not put back" >&2
+  fi
+}
+
+# One SQLite file of the bot, copied as the bot to <dest> (a path in a dir
+# root owns), under the host-access lock: natively with the root helper that
+# drops to the bot (no sandbox runs), or inside the sandbox with the same
+# helper from bot-tools on the hermes venv's python (the image has none),
+# writing to the stage dir. Then moved here and checked as druzhok-backup
+# always did: the stage dir is the bot's, so only a plain file with one name
+# is taken, and nothing in it is followed.
+db_copy() {
+  local src=$1 dest=$2 stage tmp uid gid _cwd tree rc=0
+  [[ "$src" == "$root"/* ]] && [[ "$src" != *"/../"* ]] && [[ "$src" != *"/./"* ]] || die "db-copy: $src is not below $root"
+  local ok="" p
+  for p in $DB_COPY_DESTS; do [[ "$dest" == "$p"* ]] && ok=1; done
+  [ -n "$ok" ] && [[ "$dest" != *"/../"* ]] && [[ "$dest" != *"/./"* ]] || die "db-copy: $dest is not a backup destination"
+  [ -d "$(dirname "$dest")" ] && [ ! -L "$(dirname "$dest")" ] &&
+    [ "$(stat -c %u "$(dirname "$dest")")" = 0 ] || die "db-copy: $dest is not in a directory root owns"
+  if [ -L "$dest" ] || { [ -e "$dest" ] && [ ! -f "$dest" ]; }; then die "db-copy: $dest is there and not a plain file"; fi
+  host_access || die "db-copy: $name is busy (no sandbox running and the lock not free for ${HOST_LOCK_WAIT} s)"
+  stage_dir
+  stage="$SANDBOX_STAGE/$name"
+  # Leftovers of a copy that was killed.
+  find "$stage" -mindepth 1 -maxdepth 1 -name 'copy-*' -mmin +10 -delete 2>/dev/null || true
+  tmp="copy-$$-$RANDOM.db"
+  read -r uid gid _cwd < <(bot_identity)
+  # Gone, or a link: nothing to copy, whichever side runs it (lstat only).
+  if [ ! -f "$src" ] || [ -L "$src" ]; then exec 8>&-; return 0; fi
+  if [ "$HOST_MODE" = native ]; then
+    env -i PATH=/usr/bin:/bin timeout -k 5 60 "$SQLITE_COPY" "$uid" "$gid" "$src" "$stage/$tmp" || rc=$?
+  else
+    tree=$(hermes_tree)
+    EXEC_TIMEOUT=75 sandbox_exec "$tree/.venv/bin/python3" -I "$BOT_TOOLS/sqlite-copy.py" \
+      "$uid" "$gid" "$src" "/var/backups/self/$tmp" || rc=$?
+  fi
+  exec 8>&-
+  if [ "$rc" -ne 0 ]; then rm -f -- "$stage/$tmp"; die "db-copy: could not copy $src"; fi
+  rm -f -- "$dest"
+  mv -f -- "$stage/$tmp" "$dest"
+  if [ -L "$dest" ] || [ ! -f "$dest" ] || [ "$(stat -c %h "$dest")" != 1 ]; then
+    rm -rf -- "$dest"
+    die "db-copy: the copy of $src is not a plain file"
+  fi
+  chown -h root:root "$dest"; chmod 0600 "$dest"
 }
 
 # A bot back in the host netns, or destroyed: its netns from an earlier
@@ -571,6 +1126,7 @@ case "$cmd" in
     remove_bind_lock
     netns_dropin
     root_dropin
+    gvisor_dropin
     if [ -z "$(bot_net_addr)" ] && ! systemctl is-active --quiet "$unit"; then netns_release; fi
     ;;
   start|restart)
@@ -583,8 +1139,15 @@ case "$cmd" in
     # start, then save the members so a reload of /etc/nftables.conf brings
     # them back too.
     members_lock nft_sync_bot
+    # Leaving gvisor: the running sandbox stops with its own drop-in (its
+    # ExecStopPost puts the netns addresses back) before native takes over.
+    if ! is_gvisor && [ -f "$UNIT_DIR/$unit.d/zz-gvisor.conf" ] && systemctl is-active --quiet "$unit"; then
+      systemctl stop "$unit"
+      cmd=start
+    fi
     netns_dropin
     root_dropin
+    gvisor_dropin
     if [ -n "$(bot_net_addr)" ]; then
       # bot-netns@ comes up with the unit (Requires=) and outlives its stops.
       systemctl "$cmd" "$unit"
@@ -609,6 +1172,7 @@ case "$cmd" in
     ;;
   procs)
     user_exists || die "no such bot: $name"
+    if [ "$(sandbox_state)" = running ] && sandbox_procs; then exit 0; fi
     unit_procs
     ;;
   stats)
@@ -630,6 +1194,13 @@ case "$cmd" in
   exec)
     user_exists || die "no such bot: $name"
     [ $# -ge 1 ] || die "exec needs a command"
+    # Inside the bot's sandbox while one runs, else as below with the
+    # host-access lock held (fd 8, inherited by systemd-run) so none starts.
+    host_access || die "$name is busy: its sandbox neither runs nor is gone after ${HOST_LOCK_WAIT} s"
+    if [ "$HOST_MODE" = sandbox ]; then
+      rc=0; sandbox_exec "$@" || rc=$?
+      exit "$rc"
+    fi
     # Run as a transient unit so the env file is parsed by systemd exactly as
     # hermes@.service sees it (no second parser here), with the same HOME/PATH.
     # ExecSearchPath resolves the binary AND becomes $PATH (systemd ≥ 250).
@@ -719,8 +1290,13 @@ case "$cmd" in
       userdel "$user"
     fi
     # Only now: nothing runs as the user any more, so netns-down can delete it.
-    # root.conf first: the drop-in dir goes with the last file in it.
+    # root.conf first: the drop-in dir goes with the last file in it. The
+    # unit is down, so the sandbox's lock file and stage dir go too.
+    remove_gvisor_dropin
+    rm -f -- "${SANDBOX_DIR:?}/$name.lock"
+    if [ -L "$SANDBOX_STAGE/$name" ]; then rm -f -- "$SANDBOX_STAGE/$name"; else rm -rf -- "${SANDBOX_STAGE:?}/$name"; fi
     remove_root_dropin
+    rm -rf -- "${ROOT_STATE:?}/$name"
     remove_netns_dropin
     netns_release
     nft_persist
@@ -752,6 +1328,29 @@ case "$cmd" in
     ;;
   netns-down)
     netns_down
+    ;;
+  netns-addr)
+    netns_addr
+    ;;
+  root-check)
+    root_check "$root_check_only"
+    echo ok
+    ;;
+  sandbox-pre)
+    user_exists || die "no such bot: $name"
+    sandbox_pre
+    ;;
+  sandbox-run)
+    user_exists || die "no such bot: $name"
+    sandbox_run
+    ;;
+  sandbox-post)
+    sandbox_post
+    ;;
+  db-copy)
+    user_exists || die "no such bot: $name"
+    [ $# -eq 2 ] || die "usage: druzhok-ctl db-copy <name> <src> <dest>"
+    db_copy "$1" "$2"
     ;;
   quota)
     # Hard limits only, no soft limit or grace. Arguments are checked first,

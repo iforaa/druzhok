@@ -86,11 +86,56 @@ defmodule Druzhok.Runtime.HermesBotNetTest do
       end
     end
 
+    test "gvisor goes to BOT_RUNTIME with the fork's WAL switch, only on a root in the netns" do
+      gv = Map.merge(@instance, %{net_isolated: true, root_image: "20261201", runtime: "gvisor"})
+      assert env(gv)["BOT_RUNTIME"] == "gvisor"
+      assert env(gv)["HERMES_ALLOW_WAL_ON_SANDBOX_FS"] == "1"
+      assert env(gv)["BOT_ROOT"] == "20261201"
+      assert Druzhok.BotSandbox.runtime(gv) == "gvisor"
+
+      for native <- [Map.put(gv, :runtime, "native"), Map.delete(gv, :runtime)] do
+        refute Map.has_key?(env(native), "BOT_RUNTIME")
+        refute Map.has_key?(env(native), "HERMES_ALLOW_WAL_ON_SANDBOX_FS")
+        assert Druzhok.BotSandbox.runtime(native) == "native"
+      end
+
+      assert_raise RuntimeError, ~r/needs root_image/, fn -> env(Map.put(gv, :root_image, nil)) end
+      assert_raise RuntimeError, ~r/needs net_isolated/, fn -> env(Map.put(gv, :net_isolated, false)) end
+      assert Enum.reject(Map.keys(env(gv)), &(&1 =~ ~r/druzhok/i)) == Map.keys(env(gv))
+    end
+
     test "new bots' config.yaml names the gateway" do
       yaml = Hermes.build_config_yaml(@instance)
       refute yaml =~ "127.0.0.1:4000"
       assert yaml =~ ~s(base_url: "http://10.77.0.1:4000/v1")
     end
+  end
+
+  describe "config.yaml of a gvisor bot" do
+    @tag :tmp_dir
+    test "a gvisor bot's config gets the cache budget its empty cgroup tree cannot give; native loses it",
+         %{tmp_dir: tmp_dir} do
+      # A host with netns (so gvisor counts) whose tenant files are the dev helper's.
+      Druzhok.HostStub.use()
+      Druzhok.HostStub.set_net_isolation(true)
+      path = Path.join(tmp_dir, "config.yaml")
+      File.write!(path, "model:\n  default: \"x\"\nagent:\n  max_turns: 30\n  agent_cache:\n    max_size: 4\n")
+      gv = %{name: "b", model: "x", tenant_key: "k", id: 5, net_isolated: true, root_image: "20261201", runtime: "gvisor"}
+
+      assert :ok = Hermes.sync_config(gv, tmp_dir)
+      {:ok, cfg} = YamlElixir.read_from_string(File.read!(path))
+      assert cfg["agent"]["agent_cache"] == %{"max_size" => 4, "memory_high_mb" => 520}
+
+      assert :ok = Hermes.sync_config(%{gv | runtime: "native"}, tmp_dir)
+      {:ok, cfg} = YamlElixir.read_from_string(File.read!(path))
+      assert cfg["agent"]["agent_cache"] == %{"max_size" => 4}
+
+      File.write!(path, "model:\n  default: \"x\"\n")
+      assert :ok = Hermes.sync_config(%{gv | runtime: "native"}, tmp_dir)
+      {:ok, cfg} = YamlElixir.read_from_string(File.read!(path))
+      refute Map.has_key?(cfg["agent"], "agent_cache")
+    end
+
   end
 
   describe "under Host.Process (dev)" do
@@ -99,6 +144,12 @@ defmodule Druzhok.Runtime.HermesBotNetTest do
       env = env(Map.put(@instance, :net_isolated, true))
       refute Map.has_key?(env, "BOT_NET_ADDR")
       assert env["TELEGRAM_WEBHOOK_HOST"] == "127.0.0.1"
+    end
+
+    test "no sandbox, whatever the switch says" do
+      gv = Map.merge(@instance, %{net_isolated: true, root_image: "20261201", runtime: "gvisor"})
+      refute Map.has_key?(env(gv), "BOT_RUNTIME")
+      assert Druzhok.BotSandbox.runtime(gv) == "native"
     end
 
     @tag :tmp_dir

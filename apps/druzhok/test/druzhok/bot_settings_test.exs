@@ -282,6 +282,60 @@ defmodule Druzhok.BotSettingsTest do
       assert {:ok, _, false} = BotSettings.update(inst.name, %{"net_isolated" => "false"})
     end
 
+    test "runtime is stored only, needs root_image and net_isolated, and asks the host" do
+      Druzhok.HostStub.use()
+      inst = relay_instance(%{active: true})
+
+      assert {:error, %Ecto.Changeset{errors: [runtime: _]}} =
+               BotSettings.update(inst.name, %{"runtime" => "gvisor"})
+
+      assert {:error, %Ecto.Changeset{errors: [runtime: _]}} =
+               BotSettings.update(inst.name, %{"runtime" => "kvm"})
+
+      # Nothing asked the host for a change the changeset refused.
+      assert Druzhok.HostStub.calls(:sandbox_check) == []
+
+      Druzhok.HostStub.on_sandbox_check({:error, "root-20261201 has no /usr/bin/tini"})
+
+      assert {:error, {:sandbox_check, "20261201", "root-20261201 has no /usr/bin/tini"}} =
+               BotSettings.update(inst.name, %{
+                 "net_isolated" => "true",
+                 "root_image" => "20261201",
+                 "runtime" => "gvisor"
+               })
+
+      assert reload(inst).runtime == "native"
+      refute reload(inst).root_image
+
+      Druzhok.HostStub.on_sandbox_check(:ok)
+
+      assert {:ok, row, false} =
+               BotSettings.update(inst.name, %{
+                 "net_isolated" => "true",
+                 "root_image" => "20261201",
+                 "runtime" => "gvisor"
+               })
+
+      assert row.runtime == "gvisor"
+      assert reload(inst).start_seq == inst.start_seq
+      refute reload(inst).started_runtime
+      assert Druzhok.HostStub.calls(:sandbox_check) == ["20261201", "20261201"]
+
+      # A new image for a gvisor bot is checked; an unrelated field is not.
+      Druzhok.HostStub.on_sandbox_check({:error, "no tini"})
+      assert {:error, {:sandbox_check, "20261215", _}} = BotSettings.update(inst.name, %{"root_image" => "20261215"})
+      assert reload(inst).root_image == "20261201"
+      assert {:ok, _, _} = BotSettings.update(inst.name, %{"sleep_enabled" => "false"})
+      assert length(Druzhok.HostStub.calls(:sandbox_check)) == 3
+
+      # Leaving the root or the netns while gvisor is refused; back to native is not checked.
+      assert {:error, %Ecto.Changeset{}} = BotSettings.update(inst.name, %{"root_image" => ""})
+      assert {:error, %Ecto.Changeset{}} = BotSettings.update(inst.name, %{"net_isolated" => "false"})
+      assert {:ok, _, false} = BotSettings.update(inst.name, %{"runtime" => "native"})
+      assert reload(inst).runtime == "native"
+      assert length(Druzhok.HostStub.calls(:sandbox_check)) == 3
+    end
+
     test "net_isolated cannot be blanked" do
       inst = relay_instance(%{active: true})
       assert {:error, %Ecto.Changeset{}} = BotSettings.update(inst.name, %{"net_isolated" => ""})

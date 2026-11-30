@@ -51,6 +51,9 @@ defmodule Druzhok.Instance do
     # Its own root image (Druzhok.BotRoot): the date the running bot was
     # started on, nil = the host's root. The choice itself, root_image, is below.
     field(:started_root_image, :string)
+    # Its own gVisor sandbox (Druzhok.BotSandbox): the runtime the running bot
+    # was started with, "native" or "gvisor". The choice itself, runtime, is below.
+    field(:started_runtime, :string)
     field(:woke_at, :utc_datetime)
     field(:start_error, :string)
     field(:start_failed_at, :utc_datetime_usec)
@@ -103,6 +106,9 @@ defmodule Druzhok.Instance do
     # Its own root image at the next start, a date `YYYYMMDD` (Druzhok.BotRoot;
     # `ops/druzhok set`, stored only); nil = the host's root.
     field(:root_image, :string)
+    # Its runtime at the next start, "native" or "gvisor" (Druzhok.BotSandbox;
+    # `ops/druzhok set`, stored only); gvisor needs root_image and net_isolated.
+    field(:runtime, :string, default: "native")
     # Not stored: what setting `disk_mb` on the host answered in
     # `BotSettings.update/3` (`:ok`, `:no_user`, `:unknown`), for the CLI to say.
     field(:disk_limit_result, :any, virtual: true)
@@ -166,12 +172,15 @@ defmodule Druzhok.Instance do
       :soul_preset,
       :disk_mb,
       :net_isolated,
-      :root_image
+      :root_image,
+      :runtime
     ])
     |> validate_required([:name, :model, :workspace, :net_isolated])
     |> validate_number(:disk_mb, greater_than: 0)
     |> validate_format(:root_image, ~r/\A[0-9]{8}\z/, message: "must be a date YYYYMMDD")
     |> Druzhok.BotRoot.validate_netns()
+    |> validate_inclusion(:runtime, Druzhok.BotSandbox.runtimes())
+    |> Druzhok.BotSandbox.validate()
     |> validate_inclusion(:memory_provider, @memory_providers)
     |> validate_inclusion(:soul_preset, Druzhok.Runtime.Hermes.Voice.soul_presets())
     |> validate_inclusion(:telegram_mode, Druzhok.Telegram.Webhook.modes())

@@ -127,6 +127,7 @@ defmodule Druzhok.Runtime.Hermes do
     |> Map.merge(webhook_env(instance))
     |> Map.merge(net_env(instance))
     |> Map.merge(Druzhok.BotRoot.env(instance))
+    |> Map.merge(Druzhok.BotSandbox.env(instance))
   end
 
   defp sites_enabled(instance),
@@ -261,7 +262,7 @@ defmodule Druzhok.Runtime.Hermes do
           |> sync_end_user_keys()
           |> sync_stt_block()
           |> sync_model_facts(instance)
-          |> sync_agent_block()
+          |> sync_agent_block(instance)
           |> sync_delegation_block()
           |> sync_skills_block()
           |> sync_terminal_block(data_root)
@@ -451,12 +452,26 @@ defmodule Druzhok.Runtime.Hermes do
     {"run_budget_seconds", "300"}
   ]
 
-  defp sync_agent_block(content) do
+  defp sync_agent_block(content, instance) do
     put_block(
       content,
       "agent",
-      @turn_budget ++ [{"disabled_toolsets", {:list, @disabled_toolsets}}]
+      @turn_budget ++
+        [
+          {"disabled_toolsets", {:list, @disabled_toolsets}},
+          {"agent_cache", {:merge, [{"memory_high_mb", agent_cache_budget(instance)}]}}
+        ]
     )
+  end
+
+  # Hermes sheds cached sessions above a memory budget it reads from its cgroup
+  # (65 % of memory.high). In a gVisor sandbox the cgroup tree is empty, so a
+  # gvisor bot is given the budget a native one computes from the unit's
+  # MemoryHigh=800M (ops/hermes@.service); a native bot keeps the automatic one.
+  @gvisor_cache_budget_mb "520"
+
+  defp agent_cache_budget(instance) do
+    if Druzhok.BotSandbox.gvisor?(instance), do: @gvisor_cache_budget_mb, else: :delete
   end
 
   # Sub-agent limits (hermes defaults: 10 children, 250 iterations, no timeout,

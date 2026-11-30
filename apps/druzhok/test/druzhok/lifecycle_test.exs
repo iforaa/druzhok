@@ -233,6 +233,34 @@ defmodule Druzhok.LifecycleTest do
       assert reload(inst).started_root_image == "20261201"
     end
 
+    test "a start records its runtime; gvisor without a root image fails the start", %{root: root} do
+      HostStub.set_net_isolation(true)
+
+      inst =
+        idle_bot(root, %{
+          sleep_enabled: false,
+          unit: :inactive,
+          net_isolated: true,
+          root_image: "20261201",
+          runtime: "gvisor"
+        })
+
+      poke(inst)
+      assert eventually(fn -> reload(inst).started_runtime == "gvisor" end)
+
+      set(inst, root_image: nil)
+      HostStub.set_unit(inst.name, :inactive)
+      BotManager.restart(inst.name)
+      assert eventually(fn -> reload(inst).start_failures > 0 end)
+      assert reload(inst).start_error =~ "needs root_image"
+      assert reload(inst).started_runtime == "gvisor"
+
+      set(inst, runtime: "native", start_failures: 0, start_failed_at: nil)
+      HostStub.set_unit(inst.name, :inactive)
+      BotManager.restart(inst.name)
+      assert eventually(fn -> reload(inst).started_runtime == "native" end)
+    end
+
     test "a request during an activation waits for it to settle", %{root: root} do
       inst = idle_bot(root, %{sleep_enabled: false})
       HostStub.set_unit(inst.name, :activating)

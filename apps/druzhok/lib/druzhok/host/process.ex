@@ -68,6 +68,11 @@ defmodule Druzhok.Host.Process do
   @impl Druzhok.Host
   def destroy(name), do: stop(name)
 
+  # No sandboxes here: Druzhok.BotSandbox runs every bot natively under this
+  # backend (it has no netns), so a stored runtime=gvisor is harmless.
+  @impl Druzhok.Host
+  def sandbox_check(_date), do: :ok
+
   @impl Druzhok.Host
   def status(name) do
     case lookup(name) do
