@@ -56,9 +56,11 @@ export default function Music({ token, onClose }: { token: string; onClose: () =
     try {
       setJob(await (pay ? panelApi.payMusic(token) : panelApi.cancelMusic(token)))
     } catch (err) {
-      setError(explain(err))
-      // The song may have moved on (paid elsewhere, expired): show what it is now.
-      load()
+      const why = explain(err)
+      // The song may have moved on (paid elsewhere, expired): show what it is now,
+      // and keep the refusal (an «open the panel again» must stay on screen).
+      await load()
+      setError(why)
     } finally {
       setBusy(false)
     }
@@ -124,7 +126,7 @@ export default function Music({ token, onClose }: { token: string; onClose: () =
         </div>
       )}
       {job.state === "awaiting_owner" ? (
-        <p className="hint">Оплата с тарифа или баланса бота, как за картинки. Если песня не получится, денег не спишут.</p>
+        <p className="hint">Оплата с тарифа или баланса бота, как за картинки. Деньги списываются, когда песня готова.</p>
       ) : null}
     </>
   )

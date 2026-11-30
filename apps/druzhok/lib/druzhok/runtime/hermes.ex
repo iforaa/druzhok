@@ -768,11 +768,12 @@ defmodule Druzhok.Runtime.Hermes do
     end
   end
 
-  # CleoHub's tools (plan, plans, help, notices, invite, avatar), served by
-  # druzhok's own `POST /mcp/cleohub` under the bot's tenant key, which hermes
-  # puts into the header from the unit's env (`${VAR}` fails closed if unset).
-  # `timeout` is hermes's per-call limit; every tool answers in seconds (the
-  # avatar is drawn in the background). Druzhok owns `mcp_servers.cleohub`
+  # CleoHub's tools (plan, plans, help, notices, invite, avatar, music models,
+  # a song), served by druzhok's own `POST /mcp/cleohub` under the bot's tenant
+  # key, which hermes puts into the header from the unit's env (`${VAR}` fails
+  # closed if unset). `timeout` is hermes's per-call limit; every tool answers in
+  # seconds (the avatar is drawn in the background, a song only priced and sent
+  # to the owner, its quote bounded at 15 s). Druzhok owns `mcp_servers.cleohub`
   # outright: whatever stands there is replaced, every other server is kept,
   # and a missing `mcp_servers:` is added with cleohub alone. A hand-written
   # flow mapping (`mcp_servers: {a: …}`) is left as it is rather than given a

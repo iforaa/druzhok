@@ -319,6 +319,33 @@ defmodule Druzhok.MusicTest do
       assert List.last(messages(tg))["text"] =~ "не получилась"
     end
 
+    test "a status never read for 100 min: possibly charged, never «не списано»", %{inst: inst, stub: stub, tg: tg} do
+      AudioStub.set(stub, :status, %{"job-9" => {:http, 500}})
+      job = pending(inst)
+      Music.sweep()
+      assert Repo.get!(Job, job.id).status == "pending"
+
+      Repo.update_all(from(j in Job, where: j.id == ^job.id), set: [submitted_at: DateTime.add(DateTime.utc_now(), -101 * 60, :second)])
+      Music.sweep()
+      assert Repo.get!(Job, job.id).error == "неизвестно, возможно списано"
+      text = List.last(messages(tg))["text"]
+      assert text =~ "возможно" and not (text =~ "не списано")
+    end
+
+    test "a late submit while a newer song holds the lock keeps the gateway id for support", %{inst: inst, stub: stub} do
+      job = pending(inst, status: "submitting", gateway_job_id: nil)
+
+      # While the submit is out: the stale sweep fails the row and the bot orders a new song.
+      Bypass.stub(stub.bypass, "POST", "/v1/audio", fn conn ->
+        Repo.update_all(from(j in Job, where: j.id == ^job.id), set: [status: "failed", error: "неизвестно, возможно списано"])
+        Repo.insert!(%Job{instance_id: inst.id, status: "awaiting_owner", token: "new-#{System.unique_integer()}", request: %{}, quoted_kopecks: 1, model: "m"})
+        RuocStub.reply(conn, 200, %{"id" => "job-late"})
+      end)
+
+      Music.submit(job.id)
+      assert %{status: "failed", gateway_job_id: "job-late"} = Repo.get!(Job, job.id)
+    end
+
     test "a failed job: the owner hears it", %{inst: inst, stub: stub, tg: tg} do
       AudioStub.set(stub, :status, %{"job-9" => "failed"})
       job = pending(inst)

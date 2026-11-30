@@ -1,7 +1,7 @@
 defmodule Druzhok.Repo.Migrations.AddVoiceAndMusic do
   use Ecto.Migration
 
-  # Voice answers and music through ruoc-gateway (voice-music spec). `tts_model`
+  # Voice answers and music through ruoc-gateway (spec docs/superpowers/specs/2026-11-30-voice-music-design.md). `tts_model`
   # and `tts_voice`: the owner's voice, nil = the default. `music_jobs`: a song a
   # bot asked for, from the owner's confirmation to delivery; an unfinished row
   # (awaiting_owner, submitting, pending) is the bot's lock, one at a time.

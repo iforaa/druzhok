@@ -7,7 +7,8 @@ defmodule Druzhok.AudioStub do
 
   `set/3` changes what comes next: `:quotes` and `:submits` are queues of
   `{status, body}` answers used before the defaults, `:status` a map of job id
-  to a status (or a list of statuses, one per read, the last repeated).
+  to a status (or a list of statuses, one per read, the last repeated; `{:http, code}`
+  makes the read fail).
   """
 
   alias Druzhok.RuocStub
@@ -51,9 +52,16 @@ defmodule Druzhok.AudioStub do
           end
         end)
 
-      body = %{"id" => id, "status" => status}
-      body = if status == "failed", do: Map.put(body, "error", "generation failed"), else: body
-      RuocStub.reply(conn, 200, body)
+      case status do
+        # `{:http, code}`: the status read itself fails.
+        {:http, code} ->
+          RuocStub.reply(conn, code, %{"error" => %{"type" => "api_error", "message" => "down"}})
+
+        status ->
+          body = %{"id" => id, "status" => status}
+          body = if status == "failed", do: Map.put(body, "error", "generation failed"), else: body
+          RuocStub.reply(conn, 200, body)
+      end
     end)
 
     Bypass.stub(bypass, "GET", "/v1/videos/:id/content/0", fn conn ->

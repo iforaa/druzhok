@@ -1,6 +1,6 @@
 defmodule Druzhok.Music do
   @moduledoc """
-  Songs for a bot's owner through ruoc-gateway (voice-music spec, «Music»).
+  Songs for a bot's owner through ruoc-gateway (spec `docs/superpowers/specs/2026-11-30-voice-music-design.md`, «Music»).
 
   The bot asks (`cleohub_make_music`): the request is normalized against
   ruoc's music models, priced (`/v1/audio/quote`), stored as an
@@ -239,7 +239,8 @@ defmodule Druzhok.Music do
   end
 
   defp price(inst, request) do
-    case Audio.quote_price(inst.ruoc_api_key, request) do
+    # hermes gives an MCP call 30 s; the catalogue is cached, so this is most of it.
+    case Audio.quote_price(inst.ruoc_api_key, request, receive_timeout: 15_000) do
       {:ok, kopecks} ->
         {:ok, kopecks}
 
@@ -436,14 +437,7 @@ defmodule Druzhok.Music do
 
           # A row failed as «возможно списано» meanwhile (a submit slower than the
           # stale cutoff) is followed after all: the song is paid for.
-          {late, _} =
-            if n == 1,
-              do: {0, nil},
-              else:
-                Repo.update_all(
-                  from(j in Job, where: j.id == ^id and j.status == "failed" and is_nil(j.gateway_job_id) and j.error == ^@unknown),
-                  set: [status: "pending", gateway_job_id: gateway_id, error: nil, finished_at: nil, updated_at: now()]
-                )
+          late = if n == 1, do: 0, else: revive(id, gateway_id)
 
           cond do
             n == 1 -> Logger.info("[music] #{inst.name} job #{id}: submitted as #{gateway_id}")
@@ -479,6 +473,23 @@ defmodule Druzhok.Music do
     end
   rescue
     e -> Logger.error("[music] job #{id}: submit crashed: #{Exception.message(e)}")
+  end
+
+  # The row was failed as «возможно списано» while its submit was still out.
+  # Followed after all when no newer song holds the bot's lock; else the
+  # gateway id is kept on the row (still failed) for support.
+  defp revive(id, gateway_id) do
+    q = from(j in Job, where: j.id == ^id and j.status == "failed" and is_nil(j.gateway_job_id) and j.error == ^@unknown)
+
+    try do
+      {n, _} = Repo.update_all(q, set: [status: "pending", gateway_job_id: gateway_id, error: nil, finished_at: nil, updated_at: now()])
+      n
+    rescue
+      e in [Ecto.ConstraintError, Exqlite.Error] ->
+        Logger.error("[music] job #{id}: late gateway job #{gateway_id} cannot be followed (#{Exception.message(e)}); kept for support")
+        Repo.update_all(q, set: [gateway_job_id: gateway_id, updated_at: now()])
+        0
+    end
   end
 
   defp refused_before_start(job, inst, {:status, status, _headers, body}) do
@@ -531,7 +542,7 @@ defmodule Druzhok.Music do
     |> Enum.each(fn job ->
       case Repo.get(Instance, job.instance_id) do
         nil -> :ok
-        inst -> fail(job, inst, @unknown, :unknown)
+        inst -> fail(job, inst, @unknown, :unknown, still_submitting: true)
       end
     end)
   end
@@ -634,8 +645,8 @@ defmodule Druzhok.Music do
   # was charged), `:unknown` (the submit may have gone through), `:ended` (the
   # gateway's job failed: it charges nothing for that), `:charged` (it completed:
   # paid, but not delivered).
-  defp fail(job, inst, why, kind) do
-    if mark(job, "failed", why) do
+  defp fail(job, inst, why, kind, opts \\ []) do
+    if mark(job, "failed", why, opts) do
       text =
         case kind do
           :not_started -> "Песня «#{job.caption}» не началась: #{why}. Денег не списано."
@@ -651,11 +662,15 @@ defmodule Druzhok.Music do
   end
 
   # Ends an unfinished row once: false when something else already ended it.
-  defp mark(job, status, error) do
-    {n, _} =
-      Repo.update_all(from(j in Job, where: j.id == ^job.id and j.status in ^Job.unfinished()),
-        set: [status: status, error: error, finished_at: now(), updated_at: now()]
-      )
+  # `still_submitting: true`: only while no submit has come back (the stale
+  # sweep must never end a row its slow submit just moved to pending).
+  defp mark(job, status, error, opts \\ []) do
+    q =
+      if opts[:still_submitting],
+        do: from(j in Job, where: j.id == ^job.id and j.status == "submitting" and is_nil(j.gateway_job_id)),
+        else: from(j in Job, where: j.id == ^job.id and j.status in ^Job.unfinished())
+
+    {n, _} = Repo.update_all(q, set: [status: status, error: error, finished_at: now(), updated_at: now()])
 
     n == 1
   end

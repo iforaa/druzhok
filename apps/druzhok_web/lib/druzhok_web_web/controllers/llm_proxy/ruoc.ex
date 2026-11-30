@@ -672,7 +672,7 @@ defmodule DruzhokWebWeb.LlmProxy.Ruoc do
 
   @doc """
   OpenAI `audio/speech` in, audio bytes out, over ruoc's audio jobs under the
-  bot's own key (voice-music spec, «Speech proxy»). The model and voice are
+  bot's own key (spec `docs/superpowers/specs/2026-11-30-voice-music-design.md`, «Speech proxy»). The model and voice are
   the bot's choice or the default (`Druzhok.Speech.pair/2`), never hermes's
   fields; `instructions` and `speed` reach a model that takes them. A text the
   model cannot take in one job is spoken in pieces, one job after another, and
@@ -715,7 +715,17 @@ defmodule DruzhokWebWeb.LlmProxy.Ruoc do
               id = {instance.id, key}
               SpeechJobs.put(id, pieces)
 
+              replay? = pieces != [] and Enum.all?(pieces, &is_binary(&1.bytes))
+
               case speak(instance, id, pieces) do
+                {:ok, pieces} when replay? ->
+                  log(instance, "tts", nil, started_at, "replayed from an earlier attempt")
+
+                  conn
+                  |> put_resp_header(@request_id_header, Enum.map_join(pieces, ",", & &1.job))
+                  |> put_resp_content_type(hd(pieces).type, nil)
+                  |> send_resp(200, Enum.map(pieces, & &1.bytes))
+
                 {:ok, pieces} ->
                   chars = pieces |> Enum.map(&Speech.chars(&1.req["text"])) |> Enum.sum()
                   ids = Enum.map_join(pieces, ",", & &1.job)
@@ -821,17 +831,17 @@ defmodule DruzhokWebWeb.LlmProxy.Ruoc do
           {:status, 409, _headers, _body} ->
             {:error, {:final, 502, "the voice price keeps changing; try again later", "server_error"}}
 
-          {:status, 502, headers, body} = refused ->
+          {:status, 502, _headers, body} = refused ->
             case Audio.error_of(body) do
               {"upstream_error", _} ->
                 {:unknown, {:fail, 502, "the voice provider may have started the job", "server_error"}}
 
               _ ->
-                {:error, refusal(refused, headers)}
+                {:error, refusal(refused)}
             end
 
-          {:status, _status, headers, _body} = refused ->
-            {:error, refusal(refused, headers)}
+          {:status, _status, _headers, _body} = refused ->
+            {:error, refusal(refused)}
 
           {:error, reason} ->
             Logger.error("[ruoc] #{instance.name} tts submit: #{inspect(reason)}")
@@ -841,8 +851,8 @@ defmodule DruzhokWebWeb.LlmProxy.Ruoc do
               else: {:error, {:fail, 502, "ruoc-gateway unavailable", "api_error"}}
         end
 
-      {:status, _status, headers, _body} = refused ->
-        {:error, refusal(refused, headers)}
+      {:status, _status, _headers, _body} = refused ->
+        {:error, refusal(refused)}
 
       {:error, reason} ->
         Logger.error("[ruoc] #{instance.name} tts quote unreachable: #{inspect(reason)}")
@@ -850,7 +860,7 @@ defmodule DruzhokWebWeb.LlmProxy.Ruoc do
     end
   end
 
-  defp refusal({:status, status, headers, body}, _headers) do
+  defp refusal({:status, status, headers, body}) do
     if usage_limit?(status, body),
       do: {:plan, status, headers},
       else: {:relay, status, headers, body}

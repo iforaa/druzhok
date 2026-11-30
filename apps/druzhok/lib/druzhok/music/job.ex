@@ -1,6 +1,6 @@
 defmodule Druzhok.Music.Job do
   @moduledoc """
-  A song a bot asked for (`music_jobs`, voice-music spec «Music»):
+  A song a bot asked for (`music_jobs`, voice-music spec `docs/superpowers/specs/2026-11-30-voice-music-design.md` «Music»):
 
       awaiting_owner ─pay→ submitting ─gateway id→ pending ─→ done | failed
             │                  └─ refused / unknown ─→ failed

@@ -1,7 +1,7 @@
 defmodule Druzhok.Speech.Jobs do
   @moduledoc """
   What a voice answer has already bought, so a retry never pays twice
-  (voice-music spec, «Retries must never pay twice»). hermes's OpenAI client
+  (spec `docs/superpowers/specs/2026-11-30-voice-music-design.md`, «Retries must never pay twice»). hermes's OpenAI client
   retries a timeout, 408, 409, 429 and 5xx with the same `x-idempotency-key`;
   each request's pieces are kept here under `{instance_id, key}` for 15 min,
   each with its gateway job id once submitted and its bytes once downloaded,

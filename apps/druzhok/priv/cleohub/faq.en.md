@@ -15,6 +15,8 @@
 <!-- /no-pictures -->
 - Make simple websites, if this is on in «Cabinet» → Settings.
 - Change my own avatar from your description (up to 3 times a day).
+- Compose songs and music: you see the price and confirm it yourself with «Оплатить» in «Cabinet»; the song arrives here a few minutes later.
+- The voice I reply with is picked in «Cabinet» → Settings → «Голос».
 
 # What I can't do
 

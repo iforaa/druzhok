@@ -1,6 +1,6 @@
 defmodule Druzhok.Speech do
   @moduledoc """
-  A bot's voice answers through ruoc-gateway (voice-music spec, «Speech
+  A bot's voice answers through ruoc-gateway (spec `docs/superpowers/specs/2026-11-30-voice-music-design.md`, «Speech
   proxy»): which model and voice speak, how hermes's OpenAI fields map onto
   the model's, and how a text longer than the model takes is cut.
 

@@ -225,6 +225,33 @@ defmodule DruzhokWebWeb.LlmProxy.Ruoc.SpeechTest do
     assert speak(conn).status == 200
     assert speak(build_conn() |> authed(instance)).resp_body == "AUDIO:job-1"
     assert length(submits(stub)) == 1
+    # Paid once, counted once.
+    assert length(usage_logs(instance)) == 1
+  end
+
+  test "a retry that arrives while the first attempt still works waits for it and submits nothing",
+       %{stub: stub, instance: instance} do
+    Application.put_env(:druzhok_web, :speech_wait_ms, 5_000)
+    AudioStub.set(stub, :status, %{"job-1" => "pending"})
+    first = Task.async(fn -> speak(build_conn() |> authed(instance), @body, "idem-race") end)
+
+    # The first attempt has submitted and is polling.
+    wait_until(fn -> length(submits(stub)) == 1 end)
+    second = Task.async(fn -> speak(build_conn() |> authed(instance), @body, "idem-race") end)
+    Process.sleep(100)
+    AudioStub.set(stub, :status, %{"job-1" => "completed"})
+
+    assert Task.await(first, 10_000).status == 200
+    assert Task.await(second, 10_000).resp_body == "AUDIO:job-1"
+    assert length(submits(stub)) == 1
+  end
+
+  defp wait_until(fun, tries \\ 200) do
+    cond do
+      fun.() -> :ok
+      tries == 0 -> flunk("timed out")
+      true -> Process.sleep(10) && wait_until(fun, tries - 1)
+    end
   end
 
   test "400 over 8000 characters, and the usage preview is cut at 500", %{conn: conn, stub: stub, instance: instance} do

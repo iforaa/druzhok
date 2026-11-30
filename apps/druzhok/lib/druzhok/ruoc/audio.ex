@@ -1,6 +1,6 @@
 defmodule Druzhok.Ruoc.Audio do
   @moduledoc """
-  ruoc-gateway's audio jobs under a bot's own key (voice-music spec, gateway
+  ruoc-gateway's audio jobs under a bot's own key (spec `docs/superpowers/specs/2026-11-30-voice-music-design.md`, gateway
   contract): `POST /v1/audio/quote` for the price, `POST /v1/audio` with
   `max_kopecks` to start one, `GET /v1/videos/{id}` for its status and
   `GET /v1/videos/{id}/content/0` for the file. An audio job is a video job at
@@ -23,8 +23,10 @@ defmodule Druzhok.Ruoc.Audio do
   `{:ok, kopecks}`, `{:status, status, headers, body}` for a refusal, or
   `{:error, reason}` when the gateway was not reached.
   """
-  def quote_price(key, request) do
-    case Client.post("/v1/audio/quote", key, Jason.encode!(request), receive_timeout: @read_timeout) do
+  def quote_price(key, request, opts \\ []) do
+    timeout = Keyword.get(opts, :receive_timeout, @read_timeout)
+
+    case Client.post("/v1/audio/quote", key, Jason.encode!(request), receive_timeout: timeout) do
       {:ok, 200, headers, body} ->
         case Jason.decode(body) do
           {:ok, %{"kopecks" => k}} when is_integer(k) and k >= 0 -> {:ok, k}
