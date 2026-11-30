@@ -806,6 +806,119 @@ defmodule DruzhokWebWeb.PanelApiTest do
     assert {c.status, error_type(c)} == {429, "rate_limit_error"}
   end
 
+  describe "voice and music" do
+    setup %{inst: inst} do
+      stub = Druzhok.RuocStub.start() |> Druzhok.AudioStub.start()
+      Druzhok.Ruoc.models()
+      Application.put_env(:druzhok, :music_submit, :sync)
+      on_exit(fn -> Application.delete_env(:druzhok, :music_submit) end)
+      inst = Repo.update!(Ecto.Changeset.change(inst, ruoc_api_key: "ruoc_key_panel"))
+      %{stub: stub, inst: inst}
+    end
+
+    defp song(inst, attrs \\ []) do
+      Repo.insert!(
+        struct(
+          %Druzhok.Music.Job{instance_id: inst.id, status: "awaiting_owner",
+            token: Base.url_encode64(:crypto.strong_rand_bytes(32), padding: false),
+            request: %{"model" => "ruoc-mureka", "text" => "песня про кота"}, quoted_kopecks: 1500,
+            model: "ruoc-mureka", format: "mp3", caption: "песня про кота"},
+          attrs
+        )
+      )
+    end
+
+    test "GET /voice-models: ruoc's speech models and the default pair; 502 when ruoc is down", %{conn: conn, stub: stub} do
+      c = api(conn, "/app/api/voice-models")
+      body = Jason.decode!(c.resp_body)
+      assert Enum.map(body["models"], & &1["id"]) == ["ruoc-tts-fast", "ruoc-tts-plain", "ruoc-tts-short"]
+      assert hd(body["models"])["voices"] |> hd() |> Map.get("sample_url") =~ "https://dl.oldey.dev/"
+      assert body["default"] == %{"model" => "ruoc-tts-fast", "voice" => "alice"}
+
+      Bypass.down(stub.bypass)
+      Druzhok.Ruoc.reset_audio_cache()
+      c = api(build_conn(), "/app/api/voice-models")
+      assert {c.status, error_type(c)} == {502, "catalogue_unavailable"}
+    end
+
+    test "the voice is saved as a pair, live: no restart pending", %{conn: conn, inst: inst} do
+      Repo.update!(Ecto.Changeset.change(inst, active: true))
+      c = api(conn, "/app/api/settings", post: %{changes: %{"tts_model" => "ruoc-tts-fast", "tts_voice" => "boris"}})
+      assert c.status == 200
+      bot = Jason.decode!(c.resp_body)["bot"]
+      assert bot["settings"]["tts_voice"] == "boris"
+      assert bot["settings"]["tts_voice_name"] == "Борис · Быстрый голос"
+      assert bot["apply"]["state"] == "applied"
+      row = Repo.get!(Instance, inst.id)
+      assert {row.tts_model, row.tts_voice, row.settings_seq} == {"ruoc-tts-fast", "boris", inst.settings_seq}
+
+      c = api(build_conn(), "/app/api/settings", post: %{changes: %{"tts_model" => nil, "tts_voice" => nil}})
+      assert c.status == 200
+      assert Repo.get!(Instance, inst.id).tts_model == nil
+    end
+
+    test "a voice of another model, a lone half or a music model is refused", %{conn: conn, inst: inst} do
+      for changes <- [
+            %{"tts_model" => "ruoc-tts-fast", "tts_voice" => "vera"},
+            %{"tts_model" => "ruoc-tts-fast"},
+            %{"tts_voice" => "alice"},
+            %{"tts_model" => "ruoc-mureka", "tts_voice" => nil}
+          ] do
+        c = api(conn, "/app/api/settings", post: %{changes: changes})
+        assert {c.status, error_type(c)} == {400, "invalid_setting"}, inspect(changes)
+      end
+
+      assert Repo.get!(Instance, inst.id).tts_model == nil
+    end
+
+    test "GET /music/:token: the bot's own song only", %{conn: conn, inst: inst} do
+      job = song(inst)
+      c = api(conn, "/app/api/music/#{job.token}")
+      body = Jason.decode!(c.resp_body)
+      assert body["state"] == "awaiting_owner" and body["price"] == "15 ₽" and body["description"] == "песня про кота"
+      assert body["model_name"] == "Mureka"
+
+      assert api(build_conn(), "/app/api/music/nope-#{job.token}").status == 404
+
+      # Someone else's init data for this bot: not the owner.
+      c = api(build_conn(), "/app/api/music/#{job.token}", user: 789)
+      assert {c.status, error_type(c)} == {403, "not_owner"}
+    end
+
+    test "another bot's song is not found from this bot's panel", %{conn: conn} do
+      other =
+        Repo.insert!(%Instance{name: "other#{System.unique_integer([:positive])}", model: "m",
+          workspace: "/tmp/other/workspace", telegram_token: "777:x", owner_telegram_id: 456, active: false})
+
+      job = song(other)
+      assert api(conn, "/app/api/music/#{job.token}").status == 404
+      assert api(build_conn(), "/app/api/music/#{job.token}/pay", post: %{}).status == 404
+      assert Repo.get!(Druzhok.Music.Job, job.id).status == "awaiting_owner"
+    end
+
+    test "pay needs init data under 10 min, then submits once", %{conn: conn, inst: inst, stub: stub} do
+      job = song(inst)
+      stale = F.build(123, @token, 456, auth_date: System.system_time(:second) - 11 * 60)
+      c = api(conn, "/app/api/music/#{job.token}/pay", post: %{}, init: stale)
+      assert {c.status, error_type(c)} == {401, "init_stale"}
+
+      c = api(build_conn(), "/app/api/music/#{job.token}/pay", post: %{})
+      assert c.status == 200
+      assert Jason.decode!(c.resp_body)["state"] == "pending"
+      assert [%{"max_kopecks" => 1500}] = Druzhok.RuocStub.calls(stub, "POST /v1/audio") |> Enum.map(& &1.params)
+
+      c = api(build_conn(), "/app/api/music/#{job.token}/pay", post: %{})
+      assert {c.status, error_type(c)} == {409, "music_not_awaiting"}
+      assert length(Druzhok.RuocStub.calls(stub, "POST /v1/audio")) == 1
+    end
+
+    test "cancel ends it", %{conn: conn, inst: inst} do
+      job = song(inst)
+      c = api(conn, "/app/api/music/#{job.token}/cancel", post: %{})
+      assert Jason.decode!(c.resp_body)["state"] == "cancelled"
+    end
+  end
+
   test "the page carries the Mini App policy" do
     conn = build_conn() |> put_req_header("x-druzhok-edge", @edge) |> get("/app/")
     assert conn.status == 200
@@ -815,6 +928,8 @@ defmodule DruzhokWebWeb.PanelApiTest do
     assert csp =~ "script-src 'self' https://telegram.org"
     # Support attachments need the tma header, so they are shown from blob: URLs.
     assert csp =~ "img-src 'self' blob:;"
+    # Voice samples play from the gateway's download host.
+    assert csp =~ "media-src https://dl.oldey.dev;"
     assert conn.resp_body =~ "/app/assets/"
   end
 

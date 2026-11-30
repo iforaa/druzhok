@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react"
-import { explain, panelApi, type ApplyState, type Bot, type GroupAction, type GroupChat, type ImageModel, type SettingChanges } from "./api"
+import { explain, panelApi, type ApplyState, type Bot, type GroupAction, type GroupChat, type ImageModel, type SettingChanges, type Voice, type VoiceModel } from "./api"
 import { backButton, closePanel, confirmDialog } from "./telegram"
 import { plural, when } from "./format"
 import { Choice, ErrorNote, Icon, Row, Segmented, Skeleton, Toggle, useLoad } from "./ui"
@@ -11,7 +11,7 @@ import type { Go } from "./nav"
 // it is not answering. Lists and the group name have a screen of their own. A
 // delete asks once in a Telegram dialog and then deletes.
 
-type Screen = "main" | "trigger" | "timezone" | "images" | "deleted"
+type Screen = "main" | "trigger" | "timezone" | "images" | "voice" | "deleted"
 
 const languages: [string, string][] = [
   ["ru", "русский"],
@@ -124,6 +124,8 @@ export default function Settings({ bot, onBot, go }: { bot: Bot; onBot: (b: Bot)
       return <TimezoneScreen bot={bot} settings={settings} go={go} />
     case "images":
       return <ImagesScreen bot={bot} settings={settings} go={go} />
+    case "voice":
+      return <VoiceScreen bot={bot} settings={settings} />
     case "deleted":
       return <Deleted />
   }
@@ -197,6 +199,13 @@ export default function Settings({ bot, onBot, go }: { bot: Bot; onBot: (b: Bot)
         <Row icon="group" tone="purple" title="Имя в группах" sub={name || "не задано"} onClick={() => open("trigger")} />
         <Row icon="clock" tone="teal" title="Часовой пояс" sub={zoneName(s.timezone)} onClick={() => open("timezone")} />
         <Row icon="image" tone="orange" title="Картинки" sub={s.image_gen_enabled ? "рисует" : "выключены"} onClick={() => open("images")} />
+        <Row
+          icon="mic"
+          tone="pink"
+          title="Голос"
+          sub={s.tts_voice_name ?? (s.tts_voice ? s.tts_voice : "по умолчанию")}
+          onClick={() => open("voice")}
+        />
         <Toggle
           icon="globe"
           tone="green"
@@ -551,6 +560,111 @@ function ImagesScreen({ bot, settings, go }: { bot: Bot; settings: Settings; go:
           ) : null}
         </>
       ) : null}
+    </>
+  )
+}
+
+/** Kopecks per 1000 characters as «0,30 ₽ за 1000 знаков»: the catalogue's own rate, shown only. */
+function perThousand(kopecks?: number): string | null {
+  if (!kopecks) return null
+  const rub = (kopecks / 100).toFixed(2).replace(/\.00$/, "").replace(".", ",")
+  return `${rub} ₽ за 1000 знаков`
+}
+
+const genders: Record<string, string> = { female: "женский", male: "мужской", neutral: "нейтральный" }
+
+/** Plays one voice sample at a time; tapping the playing one stops it. */
+function useSample() {
+  const audio = useRef<HTMLAudioElement | null>(null)
+  const [playing, setPlaying] = useState<string | null>(null)
+  useEffect(() => () => audio.current?.pause(), [])
+  const toggle = (url: string) => {
+    audio.current?.pause()
+    if (playing === url) {
+      setPlaying(null)
+      return
+    }
+    const a = new Audio(url)
+    audio.current = a
+    a.onended = () => setPlaying(null)
+    a.onerror = () => setPlaying(null)
+    a.play().then(
+      () => setPlaying(url),
+      () => setPlaying(null),
+    )
+  }
+  return { playing, toggle }
+}
+
+/**
+ * «Голос»: which voice the bot answers with when it speaks. A tap saves the
+ * model and voice together; the next voice answer uses them, no restart.
+ */
+function VoiceScreen({ bot, settings }: { bot: Bot; settings: Settings }) {
+  const { data, error, reload } = useLoad(panelApi.voiceModels)
+  const sample = useSample()
+  const { tts_model: model, tts_voice: voice } = bot.settings
+  const chosenDefault = !model && !voice
+  const isOn = (m: VoiceModel, v: Voice) =>
+    model === m.id && (voice ? voice === v.id : (m.default_voice ?? m.voices?.[0]?.id) === v.id)
+  const def = data?.default
+  const defName = (() => {
+    if (!def || !data) return null
+    const m = data.models.find((x) => x.id === def.model)
+    const v = m?.voices?.find((x) => x.id === def.voice)
+    return m ? `${v?.name ?? def.voice} · ${m.name}` : null
+  })()
+
+  return (
+    <>
+      <h1 className="screen-title">Голос</h1>
+      <p className="hint">Так бот звучит, когда отвечает голосовым сообщением. Голосовые оплачиваются с вашего баланса.</p>
+      {error ? <ErrorNote error={error} retry={reload} /> : null}
+      {!data && !error ? <Skeleton rows={3} /> : null}
+      {data ? (
+        <>
+          <div className="group">
+            <Choice
+              title="По умолчанию"
+              sub={defName ?? undefined}
+              on={chosenDefault}
+              busy={settings.busy}
+              onPick={() => !chosenDefault && settings.save({ tts_model: null, tts_voice: null })}
+            />
+          </div>
+          {data.models.map((m) => (
+            <div key={m.id}>
+              <span className="label">{m.name}</span>
+              {m.description || perThousand(m.kopecks_per_1000_chars) ? (
+                <p className="hint">{[m.description, perThousand(m.kopecks_per_1000_chars)].filter(Boolean).join(" · ")}</p>
+              ) : null}
+              <div className="group">
+                {(m.voices ?? []).map((v) => (
+                  <div className="voice-row" key={v.id}>
+                    <Choice
+                      title={v.name}
+                      sub={[v.gender ? genders[v.gender] ?? v.gender : null, v.tone].filter(Boolean).join(", ") || undefined}
+                      on={isOn(m, v)}
+                      busy={settings.busy}
+                      onPick={() => !isOn(m, v) && settings.save({ tts_model: m.id, tts_voice: v.id })}
+                    />
+                    {v.sample_url ? (
+                      <button
+                        className="voice-row__play"
+                        aria-label={sample.playing === v.sample_url ? "Остановить" : `Послушать: ${v.name}`}
+                        onClick={() => sample.toggle(v.sample_url!)}
+                      >
+                        <Icon name={sample.playing === v.sample_url ? "stop" : "play"} size={18} />
+                      </button>
+                    ) : null}
+                  </div>
+                ))}
+              </div>
+            </div>
+          ))}
+        </>
+      ) : null}
+      {settings.error ? <p className="note-error">{settings.error}</p> : settings.saved ? <p className="hint">Сохранено</p> : null}
     </>
   )
 }

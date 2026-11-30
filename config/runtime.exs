@@ -101,7 +101,6 @@ env_or_nil = fn name ->
 end
 
 config :druzhok,
-  openai_api_url: System.get_env("OPENAI_API_URL") || "https://api.openai.com/v1",
   ruoc_url: env_or_nil.("RUOC_URL"),
   # The partner token comes from the env only; it never has a settings row.
   ruoc_partner_token: env_or_nil.("RUOC_PARTNER_TOKEN"),

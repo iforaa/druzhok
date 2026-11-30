@@ -26,8 +26,10 @@ defmodule Druzhok.Application do
           Druzhok.Status,
           # cleohub_set_avatar's 3 a day per bot.
           Druzhok.Cleohub.AvatarLimit,
-          # /v1/audio/speech's calls per bot per hour.
-          Druzhok.TtsGate,
+          # What each voice answer already bought, so a retry never pays twice.
+          Druzhok.Speech.Jobs,
+          # A song's submit after the owner's «Оплатить» (Druzhok.Music.pay/2).
+          {Task.Supervisor, name: Druzhok.Music.TaskSup},
           # Warm ruoc's model catalogue: a bot start reads it from the cache
           # without waiting (Runtime.Hermes sync_image_input_mode).
           {Task, &Druzhok.Ruoc.models/0}
@@ -43,10 +45,15 @@ defmodule Druzhok.Application do
   # an empty profile cache and would ask Telegram for every bot again.
   defp manager_bot do
     if Application.get_env(:druzhok, :manager_bot, true) do
-      [Druzhok.ManagerBot, check_scripts(), sweep_docs_jobs()] ++ backfill()
+      # Songs (Druzhok.Music): one poller, or a one-off BEAM would deliver twice.
+      [Druzhok.ManagerBot, check_scripts(), sweep_docs_jobs()] ++ music_poller() ++ backfill()
     else
       []
     end
+  end
+
+  defp music_poller do
+    if Application.get_env(:druzhok, :music_poller, true), do: [Druzhok.Music.Poller], else: []
   end
 
   # Job dirs a crash left (Druzhok.Docs). Only in druzhok.service: a one-off

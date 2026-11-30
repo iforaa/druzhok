@@ -15,6 +15,10 @@ defmodule DruzhokWebWeb.PanelController do
       GET /app/api/site/published
       GET /app/api/invites
       GET /app/api/image-models
+      GET /app/api/voice-models      ruoc's speech models and the default pair
+      GET /app/api/music/:token      a song awaiting the owner (or its outcome)
+      POST /app/api/music/:token/pay     starts it (init data under 10 min old)
+      POST /app/api/music/:token/cancel  (init data under 10 min old)
       POST /app/api/files/:kind              {"text": "...", "base_sha256": "..." | null}
       POST /app/api/skills/:name             same body (init data under 1 hour old)
       POST /app/api/skills/:category/:name   same body
@@ -78,6 +82,40 @@ defmodule DruzhokWebWeb.PanelController do
 
       :error ->
         PanelAuth.error(conn, 502, "catalogue_unavailable", "could not load the picture models")
+    end
+  end
+
+  def voice_models(conn, _params) do
+    case Panel.voice_models() do
+      {:ok, body} -> reply(conn, body)
+      :error -> PanelAuth.error(conn, 502, "catalogue_unavailable", "could not load the voices")
+    end
+  end
+
+  # A song is the bot's request; only the owner's own tap pays for it
+  # (Druzhok.Music). PanelAuth has checked the init data's signature and that
+  # its user owns this bot; the row must be this bot's too.
+  def music(conn, %{"token" => token}) do
+    case Druzhok.Music.view(conn.assigns.instance, token) do
+      {:ok, view} -> reply(conn, view)
+      :not_found -> PanelAuth.error(conn, 404, "not_found", "no such song")
+    end
+  end
+
+  # Spends money: a replayed init data must not be good for it for 24 hours.
+  @music_max_age_s 600
+
+  def music_pay(conn, %{"token" => token}), do: music_decide(conn, &Druzhok.Music.pay/2, token)
+  def music_cancel(conn, %{"token" => token}), do: music_decide(conn, &Druzhok.Music.cancel/2, token)
+
+  defp music_decide(conn, decide, token) do
+    if System.system_time(:second) - conn.assigns.auth_date > @music_max_age_s do
+      PanelAuth.error(conn, 401, "init_stale", "close the panel and open it again")
+    else
+      case decide.(conn.assigns.instance, token) do
+        {:ok, view} -> reply(conn, view)
+        {:error, status, type, message} -> PanelAuth.error(conn, status, type, message)
+      end
     end
   end
 

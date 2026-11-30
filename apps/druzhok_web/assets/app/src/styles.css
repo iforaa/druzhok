@@ -1113,3 +1113,32 @@ label.secondary--small {
   /* The whole superbot icon, rounded like an app icon, not cut to a circle. */
   border-radius: 6px;
 }
+
+/* --- Голос: a voice with its sample button ------------------------------ */
+
+.voice-row {
+  display: flex;
+  align-items: stretch;
+}
+.voice-row + .voice-row {
+  border-top: 1px solid var(--line);
+}
+.voice-row .choice {
+  flex: 1;
+  min-width: 0;
+}
+.voice-row__play {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 48px;
+  color: var(--accent);
+}
+
+/* --- Песня --------------------------------------------------------------- */
+
+.song__lyrics {
+  white-space: pre-wrap;
+  max-height: 12em;
+  overflow: auto;
+}

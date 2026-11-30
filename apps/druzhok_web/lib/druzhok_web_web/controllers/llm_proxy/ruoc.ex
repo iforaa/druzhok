@@ -1,8 +1,8 @@
 defmodule DruzhokWebWeb.LlmProxy.Ruoc do
   @moduledoc """
   The ruoc-gateway path of the LLM proxy: chat, web search, page fetch,
-  embeddings, transcription and image generation and edits for a bot that has a
-  `ruoc_api_key`.
+  embeddings, transcription, speech and image generation and edits for a bot
+  that has a `ruoc_api_key`.
 
   Money lives in ruoc-gateway. Nothing here checks a budget or computes a
   cost; a 402 from the gateway, or a windowed plan's 429 `usage_limit_reached`,
@@ -19,8 +19,9 @@ defmodule DruzhokWebWeb.LlmProxy.Ruoc do
   import Plug.Conn
   require Logger
 
-  alias Druzhok.Ruoc
-  alias Druzhok.Ruoc.Client
+  alias Druzhok.{Ruoc, Speech}
+  alias Druzhok.Ruoc.{Audio, Client}
+  alias Druzhok.Speech.Jobs, as: SpeechJobs
   alias Druzhok.Usage
   alias DruzhokWebWeb.LlmFormat
   alias DruzhokWebWeb.LlmProxy.{AuxShapes, BalanceNotice}
@@ -665,6 +666,267 @@ defmodule DruzhokWebWeb.LlmProxy.Ruoc do
 
   defp send_transcription(conn, text, _format) do
     conn |> put_resp_content_type("application/json") |> send_resp(200, Jason.encode!(%{text: text}))
+  end
+
+  # --- Speech -----------------------------------------------------------------
+
+  @doc """
+  OpenAI `audio/speech` in, audio bytes out, over ruoc's audio jobs under the
+  bot's own key (spec `docs/superpowers/specs/2026-11-30-voice-music-design.md`, «Speech proxy»). The model and voice are
+  the bot's choice or the default (`Druzhok.Speech.pair/2`), never hermes's
+  fields; `instructions` and `speed` reach a model that takes them. A text the
+  model cannot take in one job is spoken in pieces, one job after another, and
+  the mp3 bytes are joined.
+
+  Each piece is quoted, submitted at that price (a `price_changed` re-quotes
+  once here) and polled every second for up to 90 s. A retry of the same
+  request (hermes's `x-idempotency-key`) resumes what the first attempt bought
+  (`Druzhok.Speech.Jobs`) and never submits a piece twice; every error after
+  a submit says `x-should-retry: false`, so hermes's client does not retry it.
+  Before any submit a plan's refusal is answered as transcription's is.
+  """
+  @speech_max_chars 8_000
+
+  def speech(conn, instance) do
+    started_at = System.monotonic_time(:millisecond)
+    params = conn.body_params
+    input = params["input"]
+
+    cond do
+      not is_binary(input) or String.trim(input) == "" ->
+        json_error(conn, 400, "input is required", "invalid_request_error")
+
+      # hermes cuts at 4096 for its OpenAI provider; this bounds a call's cost and time.
+      String.length(input) > @speech_max_chars ->
+        json_error(conn, 400, "input is longer than #{@speech_max_chars} characters", "invalid_request_error")
+
+      true ->
+        catalog = Ruoc.audio_models()
+
+        case Speech.pair(instance, catalog) do
+          :none ->
+            json_error(conn, 503, "Text-to-speech not configured", "server_error")
+
+          {:ok, pair} ->
+            key = idempotency_key(conn, params)
+
+            SpeechJobs.run(instance.id, key, fn stored ->
+              pieces = stored || plan_pieces(input, params, pair)
+              id = {instance.id, key}
+              SpeechJobs.put(id, pieces)
+
+              replay? = pieces != [] and Enum.all?(pieces, &is_binary(&1.bytes))
+
+              case speak(instance, id, pieces) do
+                {:ok, pieces} when replay? ->
+                  log(instance, "tts", nil, started_at, "replayed from an earlier attempt")
+
+                  conn
+                  |> put_resp_header(@request_id_header, Enum.map_join(pieces, ",", & &1.job))
+                  |> put_resp_content_type(hd(pieces).type, nil)
+                  |> send_resp(200, Enum.map(pieces, & &1.bytes))
+
+                {:ok, pieces} ->
+                  chars = pieces |> Enum.map(&Speech.chars(&1.req["text"])) |> Enum.sum()
+                  ids = Enum.map_join(pieces, ",", & &1.job)
+                  usage = %{prompt_tokens: chars, completion_tokens: 0}
+                  meter(instance, "tts", hd(pieces).req["model"], usage, started_at, nil, nil, ids, String.slice(input, 0, 500))
+
+                  conn
+                  |> put_resp_header(@request_id_header, ids)
+                  |> put_resp_content_type(hd(pieces).type, nil)
+                  |> send_resp(200, Enum.map(pieces, & &1.bytes))
+
+                {:error, reply, pieces} ->
+                  submitted? = Enum.any?(pieces, &(&1.job != nil or &1.state == :unknown))
+                  speech_error(conn, instance, reply, submitted?, started_at)
+              end
+            end)
+        end
+    end
+  end
+
+  # hermes sends a fresh key per call and keeps it across its client's retries.
+  # Without one, the request itself is the key: the same text in the same voice
+  # within 15 min is the same audio.
+  defp idempotency_key(conn, params) do
+    case get_req_header(conn, "x-idempotency-key") ++ get_req_header(conn, "idempotency-key") do
+      [k | _] when byte_size(k) in 1..200 ->
+        "key:" <> k
+
+      _ ->
+        body = :erlang.term_to_binary(Map.take(params, ~w(input instructions speed voice model)))
+        "body:" <> Base.encode16(:crypto.hash(:sha256, body), case: :lower)
+    end
+  end
+
+  defp plan_pieces(input, params, pair) do
+    speed = if is_number(params["speed"]), do: params["speed"]
+
+    input
+    |> Speech.pieces(params["instructions"], speed, pair.entry)
+    |> Enum.map(fn req ->
+      %{req: Map.merge(req, %{"model" => pair.model, "voice" => pair.voice}), job: nil, state: :new, bytes: nil, type: nil}
+    end)
+  end
+
+  # Every piece in order; progress is stored after each step.
+  defp speak(instance, id, pieces) do
+    pieces
+    |> Enum.with_index()
+    |> Enum.reduce_while({:ok, pieces}, fn {_piece, i}, {:ok, acc} ->
+      case piece(instance, Enum.at(acc, i), fn p -> save(id, acc, i, p) end) do
+        {:ok, done} ->
+          acc = List.replace_at(acc, i, done)
+          SpeechJobs.put(id, acc)
+          {:cont, {:ok, acc}}
+
+        {:error, reply, now} ->
+          acc = List.replace_at(acc, i, now)
+          SpeechJobs.put(id, acc)
+          {:halt, {:error, reply, acc}}
+      end
+    end)
+  end
+
+  defp save(id, acc, i, p), do: SpeechJobs.put(id, List.replace_at(acc, i, p))
+
+  defp piece(_instance, %{bytes: b} = p, _save) when is_binary(b), do: {:ok, p}
+
+  defp piece(_instance, %{state: :unknown} = p, _save),
+    do: {:error, {:fail, 502, "an earlier attempt of this request may have started a job", "server_error"}, p}
+
+  defp piece(instance, %{job: job} = p, _save) when is_binary(job), do: await(instance, p)
+
+  defp piece(instance, p, save) do
+    case submit_piece(instance, p.req, 2) do
+      {:ok, job} ->
+        p = %{p | job: job, state: :submitted}
+        save.(p)
+        await(instance, p)
+
+      {:unknown, reply} ->
+        {:error, reply, %{p | state: :unknown}}
+
+      {:error, reply} ->
+        {:error, reply, p}
+    end
+  end
+
+  # Quote, then submit at that price; `tries` covers one re-quote after a
+  # price_changed.
+  defp submit_piece(instance, req, tries) do
+    key = instance.ruoc_api_key
+
+    case Audio.quote_price(key, req) do
+      {:ok, kopecks} ->
+        case Audio.submit(key, req, kopecks) do
+          {:ok, job, _headers} ->
+            {:ok, job}
+
+          {:status, 409, _headers, _body} when tries > 1 ->
+            submit_piece(instance, req, tries - 1)
+
+          # A retry would only meet the same change.
+          {:status, 409, _headers, _body} ->
+            {:error, {:final, 502, "the voice price keeps changing; try again later", "server_error"}}
+
+          {:status, 502, _headers, body} = refused ->
+            case Audio.error_of(body) do
+              {"upstream_error", _} ->
+                {:unknown, {:fail, 502, "the voice provider may have started the job", "server_error"}}
+
+              _ ->
+                {:error, refusal(refused)}
+            end
+
+          {:status, _status, _headers, _body} = refused ->
+            {:error, refusal(refused)}
+
+          {:error, reason} ->
+            Logger.error("[ruoc] #{instance.name} tts submit: #{inspect(reason)}")
+
+            if Audio.sent?(reason),
+              do: {:unknown, {:fail, 502, "the voice provider may have started the job", "server_error"}},
+              else: {:error, {:fail, 502, "ruoc-gateway unavailable", "api_error"}}
+        end
+
+      {:status, _status, _headers, _body} = refused ->
+        {:error, refusal(refused)}
+
+      {:error, reason} ->
+        Logger.error("[ruoc] #{instance.name} tts quote unreachable: #{inspect(reason)}")
+        {:error, {:fail, 502, "ruoc-gateway unavailable", "api_error"}}
+    end
+  end
+
+  defp refusal({:status, status, headers, body}) do
+    if usage_limit?(status, body),
+      do: {:plan, status, headers},
+      else: {:relay, status, headers, body}
+  end
+
+  defp await(instance, p) do
+    deadline = System.monotonic_time(:millisecond) + Application.get_env(:druzhok_web, :speech_wait_ms, 90_000)
+    poll(instance, p, deadline)
+  end
+
+  defp poll(instance, p, deadline) do
+    key = instance.ruoc_api_key
+
+    case Audio.status(key, p.job) do
+      {:ok, %{"status" => "completed"}} ->
+        case Audio.content(key, p.job, receive_timeout: 60_000) do
+          {:ok, bytes, type} ->
+            {:ok, %{p | bytes: bytes, type: type, state: :done}}
+
+          other ->
+            Logger.warning("[ruoc] #{instance.name} tts #{p.job} download failed: #{inspect(other) |> String.slice(0, 200)}")
+            {:error, {:fail, 502, "the voice could not be downloaded", "server_error"}, p}
+        end
+
+      {:ok, %{"status" => s} = st} when s in ["failed", "cancelled", "expired"] ->
+        message = "the voice job ended: #{st["error"] || s}"
+        {:error, {:fail, 502, message, "server_error"}, p}
+
+      _ ->
+        if System.monotonic_time(:millisecond) >= deadline do
+          {:error, {:fail, 504, "the voice job did not finish in time", "server_error"}, p}
+        else
+          Process.sleep(Application.get_env(:druzhok_web, :speech_poll_ms, 1_000))
+          poll(instance, p, deadline)
+        end
+    end
+  end
+
+  defp speech_error(conn, instance, reply, submitted?, started_at) do
+    conn =
+      if submitted? or elem(reply, 0) == :final,
+        do: put_resp_header(conn, "x-should-retry", "false"),
+        else: conn
+
+    case reply do
+      {:plan, status, headers} ->
+        request_id = request_id(headers)
+        tell_owner_of_limit(instance, status)
+        log(instance, "tts", request_id, started_at, "HTTP #{status} -> balance notice")
+
+        conn
+        |> relay_headers(headers, request_id)
+        |> send_resp(402, Jason.encode!(%{error: %{message: BalanceNotice.text(instance), type: "insufficient_quota"}}))
+
+      {:relay, status, headers, body} ->
+        request_id = request_id(headers)
+        log(instance, "tts", request_id, started_at, "HTTP #{status}")
+
+        conn
+        |> relay_headers(headers, request_id)
+        |> send_resp(status, body)
+
+      {kind, status, message, type} when kind in [:fail, :final] ->
+        log(instance, "tts", nil, started_at, "#{status} #{message}")
+        json_error(conn, status, message, type)
+    end
   end
 
   # --- Shared -----------------------------------------------------------------

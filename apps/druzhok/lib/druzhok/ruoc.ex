@@ -567,6 +567,7 @@ defmodule Druzhok.Ruoc do
   def reset_cache do
     :persistent_term.erase(@cache_key)
     :persistent_term.erase(@refresh_key)
+    reset_audio_cache()
   end
 
   def find_model(id), do: Enum.find(models(), &(&1.id == id))
@@ -633,6 +634,93 @@ defmodule Druzhok.Ruoc do
 
               _ ->
                 {:error, "unexpected image models payload"}
+            end
+
+          {:ok, status, _headers, body} ->
+            {:error, "HTTP #{status}: #{String.slice(body, 0, 200)}"}
+
+          {:error, reason} ->
+            {:error, inspect(reason)}
+        end
+    end
+  end
+
+  @audio_ttl_ms 10 * 60_000
+  @audio_key {__MODULE__, :audio_models}
+
+  @doc """
+  ruoc's voice and music models (`GET /v1/audio/models` under the catalogue
+  key), as the gateway lists them: string-keyed maps with `"operation"`
+  `"speech"` or `"music"`, in ruoc's order. Kept 10 min; when ruoc does not
+  answer, the last good list is served again until the TTL (so an outage
+  costs one timeout per 10 min, not one per call), else `{:error, reason}`.
+  Druzhok holds no price: every amount shown comes from here.
+  """
+  def audio_models do
+    now = System.monotonic_time(:millisecond)
+
+    case :persistent_term.get(@audio_key, nil) do
+      {at, {:ok, _} = good} when now - at < @audio_ttl_ms ->
+        good
+
+      {at, {:error, _} = bad} when now - at < @audio_ttl_ms ->
+        bad
+
+      stale ->
+        case fetch_audio_models() do
+          {:ok, _} = good ->
+            :persistent_term.put(@audio_key, {now, good})
+            good
+
+          {:error, reason} = bad ->
+            Logger.warning("ruoc audio models fetch failed: #{reason}")
+
+            case stale do
+              {_, {:ok, _} = good} ->
+                :persistent_term.put(@audio_key, {now, good})
+                good
+
+              _ ->
+                # A short memory of the failure too: a cold cache during an
+                # outage must not cost every voice answer the timeout.
+                :persistent_term.put(@audio_key, {now - @audio_ttl_ms + 60_000, bad})
+                bad
+            end
+        end
+    end
+  end
+
+  @doc "The audio models as last fetched, without waiting on ruoc: `[]` before a good fetch."
+  def cached_audio_models do
+    case :persistent_term.get(@audio_key, nil) do
+      {_, {:ok, list}} -> list
+      _ -> []
+    end
+  end
+
+  @doc false
+  def reset_audio_cache, do: :persistent_term.erase(@audio_key)
+
+  @doc "The speech entries of `models` (or of `audio_models/0`)."
+  def speech_models(models), do: Enum.filter(models, &(&1["operation"] == "speech"))
+
+  @doc "The music entries of `models`."
+  def music_models(models), do: Enum.filter(models, &(&1["operation"] == "music"))
+
+  defp fetch_audio_models do
+    case catalog_key() do
+      nil ->
+        {:error, "ruoc_catalog_key is not set"}
+
+      key ->
+        case Client.get("/v1/audio/models", key, receive_timeout: 10_000) do
+          {:ok, 200, _headers, body} ->
+            case Jason.decode(body) do
+              {:ok, %{"models" => list}} when is_list(list) ->
+                {:ok, for(%{"id" => id, "operation" => op} = m <- list, is_binary(id), op in ["speech", "music"], do: m)}
+
+              _ ->
+                {:error, "unexpected audio models payload"}
             end
 
           {:ok, status, _headers, body} ->

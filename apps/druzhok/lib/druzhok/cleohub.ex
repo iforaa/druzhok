@@ -3,7 +3,8 @@ defmodule Druzhok.Cleohub do
   CleoHub's own tools for a tenant bot, served to hermes as the MCP server
   `cleohub` (`DruzhokWebWeb.CleohubMcpController`, spec «CleoHub skill — phase 1»).
   The bot asks about its plan, the plans on offer, what it can do, operator
-  notices, an invite link, and redraws its avatar. Every tool takes the bot's
+  notices, an invite link, redraws its avatar, and orders a song for its owner
+  (`Druzhok.Music`, confirmed by the owner in the panel). Every tool takes the bot's
   row and the call's arguments and returns `{:ok, text, structured}` or
   `{:error, text}`; texts are short and Russian, for the model to retell.
 
@@ -76,11 +77,46 @@ defmodule Druzhok.Cleohub do
     }
   ]
 
+  @music_tools [
+    %{
+      name: "cleohub_music_models",
+      description:
+        "Модели, которые сочиняют музыку и песни: название, чем хороша, длина, поёт ли слова, цена. " <>
+          "Первая — лучшая и используется по умолчанию. Вызывай, когда просят песню или музыку и нужно выбрать модель.",
+      inputSchema: %{type: "object", properties: %{}, required: []}
+    },
+    %{
+      name: "cleohub_make_music",
+      description:
+        "Сочинить песню или музыку для владельца. Это платно: ты только отправляешь заказ, а цену видит и оплату " <>
+          "подтверждает сам владелец кнопкой «Оплатить» в панели бота. После вызова скажи, что отправила владельцу " <>
+          "на подтверждение. Готовая песня придёт владельцу отдельным сообщением через несколько минут после оплаты. " <>
+          "Одна песня за раз.",
+      inputSchema: %{
+        type: "object",
+        properties: %{
+          description: %{
+            type: "string",
+            description: "Какая музыка: жанр, настроение, инструменты, о чём песня. До 2000 символов.",
+            maxLength: 2000
+          },
+          lyrics: %{
+            type: "string",
+            description: "Текст песни, если модель поёт слова (см. cleohub_music_models). Без него — как решит модель."
+          },
+          model: %{type: "string", description: "id модели из cleohub_music_models. Без него — лучшая."},
+          duration: %{type: "integer", description: "Длина в секундах, только для моделей с выбором длины."}
+        },
+        required: ["description"]
+      }
+    }
+  ]
+
   @doc "The tools, as MCP's `tools/list` gives them."
-  def tools, do: @tools
+  def tools, do: @tools ++ @music_tools
 
   @doc "Whether `name` is one of the tools."
-  def tool?(name), do: Enum.any?(@tools, &(&1.name == name))
+  def tool?(name), do: Enum.any?(tools(), &(&1.name == name))
 
   @doc "Run tool `name` for bot `inst`: `{:ok, text, structured}` or `{:error, text}`."
   def call(%Instance{} = inst, name, args) when is_map(args) do
@@ -91,6 +127,8 @@ defmodule Druzhok.Cleohub do
       "cleohub_notices" -> notices()
       "cleohub_invite" -> invite(inst)
       "cleohub_set_avatar" -> set_avatar(inst, args["description"])
+      "cleohub_music_models" -> Druzhok.Music.models_tool(inst)
+      "cleohub_make_music" -> Druzhok.Music.request_tool(inst, args)
     end
   rescue
     e ->

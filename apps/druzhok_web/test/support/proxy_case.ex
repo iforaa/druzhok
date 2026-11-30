@@ -2,9 +2,8 @@ defmodule DruzhokWebWeb.ProxyCase do
   @moduledoc """
   Case template for LLM proxy tests.
 
-  Starts a Bypass server and points OpenAI (`:openai_api_url`, the TTS
-  upstream) at it, inserts one instance with a tenant key (and a ruoc key, which LlmAuth
-  requires) and returns a conn already carrying
+  Starts a Bypass server, inserts one instance with a tenant key (and a ruoc
+  key, which LlmAuth requires) and returns a conn already carrying
   `Authorization: Bearer <tenant_key>`. For the ruoc-served endpoints use
   `RuocProxyCase`.
 
@@ -29,15 +28,6 @@ defmodule DruzhokWebWeb.ProxyCase do
   def proxy_setup(_context) do
     bypass = Bypass.open()
     base_url = "http://localhost:#{bypass.port}/v1"
-
-    prev = Application.get_env(:druzhok, :openai_api_url)
-    Application.put_env(:druzhok, :openai_api_url, base_url)
-
-    ExUnit.Callbacks.on_exit(fn ->
-      if prev,
-        do: Application.put_env(:druzhok, :openai_api_url, prev),
-        else: Application.delete_env(:druzhok, :openai_api_url)
-    end)
 
     instance = create_instance(%{})
     conn = authed(Phoenix.ConnTest.build_conn(), instance)

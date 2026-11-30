@@ -65,6 +65,42 @@ defmodule Druzhok.Telegram.API do
     do: call(token, "sendPhoto", Map.merge(%{chat_id: chat_id, photo: photo}, opts))
 
   @doc """
+  Sends a file as audio (`sendAudio`, mp3/m4a: Telegram's player) or as a
+  document (`sendDocument`, anything else), uploaded from `bytes` with
+  `filename`. A big upload gets a longer timeout than a call.
+  """
+  def send_audio(token, chat_id, {:upload, bytes, filename, type}, opts \\ %{}),
+    do: upload(token, "sendAudio", "audio", chat_id, bytes, filename, type, opts)
+
+  def send_document(token, chat_id, {:upload, bytes, filename, type}, opts \\ %{}),
+    do: upload(token, "sendDocument", "document", chat_id, bytes, filename, type, opts)
+
+  defp upload(token, method, field, chat_id, bytes, filename, type, opts) do
+    boundary = "druzhok-" <> Base.encode16(:crypto.strong_rand_bytes(16))
+
+    fields =
+      for {key, value} <- Map.merge(%{chat_id: chat_id}, opts) do
+        value = if is_map(value), do: Jason.encode!(value), else: to_string(value)
+        ["--", boundary, "\r\nContent-Disposition: form-data; name=\"", to_string(key), "\"\r\n\r\n", value, "\r\n"]
+      end
+
+    safe = String.replace(filename, ~r/["\r\n\\]/, "_")
+
+    body = [
+      fields,
+      "--",
+      boundary,
+      "\r\nContent-Disposition: form-data; name=\"#{field}\"; filename=\"#{safe}\"\r\nContent-Type: #{type}\r\n\r\n",
+      bytes,
+      "\r\n--",
+      boundary,
+      "--\r\n"
+    ]
+
+    request(token, method, [{"content-type", "multipart/form-data; boundary=" <> boundary}], body, 300_000)
+  end
+
+  @doc """
   Set the bot's own profile photo (Bot API 9.4 `setMyProfilePhoto`) from JPEG
   bytes: an `InputProfilePhotoStatic` whose file goes up as a new upload.
   """
@@ -145,9 +181,9 @@ defmodule Druzhok.Telegram.API do
     request(token, method, headers, body)
   end
 
-  defp request(token, method, headers, body) do
+  defp request(token, method, headers, body, timeout \\ 35_000) do
     case Finch.build(:post, bot_url(token, method), headers, body)
-         |> Finch.request(Druzhok.Finch, receive_timeout: 35_000) do
+         |> Finch.request(Druzhok.Finch, receive_timeout: timeout) do
       {:ok, %{status: 200, body: resp}} ->
         case Jason.decode!(resp) do
           %{"ok" => true, "result" => result} -> {:ok, result}
