@@ -77,6 +77,13 @@ defmodule Druzhok.Host do
   @callback net_isolation?() :: boolean()
 
   @doc """
+  Whether a bot can run in its own gVisor sandbox here on the root image of
+  `date` (`druzhok-ctl root-check`: runsc installed, the image has tini and
+  every mount point), `Druzhok.BotSandbox`. `{:error, why}` otherwise.
+  """
+  @callback sandbox_check(date :: String.t()) :: :ok | {:error, String.t()}
+
+  @doc """
   Every bot user's disk use and limits, by bot name, from one read. `:off` when
   quotas are off on this host, `:unknown` from a backend without quotas.
   """
@@ -105,4 +112,5 @@ defmodule Druzhok.Host do
   def disk_all, do: impl().disk_all()
   def quotas, do: impl().quotas()
   def net_isolation?, do: impl().net_isolation?()
+  def sandbox_check(date), do: impl().sandbox_check(date)
 end

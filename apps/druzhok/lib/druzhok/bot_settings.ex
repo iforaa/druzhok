@@ -6,8 +6,10 @@ defmodule Druzhok.BotSettings do
   A field that `Runtime.Hermes` reads at start (env, `config.yaml`) restarts
   the bot when it changes, but only a running bot: a restart is a start
   request, and a stopped bot stays stopped. Fields read per request or by
-  druzhok itself apply at once. A stored-only field (`net_isolated`, `root_image`) is
-  written and nothing else: it reaches the bot at its next start.
+  druzhok itself apply at once. A stored-only field (`net_isolated`, `root_image`,
+  `runtime`) is written and nothing else: it reaches the bot at its next start.
+  `runtime=gvisor`, or a new `root_image` on a gvisor bot, is saved only when
+  the host can run it (`Druzhok.BotSandbox.check_change/2`).
   """
 
   require Logger
@@ -27,8 +29,9 @@ defmodule Druzhok.BotSettings do
   # Stored only: the write is all, no restart, no wake, no settings_seq. The
   # bot takes it at its next start, which the operator makes when it is idle
   # (net_isolated: its own netns, Druzhok.BotNet; root_image: its own root
-  # image, Druzhok.BotRoot, which needs net_isolated).
-  @stored ~w(net_isolated root_image)a
+  # image, Druzhok.BotRoot, which needs net_isolated; runtime: its own gVisor
+  # sandbox, Druzhok.BotSandbox, which needs both).
+  @stored ~w(net_isolated root_image runtime)a
 
   @secret ~w(telegram_token tenant_key ruoc_api_key telegram_webhook_secret)a
 
@@ -50,6 +53,7 @@ defmodule Druzhok.BotSettings do
         started_at: inst.started_at,
         started_net_isolated: inst.started_net_isolated,
         started_root_image: inst.started_root_image,
+        started_runtime: inst.started_runtime,
         start_error: inst.start_error
       ]
 
@@ -91,6 +95,7 @@ defmodule Druzhok.BotSettings do
     with {:ok, inst} <- fetch(name),
          {:ok, changes} <- cast(attrs),
          :ok <- validate(changes),
+         :ok <- check_sandbox(inst, changes),
          :ok <- take_sites_down(inst, changes) do
       restart_field? =
         Enum.any?(changes, fn {k, v} -> k in @restart and Map.get(inst, k) != v end)
@@ -213,6 +218,13 @@ defmodule Druzhok.BotSettings do
   end
 
   defp validate(_), do: :ok
+
+  # Only a change the changeset accepts asks the host: a refusal there says more.
+  defp check_sandbox(inst, changes) do
+    if Instance.changeset(inst, changes).valid?,
+      do: Druzhok.BotSandbox.check_change(inst, changes),
+      else: :ok
+  end
 
   # --- users -----------------------------------------------------------------
 

@@ -207,6 +207,15 @@ defmodule Druzhok.HostStub do
 
   @impl true
   def net_isolation?, do: Agent.get(__MODULE__, &Map.get(&1, :net_isolation, false))
+
+  @impl true
+  def sandbox_check(date) do
+    record(:sandbox_check, date)
+    Agent.get(__MODULE__, &Map.get(&1, :sandbox_check, :ok))
+  end
+
+  @doc "What `sandbox_check/1` answers from now on: `:ok` or `{:error, why}`."
+  def on_sandbox_check(result), do: Agent.update(__MODULE__, &Map.put(&1, :sandbox_check, result))
   @doc "What `net_isolation?/0` answers from now on."
   def set_net_isolation(on), do: Agent.update(__MODULE__, &Map.put(&1, :net_isolation, on))
 

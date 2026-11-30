@@ -78,6 +78,16 @@ defmodule Druzhok.Host.Systemd do
   def net_isolation?, do: true
 
   @impl true
+  def sandbox_check(date) do
+    case ctl(["root-check", date]) do
+      {_, 0} -> :ok
+      {out, _} -> {:error, out |> String.trim() |> String.replace_prefix("druzhok-ctl: ", "")}
+    end
+  rescue
+    e -> {:error, Exception.message(e)}
+  end
+
+  @impl true
   def quotas do
     case ctl(["quotas"]) do
       {out, 0} ->
