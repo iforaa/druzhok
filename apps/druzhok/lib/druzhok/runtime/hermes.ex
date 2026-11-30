@@ -101,17 +101,13 @@ defmodule Druzhok.Runtime.Hermes do
       # platforms.telegram.observe_unmentioned_group_messages in config.yaml.
       "TELEGRAM_OBSERVE_UNMENTIONED_GROUP_MESSAGES" => "false",
       # The groups this bot may answer in; hermes refuses any other, owner included.
-      # Both names until every bot runs a hermes that reads HERMES_* (0.23.1-6);
-      # then the DRUZHOK_* ones go.
       "HERMES_GROUP_CHATS" => Druzhok.GroupChats.env_value(instance),
-      "DRUZHOK_GROUP_CHATS" => Druzhok.GroupChats.env_value(instance),
       "TELEGRAM_REQUIRE_MENTION" => to_string(Map.get(instance, :mention_only, false)),
       "TELEGRAM_MENTION_PATTERNS" => build_mention_patterns(instance),
       "TELEGRAM_FREE_RESPONSE_CHATS" => build_free_response_chats(instance),
       # Turns on hermes's `sites` tools (their check_fn is true only for "1"); the
       # publishing steps are in Voice.product_rules/1.
       "HERMES_SITES_ENABLED" => sites_enabled(instance),
-      "DRUZHOK_SITES_ENABLED" => sites_enabled(instance),
       "OPENROUTER_API_KEY" => tenant_key,
       # Anything hermes sends to "openrouter" goes to the proxy too. Bots have
       # no internet, and the video tool's catalog fetch to openrouter.ai hung

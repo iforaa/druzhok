@@ -1455,23 +1455,21 @@ defmodule Druzhok.Runtime.HermesTest do
     end
   end
 
-  describe "env_vars/1 — HERMES_SITES_ENABLED (and the old DRUZHOK_ name)" do
+  describe "env_vars/1 — HERMES_SITES_ENABLED" do
     test "is 1 only when hosting is enabled, and hermes's old base URL is gone" do
       on = Hermes.env_vars(Map.put(@instance, :website_hosting_enabled, true))
-
-      for key <- ~w(HERMES_SITES_ENABLED DRUZHOK_SITES_ENABLED) do
-        assert on[key] == "1"
-        assert Hermes.env_vars(Map.put(@instance, :website_hosting_enabled, false))[key] == ""
-        assert Hermes.env_vars(Map.delete(@instance, :website_hosting_enabled))[key] == ""
-      end
-
+      assert on["HERMES_SITES_ENABLED"] == "1"
+      assert Hermes.env_vars(Map.put(@instance, :website_hosting_enabled, false))["HERMES_SITES_ENABLED"] == ""
+      assert Hermes.env_vars(Map.delete(@instance, :website_hosting_enabled))["HERMES_SITES_ENABLED"] == ""
       refute Map.has_key?(on, "BOT_SITE_BASE_URL")
     end
 
-    test "the group chats go under both names, with the same value" do
-      env = Hermes.env_vars(@instance)
-      assert Map.has_key?(env, "HERMES_GROUP_CHATS")
-      assert env["HERMES_GROUP_CHATS"] == env["DRUZHOK_GROUP_CHATS"]
+    test "no env name a bot can read names druzhok" do
+      for inst <- [@instance, Map.put(@instance, :website_hosting_enabled, true)] do
+        env = Hermes.env_vars(inst)
+        assert Map.has_key?(env, "HERMES_GROUP_CHATS")
+        assert Enum.reject(Map.keys(env), &(&1 =~ ~r/druzhok/i)) == Map.keys(env)
+      end
     end
 
     test "no root image under Host.Process" do

@@ -306,7 +306,7 @@ true'
     [ "$(stat -L -c %d:%i "/proc/$pid/root/")" = "$(stat -c %d:%i "/data/opt/root-$botroot/")" ] ||
       { echo "hermes does not run on root-$botroot: restart it"; exit 1; }
     # The probe's own environ is nsenter's: read hermes's from the host.
-    envhits=$(tr '\0' '\n' < "/proc/$pid/environ" | sed "s/$name//g" | grep -i druzhok | grep -v '^DRUZHOK_\(GROUP_CHATS\|SITES_ENABLED\)=' || true)
+    envhits=$(tr '\0' '\n' < "/proc/$pid/environ" | sed "s/$name//g" | grep -i druzhok || true)
     [ -z "$envhits" ] || { echo "hermes's environment names druzhok: $(echo "$envhits" | cut -d= -f1 | tr '\n' ' ')"; exit 1; }
     res=$(nsenter -t "$pid" -m -n -r -S "$uid" -G "$(id -g "bot-$name")" -- /usr/bin/env -i PATH=/opt/hermes/.venv/bin:/usr/local/bin:/usr/bin:/bin \
       HERMES_HOME="/data/tenants/$name" /bin/bash -c "$rootprobe" probe "$name" || true)
@@ -319,13 +319,7 @@ true'
   [ "$(rf unix)" = own ] || { echo "/proc/net/unix shows other bots' sockets: $(rf unix)"; exit 1; }
   ! printf '%s\n' "$res" | grep '^hostsw:' || { echo "host software is visible in the root"; exit 1; }
   ! printf '%s\n' "$res" | grep '^tool:' || { echo "the tools above do not run in the root"; exit 1; }
-  # Until the cleanup step drops them, the env file still carries DRUZHOK_GROUP_CHATS and
-  # DRUZHOK_SITES_ENABLED, so /proc/self/environ of an exec job names them: an asleep bot's
-  # environ hit is the env file's and is reported, not failed, while they are written.
   hits=$(rf druzhok)
-  if [ "$asleep" = 1 ] && [ "$hits" = "/proc/self/environ " ] && grep -q '^DRUZHOK_\(GROUP_CHATS\|SITES_ENABLED\)=' "$envf"; then
-    echo "environ: only the old DRUZHOK_* env names (dropped at the cleanup step)"; hits=""
-  fi
   [ -z "$hits" ] || { echo "druzhok is readable by the bot in: $hits"; exit 1; }
   # Every hermes tree a bot can read under /data/opt (the old unsanitized ones are removed at rollout).
   trees=$(for t in /data/opt/hermes-*/; do grep -rIl -i druzhok --exclude-dir=tests --exclude-dir=__pycache__ "$t" 2>/dev/null | head -n 1 || true; done)
