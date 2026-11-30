@@ -126,11 +126,12 @@ defmodule DruzhokWebWeb.CleohubMcpControllerTest do
       assert %{"error" => %{"code" => -32600}} = conn |> post("/mcp/cleohub", ~s({"a":1})) |> json_response(200)
     end
 
-    test "tools/list: six tools, each with an object inputSchema", %{conn: conn} do
+    test "tools/list: eight tools, each with an object inputSchema", %{conn: conn} do
       %{"result" => %{"tools" => tools}} = conn |> rpc("tools/list", %{}) |> json_response(200)
 
       assert Enum.map(tools, & &1["name"]) ==
-               ~w(cleohub_account cleohub_plans cleohub_help cleohub_notices cleohub_invite cleohub_set_avatar)
+               ~w(cleohub_account cleohub_plans cleohub_help cleohub_notices cleohub_invite cleohub_set_avatar
+                  cleohub_music_models cleohub_make_music)
 
       for t <- tools do
         assert is_binary(t["description"]) and t["description"] != ""
@@ -138,8 +139,11 @@ defmodule DruzhokWebWeb.CleohubMcpControllerTest do
         assert is_list(required)
       end
 
-      avatar = List.last(tools)
+      avatar = Enum.find(tools, &(&1["name"] == "cleohub_set_avatar"))
       assert avatar["inputSchema"]["required"] == ["description"]
+      music = List.last(tools)
+      assert music["inputSchema"]["required"] == ["description"]
+      assert music["description"] =~ "Оплатить"
     end
 
     test "an unknown tool or non-object arguments are -32602", %{conn: conn} do

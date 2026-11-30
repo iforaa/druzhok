@@ -8,7 +8,8 @@ defmodule DruzhokWebWeb.PanelPageController do
 
   Its policy follows ruoc's Mini App page: Telegram's script from
   telegram.org, Telegram Web's frame, inline style (Telegram Web injects
-  some), and `connect-src` adds ruoc's public origin for the Счёт tab.
+  some), `connect-src` adds ruoc's public origin for the Счёт tab, and
+  `media-src` the gateway's download host for the voice samples (`sample_url`).
   """
 
   use DruzhokWebWeb, :controller
@@ -53,6 +54,7 @@ defmodule DruzhokWebWeb.PanelPageController do
 
     "default-src 'none'; script-src 'self' https://telegram.org; " <>
       "style-src 'self' 'unsafe-inline'; img-src 'self' blob:; connect-src 'self' #{origin}; " <>
+      "media-src https://dl.oldey.dev; " <>
       "frame-ancestors https://web.telegram.org; base-uri 'none'; form-action 'none'"
   end
 

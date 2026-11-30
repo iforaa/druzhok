@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useState } from "react"
 import { explain, panelApi, setBillingBase, support, type Bot } from "./api"
-import { applyTheme, initData, webApp } from "./telegram"
+import { applyTheme, initData, musicToken, webApp } from "./telegram"
 import { Icon, Skeleton } from "./ui"
 import type { Tab } from "./nav"
 import Home from "./home"
 import Billing from "./billing"
 import Settings from "./settings"
 import Support from "./support"
+import Music from "./music"
 import cleoBot from "./cleo-bot.png"
 
 // The bot panel: what a bot's owner sees inside Telegram (druzhok spec
@@ -40,6 +41,8 @@ export default function App() {
   // `n` remounts the tab, so going to a sub-screen from elsewhere starts it fresh.
   const [nav, setNav] = useState<{ tab: Tab; screen?: string; n: number }>({ tab: startTab(), n: 0 })
   const [unread, setUnread] = useState(0)
+  // ?music= opens «Песня» over the tabs until the owner leaves it.
+  const [music, setMusic] = useState(musicToken())
 
   useEffect(() => {
     applyTheme()
@@ -61,6 +64,7 @@ export default function App() {
   }, [])
 
   const go = useCallback((tab: Tab, screen?: string) => {
+    setMusic("")
     setNav((cur) => ({ tab, screen, n: cur.n + 1 }))
     window.scrollTo(0, 0)
   }, [])
@@ -79,10 +83,16 @@ export default function App() {
           <Skeleton hero rows={4} />
         ) : (
           <div key={nav.n} className="screen">
-            {nav.tab === "home" && <Home bot={bot} go={go} />}
-            {nav.tab === "billing" && <Billing start={nav.screen} />}
-            {nav.tab === "settings" && <Settings bot={bot} onBot={setBot} go={go} />}
-            {nav.tab === "support" && <Support onUnread={setUnread} />}
+            {music ? (
+              <Music token={music} onClose={() => go("home")} />
+            ) : (
+              <>
+                {nav.tab === "home" && <Home bot={bot} go={go} />}
+                {nav.tab === "billing" && <Billing start={nav.screen} />}
+                {nav.tab === "settings" && <Settings bot={bot} onBot={setBot} go={go} />}
+                {nav.tab === "support" && <Support onUnread={setUnread} />}
+              </>
+            )}
             <footer className="made-by">
               <img src={cleoBot} alt="" width={24} height={24} />
               <span>Сделано в Cleo</span>
@@ -94,8 +104,8 @@ export default function App() {
         {tabs.map(([id, label, icon]) => (
           <button
             key={id}
-            className={nav.tab === id ? "tabbar__tab tabbar__tab--on" : "tabbar__tab"}
-            aria-current={nav.tab === id ? "page" : undefined}
+            className={!music && nav.tab === id ? "tabbar__tab tabbar__tab--on" : "tabbar__tab"}
+            aria-current={!music && nav.tab === id ? "page" : undefined}
             onClick={() => go(id)}
           >
             <span className="tabbar__icon">

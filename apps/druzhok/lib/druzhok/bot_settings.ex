@@ -21,10 +21,11 @@ defmodule Druzhok.BotSettings do
               website_hosting_enabled image_gen_enabled group_images_enabled memory_provider trigger_name
               allowed_telegram_chats owner_telegram_id timezone)a
 
-  # Read per request (image_gen_model by the proxy), by the lifecycle
-  # controller (sleep_enabled) or by druzhok (welcome_message). disk_mb, the
-  # operator's disk limit override, is set on the host right after the save.
-  @live ~w(sleep_enabled image_gen_model welcome_message disk_mb)a
+  # Read per request (image_gen_model and tts_model/tts_voice by the proxy), by
+  # the lifecycle controller (sleep_enabled) or by druzhok (welcome_message).
+  # disk_mb, the operator's disk limit override, is set on the host right after
+  # the save. tts_model/tts_voice are checked together against ruoc's catalogue.
+  @live ~w(sleep_enabled image_gen_model tts_model tts_voice welcome_message disk_mb)a
 
   # Stored only: the write is all, no restart, no wake, no settings_seq. The
   # bot takes it at its next start, which the operator makes when it is idle
@@ -95,6 +96,7 @@ defmodule Druzhok.BotSettings do
     with {:ok, inst} <- fetch(name),
          {:ok, changes} <- cast(attrs),
          :ok <- validate(changes),
+         :ok <- check_voice(inst, changes),
          :ok <- check_sandbox(inst, changes),
          :ok <- take_sites_down(inst, changes) do
       restart_field? =
@@ -218,6 +220,33 @@ defmodule Druzhok.BotSettings do
   end
 
   defp validate(_), do: :ok
+
+  # The voice the bot would have after the change must be one ruoc lists
+  # (`Druzhok.Speech.valid_pair?/3`); nil/nil is the default.
+  defp check_voice(inst, changes) do
+    if Map.has_key?(changes, :tts_model) or Map.has_key?(changes, :tts_voice) do
+      model = Map.get(changes, :tts_model, inst.tts_model)
+      voice = Map.get(changes, :tts_voice, inst.tts_voice)
+
+      cond do
+        model == nil and voice == nil ->
+          :ok
+
+        true ->
+          case Druzhok.Ruoc.audio_models() do
+            {:ok, models} ->
+              if Druzhok.Speech.valid_pair?(model, voice, models),
+                do: :ok,
+                else: {:error, {:unknown_voice, model, voice}}
+
+            {:error, reason} ->
+              {:error, {:catalogue_unavailable, reason}}
+          end
+      end
+    else
+      :ok
+    end
+  end
 
   # Only a change the changeset accepts asks the host: a refusal there says more.
   defp check_sandbox(inst, changes) do

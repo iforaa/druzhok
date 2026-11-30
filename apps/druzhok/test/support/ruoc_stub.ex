@@ -101,6 +101,11 @@ defmodule Druzhok.RuocStub do
       reply(conn, 200, %{"models" => image_models()})
     end)
 
+    Bypass.stub(bypass, "GET", "/v1/audio/models", fn conn ->
+      conn = record(stub, "GET /v1/audio/models", conn)
+      reply(conn, 200, %{"models" => audio_models()})
+    end)
+
     Bypass.stub(bypass, "GET", "/partner/invites/check", fn conn ->
       conn = record(stub, "GET /partner/invites/check", conn)
       reply(conn, 200, %{"status" => "available"})
@@ -124,6 +129,73 @@ defmodule Druzhok.RuocStub do
     [
       %{"id" => "ruoc-flux-klein", "name" => "FLUX 2 Klein", "description" => "быстрая", "rub_per_image" => "2", "default" => true},
       %{"id" => "ruoc-flux-pro", "name" => "FLUX 2 Pro", "description" => "", "rub_per_image" => "5", "default" => false}
+    ]
+  end
+
+  @doc "`GET /v1/audio/models`: three speech models, then two music models."
+  def audio_models do
+    [
+      %{
+        "id" => "ruoc-tts-fast",
+        "name" => "Быстрый голос",
+        "description" => "живой и быстрый",
+        "operation" => "speech",
+        "format" => "mp3",
+        "kopecks_per_1000_chars" => 30,
+        "max_chars" => 4000,
+        "voices" => [
+          %{"id" => "alice", "name" => "Алиса", "gender" => "female", "tone" => "тёплый", "sample_url" => "https://dl.oldey.dev/s/alice.mp3"},
+          %{"id" => "boris", "name" => "Борис", "gender" => "male", "tone" => "низкий", "sample_url" => "https://dl.oldey.dev/s/boris.mp3"}
+        ],
+        "default_voice" => "alice",
+        "speed" => %{"min" => 0.5, "max" => 2.0, "default" => 1.0},
+        "style" => true
+      },
+      %{
+        "id" => "ruoc-tts-plain",
+        "name" => "Простой голос",
+        "description" => "",
+        "operation" => "speech",
+        "format" => "mp3",
+        "kopecks_per_1000_chars" => 10,
+        "max_chars" => 4000,
+        "voices" => [%{"id" => "vera", "name" => "Вера", "gender" => "female", "tone" => "ровный"}],
+        "default_voice" => "vera",
+        "style" => false
+      },
+      %{
+        "id" => "ruoc-tts-short",
+        "name" => "Короткий голос",
+        "description" => "",
+        "operation" => "speech",
+        "format" => "mp3",
+        "kopecks_per_1000_chars" => 20,
+        "max_chars" => 40,
+        "voices" => [%{"id" => "gleb", "name" => "Глеб", "gender" => "male", "tone" => "бодрый"}],
+        "default_voice" => "gleb",
+        "style" => true
+      },
+      %{
+        "id" => "ruoc-mureka",
+        "name" => "Mureka",
+        "description" => "песни со словами",
+        "operation" => "music",
+        "format" => "mp3",
+        "kopecks_per_track" => 1500,
+        "max_lyrics_chars" => 3000
+      },
+      %{
+        "id" => "ruoc-stable-audio",
+        "name" => "Stable Audio",
+        "description" => "инструментальная",
+        "operation" => "music",
+        "format" => "wav",
+        "kopecks_per_second" => 10,
+        "min_seconds" => 5,
+        "max_seconds" => 300,
+        "default_seconds" => 30,
+        "weaker" => "без слов"
+      }
     ]
   end
 

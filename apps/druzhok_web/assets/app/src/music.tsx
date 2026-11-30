@@ -1,0 +1,131 @@
+import { useEffect, useState } from "react"
+import { explain, panelApi, type MusicJob, type MusicState } from "./api"
+import { closePanel } from "./telegram"
+import { ErrorNote, Skeleton } from "./ui"
+
+// «Песня»: a song the bot asked for, opened from the «Оплатить» button in the
+// owner's chat (?music=<token>). Only the owner's tap here starts it and pays
+// for it; the bot cannot. After «Оплатить» the screen follows the song until it
+// is sent to the chat.
+
+const stateText: Record<MusicState, string> = {
+  awaiting_owner: "Ждёт вашего решения",
+  submitting: "Отправляем заказ…",
+  pending: "Песня делается. Обычно это несколько минут, она придёт в чат с ботом.",
+  done: "Готово: песня отправлена в чат с ботом.",
+  failed: "Не получилось",
+  cancelled: "Отменено. Деньги не списаны.",
+  expired: "Уже неактуально: попросите бота ещё раз.",
+}
+
+const following: MusicState[] = ["submitting", "pending"]
+
+export default function Music({ token, onClose }: { token: string; onClose: () => void }) {
+  const [job, setJob] = useState<MusicJob | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+
+  const load = () =>
+    panelApi.music(token).then(
+      (j) => {
+        setJob(j)
+        setError(null)
+      },
+      (err) => setError(explain(err)),
+    )
+
+  useEffect(() => {
+    load()
+  }, [token])
+
+  // While the song is on its way, look again every 5 s for up to 20 min.
+  const state = job?.state
+  useEffect(() => {
+    if (!state || !following.includes(state)) return
+    const started = Date.now()
+    const timer = window.setInterval(() => {
+      if (Date.now() - started > 1_200_000) window.clearInterval(timer)
+      else load()
+    }, 5000)
+    return () => window.clearInterval(timer)
+  }, [state])
+
+  const decide = async (pay: boolean) => {
+    setBusy(true)
+    setError(null)
+    try {
+      setJob(await (pay ? panelApi.payMusic(token) : panelApi.cancelMusic(token)))
+    } catch (err) {
+      setError(explain(err))
+      // The song may have moved on (paid elsewhere, expired): show what it is now.
+      load()
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  if (!job) return error ? <ErrorNote error={error} retry={load} /> : <Skeleton rows={3} />
+
+  return (
+    <>
+      <h1 className="screen-title">Песня</h1>
+      <section className="card">
+        <dl className="pairs">
+          <div>
+            <dt>Что</dt>
+            <dd>{job.description}</dd>
+          </div>
+          {job.lyrics ? (
+            <div>
+              <dt>Слова</dt>
+              <dd className="song__lyrics">{job.lyrics}</dd>
+            </div>
+          ) : null}
+          <div>
+            <dt>Модель</dt>
+            <dd>{job.model_name}</dd>
+          </div>
+          {job.duration ? (
+            <div>
+              <dt>Длина</dt>
+              <dd>{job.duration} с</dd>
+            </div>
+          ) : null}
+          <div>
+            <dt>Цена</dt>
+            <dd>{job.price}</dd>
+          </div>
+        </dl>
+      </section>
+
+      <p className="hint">
+        {stateText[job.state]}
+        {job.state === "failed" && job.error ? `: ${job.error}` : null}
+      </p>
+      {error ? <p className="note-error">{error}</p> : null}
+
+      {job.state === "awaiting_owner" ? (
+        <div className="buttons">
+          <button className="secondary" disabled={busy} onClick={() => decide(false)}>
+            Отмена
+          </button>
+          <button className="primary" disabled={busy} onClick={() => decide(true)}>
+            Оплатить {job.price}
+          </button>
+        </div>
+      ) : (
+        <div className="buttons">
+          <button className="secondary" onClick={onClose}>
+            К боту
+          </button>
+          <button className="primary" onClick={closePanel}>
+            Закрыть
+          </button>
+        </div>
+      )}
+      {job.state === "awaiting_owner" ? (
+        <p className="hint">Оплата с тарифа или баланса бота, как за картинки. Если песня не получится, денег не спишут.</p>
+      ) : null}
+    </>
+  )
+}

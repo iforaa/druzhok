@@ -25,6 +25,10 @@ defmodule Druzhok.Instance do
     field(:image_gen_model, :string)
     # «Картинки в группах»: draw and see photos in approved groups, while image_gen_enabled.
     field(:group_images_enabled, :boolean, default: true)
+    # The owner's voice for voice answers (ruoc `/v1/audio/models` speech entry and
+    # one of its voices); nil = the default (`Druzhok.Speech.pair/2`).
+    field(:tts_model, :string)
+    field(:tts_voice, :string)
     field(:ruoc_account_id, :string)
     field(:ruoc_api_key, :string)
     field(:memory_provider, :string, default: "mnemosyne")
@@ -160,6 +164,8 @@ defmodule Druzhok.Instance do
       :image_gen_enabled,
       :image_gen_model,
       :group_images_enabled,
+      :tts_model,
+      :tts_voice,
       :ruoc_account_id,
       :ruoc_api_key,
       :memory_provider,

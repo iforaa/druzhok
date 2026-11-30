@@ -19,6 +19,10 @@ defmodule Druzhok.Settings do
   # cleohub_notice is what bots answer to «что-то сломалось?» (`cleohub_notices`),
   # one line, set with `ops/druzhok settings set cleohub_notice=-` (stdin reads the first line
   # only), cleared with `cleohub_notice=`.
+  # tts_default_model / tts_default_voice: the voice of a bot whose owner chose none
+  # (`Druzhok.Speech.pair/2`); music_default_model: the song model a bot uses when it
+  # names none, listed first (`Druzhok.Music`). Unset or unlisted falls to ruoc's first.
+  # openai_api_key is read by nothing since voice answers moved to ruoc; it goes later.
   # ruoc_admin_host / ruoc_admin_token are read by nothing since partner
   # access (RUOC_PARTNER_TOKEN); they stay listed for a rollback to the
   # previous druzhok and go in a later release.
@@ -27,7 +31,7 @@ defmodule Druzhok.Settings do
            sleep_idle_minutes start_min_free_mb docs_min_free_mb ruoc_site_url
            group_rate_user_per_min group_rate_chat_per_hour
            bot_slots slice_minutes max_bots min_free_disk_mb cleohub_notice
-           bot_disk_mb bot_disk_files)
+           bot_disk_mb bot_disk_files tts_default_model tts_default_voice music_default_model)
   @secret ~w(openai_api_key manager_bot_token ruoc_admin_token ruoc_catalog_key
              fetch_secret)
 

@@ -215,6 +215,33 @@ defmodule Druzhok.BotSettingsTest do
     end
   end
 
+  describe "the voice (tts_model/tts_voice)" do
+    setup do
+      Druzhok.RuocStub.start()
+      :ok
+    end
+
+    test "is live: saved with no restart, checked as a pair against ruoc" do
+      inst = relay_instance(%{active: true})
+      assert {:ok, row, false} = BotSettings.update(inst.name, %{"tts_model" => "ruoc-tts-fast", "tts_voice" => "boris"})
+      assert {row.tts_model, row.tts_voice, row.start_seq} == {"ruoc-tts-fast", "boris", 0}
+
+      # A model alone keeps the stored voice only if that model has it.
+      assert {:error, {:unknown_voice, "ruoc-tts-plain", "boris"}} = BotSettings.update(inst.name, %{"tts_model" => "ruoc-tts-plain"})
+      assert {:ok, _, false} = BotSettings.update(inst.name, %{"tts_model" => "ruoc-tts-plain", "tts_voice" => ""})
+      assert {reload(inst).tts_model, reload(inst).tts_voice} == {"ruoc-tts-plain", nil}
+      assert {:ok, _, false} = BotSettings.update(inst.name, %{"tts_model" => "", "tts_voice" => ""})
+    end
+
+    test "refused while ruoc's catalogue cannot be read" do
+      stub = Druzhok.RuocStub.start()
+      Bypass.down(stub.bypass)
+      Druzhok.Ruoc.reset_audio_cache()
+      inst = relay_instance(%{active: false})
+      assert {:error, {:catalogue_unavailable, _}} = BotSettings.update(inst.name, %{"tts_model" => "ruoc-tts-fast"})
+    end
+  end
+
   describe "update/2" do
     test "a restart field restarts a running bot" do
       inst = relay_instance(%{active: true, mention_only: false})

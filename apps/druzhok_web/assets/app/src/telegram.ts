@@ -52,6 +52,12 @@ export function botID(): string {
   return /^\d{1,20}$/.test(id) ? id : ""
 }
 
+/** A song waiting for the owner's decision, from ?music= in the «Оплатить» button's address. */
+export function musicToken(): string {
+  const t = new URLSearchParams(window.location.search).get("music") ?? ""
+  return /^[A-Za-z0-9_-]{20,100}$/.test(t) ? t : ""
+}
+
 /**
  * Opens the bank's page in the system browser. Telegram honours this only
  * during a tap, so it is called from a button's own click. False when it

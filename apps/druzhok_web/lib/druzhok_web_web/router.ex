@@ -104,6 +104,10 @@ defmodule DruzhokWebWeb.Router do
       get "/site", PanelController, :site
       get "/site/published", PanelController, :published
       get "/image-models", PanelController, :image_models
+      get "/voice-models", PanelController, :voice_models
+      get "/music/:token", PanelController, :music
+      post "/music/:token/pay", PanelController, :music_pay
+      post "/music/:token/cancel", PanelController, :music_cancel
       post "/files/:kind", PanelController, :save_file
       post "/skills/:name", PanelController, :save_skill
       post "/skills/:category/:name", PanelController, :save_skill

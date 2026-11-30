@@ -1,0 +1,672 @@
+defmodule Druzhok.Music do
+  @moduledoc """
+  Songs for a bot's owner through ruoc-gateway (voice-music spec, «Music»).
+
+  The bot asks (`cleohub_make_music`): the request is normalized against
+  ruoc's music models, priced (`/v1/audio/quote`), stored as an
+  `awaiting_owner` row (`Druzhok.Music.Job`, the bot's one-at-a-time lock) and
+  the owner gets a private message with a «Оплатить» button that opens the bot
+  panel. Only the owner's tap in the panel (`pay/2`, behind the panel's
+  Telegram init-data check) starts it: the bot holds its webhook secret, so it
+  could forge a callback, never the owner's signed init data.
+
+  `pay/2` flips the row to `submitting` in one conditional update (a token
+  pays once) and submits in the background with `max_kopecks` = the quoted
+  price. `Druzhok.Music.Poller` follows the job to the end and delivers the
+  file to the owner with the bot's token. Nothing is ever submitted twice: a
+  submit whose outcome is unknown fails the row as «возможно списано».
+
+  Druzhok holds no price: the quote is the gateway's, every price text is
+  computed from its catalogue.
+  """
+
+  require Logger
+
+  import Ecto.Query
+
+  alias Druzhok.{Instance, Panel, Repo, Ruoc, Settings}
+  alias Druzhok.Music.Job
+  alias Druzhok.Ruoc.Audio
+  alias Druzhok.Telegram.API
+
+  @max_description 2000
+  @caption_chars 60
+  @awaiting_ttl_s 30 * 60
+  @submit_stale_s 2 * 60
+  @pending_cap_s 100 * 60
+  @per_day 10
+  # wav and flac run about 10 MB a minute: past 4 min Telegram's 50 MB is near.
+  @lossless_cap_s 240
+  @telegram_max_bytes 50 * 1024 * 1024
+
+  def per_day, do: @per_day
+
+  # --- the bot's tools ---------------------------------------------------------
+
+  @doc "`cleohub_music_models`: the music models, the default first and marked best."
+  def models_tool(%Instance{} = inst) do
+    case Ruoc.audio_models() do
+      {:ok, models} ->
+        case ordered(Ruoc.music_models(models)) do
+          [] ->
+            {:ok, "Сейчас нет моделей для музыки.", %{models: []}}
+
+          list ->
+            best = default_model_id(list)
+            lines = ["Модели для музыки (цену подтверждает владелец):" | Enum.map(list, &model_line(&1, best))]
+
+            structured =
+              for m <- list do
+                %{
+                  id: m["id"],
+                  name: m["name"],
+                  description: m["description"],
+                  weaker: m["weaker"],
+                  best: m["id"] == best,
+                  seconds: seconds(m),
+                  lyrics: lyrics?(m),
+                  price: price_text(m)
+                }
+              end
+
+            {:ok, Enum.join(lines, "\n"), %{models: structured}}
+        end
+
+      {:error, reason} ->
+        Logger.warning("[music] #{inst.name} models: #{reason}")
+        {:error, "Не удалось получить список моделей музыки. Попробуйте чуть позже."}
+    end
+  end
+
+  defp model_line(m, best) do
+    mark = if m["id"] == best, do: " (лучшая, по умолчанию)", else: ""
+    desc = if present?(m["description"]), do: " — " <> m["description"], else: ""
+    weaker = if present?(m["weaker"]), do: " Слабее: " <> m["weaker"] <> ".", else: ""
+    length = case seconds(m) do
+      nil -> "целый трек"
+      %{min: lo, max: hi} -> "от #{lo} до #{hi} с"
+    end
+
+    words = if lyrics?(m), do: "поёт слова", else: "без слов"
+    "- #{m["id"]} «#{m["name"] || m["id"]}»#{mark}: #{length}, #{words}, #{price_text(m)}#{desc}#{weaker}"
+  end
+
+  @doc """
+  `cleohub_make_music`: prices the song, stores it awaiting the owner and
+  sends them the «Оплатить» button. Answers at once.
+  """
+  def request_tool(%Instance{} = inst, args) do
+    with :ok <- can_send?(inst),
+         {:ok, description} <- description(args["description"]),
+         :ok <- no_unfinished(inst),
+         :ok <- under_daily_cap(inst),
+         {:ok, entry} <- pick_model(args["model"]),
+         {:ok, request} <- normalize(entry, description, args),
+         {:ok, kopecks} <- price(inst, request),
+         {:ok, job} <- insert(inst, entry, request, kopecks, description),
+         :ok <- ask_owner(inst, job, entry) do
+      {:ok,
+       "Отправила владельцу на подтверждение: «#{job.caption}», #{entry["name"] || entry["id"]}, " <>
+         "#{Audio.rub(kopecks)}. Песня начнётся, когда владелец нажмёт «Оплатить» в панели, " <>
+         "и придёт ему отдельным сообщением.", %{sent_to_owner: true, price_kopecks: kopecks, model: entry["id"]}}
+    end
+  end
+
+  defp can_send?(%Instance{telegram_token: t, ruoc_api_key: k, owner_telegram_id: o} = inst)
+       when is_binary(t) and is_binary(k) and is_integer(o) do
+    if Panel.url(inst), do: :ok, else: {:error, "Панель бота недоступна, песню сейчас не заказать."}
+  end
+
+  defp can_send?(_), do: {:error, "У этого бота нет владельца, песню заказать нельзя."}
+
+  defp description(d) when is_binary(d) do
+    d = d |> String.replace(~r/[\p{Cc}]+/u, " ") |> String.trim()
+
+    cond do
+      d == "" -> {:error, "Опишите, какую песню сочинить."}
+      String.length(d) > @max_description -> {:error, "Описание длиннее #{@max_description} символов, сократите."}
+      true -> {:ok, d}
+    end
+  end
+
+  defp description(_), do: {:error, "Опишите, какую песню сочинить."}
+
+  defp no_unfinished(inst) do
+    expire_stale(inst.id)
+
+    if Repo.exists?(from(j in Job, where: j.instance_id == ^inst.id and j.status in ^Job.unfinished())),
+      do: {:error, "Предыдущая песня ещё ждёт подтверждения владельца или делается. Новую можно заказать после неё."},
+      else: :ok
+  end
+
+  defp under_daily_cap(inst) do
+    if submitted_today(inst.id) >= @per_day,
+      do: {:error, "Лимит: #{@per_day} песен в день. Попробуйте завтра."},
+      else: :ok
+  end
+
+  defp submitted_today(instance_id) do
+    midnight = DateTime.new!(Date.utc_today(), ~T[00:00:00], "Etc/UTC")
+
+    Repo.one(
+      from(j in Job,
+        where: j.instance_id == ^instance_id and not is_nil(j.submitted_at) and j.submitted_at >= ^midnight,
+        select: count(j.id)
+      )
+    )
+  end
+
+  defp pick_model(asked) do
+    case Ruoc.audio_models() do
+      {:ok, models} ->
+        list = Ruoc.music_models(models)
+
+        cond do
+          list == [] ->
+            {:error, "Сейчас нет моделей для музыки."}
+
+          present?(asked) ->
+            case Enum.find(list, &(&1["id"] == asked)) do
+              nil -> {:error, "Нет модели «#{asked}». Список — в cleohub_music_models."}
+              entry -> {:ok, entry}
+            end
+
+          true ->
+            id = default_model_id(list)
+            {:ok, Enum.find(list, &(&1["id"] == id))}
+        end
+
+      {:error, _} ->
+        {:error, "Не удалось получить список моделей музыки. Попробуйте чуть позже."}
+    end
+  end
+
+  @doc false
+  # The request as the gateway takes it: text, lyrics only on a model that
+  # sings, duration only on a timed model (its default when none is asked,
+  # wav/flac at most 4 min so the file fits Telegram).
+  def normalize(entry, description, args) do
+    request = %{"model" => entry["id"], "text" => description}
+
+    with {:ok, request} <- put_lyrics(request, entry, args["lyrics"]) do
+      put_duration(request, entry, args["duration"])
+    end
+  end
+
+  defp put_lyrics(request, _entry, l) when l in [nil, ""], do: {:ok, request}
+
+  defp put_lyrics(request, entry, l) when is_binary(l) do
+    l = String.trim(l)
+    limit = entry["max_lyrics_chars"]
+
+    cond do
+      l == "" -> {:ok, request}
+      not (is_integer(limit) and limit > 0) -> {:error, "Эта модель делает музыку без слов: уберите текст или выберите другую модель."}
+      Druzhok.Speech.chars(l) > limit -> {:error, "Текст песни длиннее #{limit} символов, сократите."}
+      true -> {:ok, Map.put(request, "lyrics", l)}
+    end
+  end
+
+  defp put_lyrics(_request, _entry, _l), do: {:error, "Текст песни должен быть строкой."}
+
+  defp put_duration(request, entry, asked) do
+    case seconds(entry) do
+      nil ->
+        {:ok, request}
+
+      %{min: lo, max: hi} ->
+        hi = if entry["format"] in ["wav", "flac"], do: min(hi, @lossless_cap_s), else: hi
+
+        d =
+          case asked do
+            n when is_integer(n) -> n
+            n when is_float(n) and n == trunc(n) -> trunc(n)
+            nil -> entry["default_seconds"] || lo
+            _ -> :bad
+          end
+
+        cond do
+          d == :bad -> {:error, "Длительность — целое число секунд."}
+          not is_integer(d) -> {:error, "Длительность — целое число секунд."}
+          asked == nil -> {:ok, Map.put(request, "duration", d |> max(lo) |> min(hi))}
+          d < lo or d > hi -> {:error, "Эта модель делает музыку от #{lo} до #{hi} секунд."}
+          true -> {:ok, Map.put(request, "duration", d)}
+        end
+    end
+  end
+
+  defp price(inst, request) do
+    case Audio.quote_price(inst.ruoc_api_key, request) do
+      {:ok, kopecks} ->
+        {:ok, kopecks}
+
+      {:status, status, _headers, body} ->
+        {_type, message} = Audio.error_of(body)
+        Logger.warning("[music] #{inst.name} quote: HTTP #{status} #{message}")
+        {:error, "Не получилось посчитать цену" <> if(message, do: ": #{message}", else: ".")}
+
+      {:error, reason} ->
+        Logger.warning("[music] #{inst.name} quote unreachable: #{inspect(reason)}")
+        {:error, "Сервис музыки не ответил. Попробуйте чуть позже."}
+    end
+  end
+
+  defp insert(inst, entry, request, kopecks, description) do
+    job = %Job{
+      instance_id: inst.id,
+      status: "awaiting_owner",
+      token: :crypto.strong_rand_bytes(32) |> Base.url_encode64(padding: false),
+      request: request,
+      quoted_kopecks: kopecks,
+      model: entry["id"],
+      format: entry["format"],
+      caption: caption(description)
+    }
+
+    {:ok, Repo.insert!(job)}
+  rescue
+    # The partial unique index: another request of this bot got in first.
+    _e in Ecto.ConstraintError ->
+      {:error, "Предыдущая песня ещё ждёт подтверждения владельца или делается. Новую можно заказать после неё."}
+  end
+
+  defp caption(description) do
+    if String.length(description) > @caption_chars,
+      do: String.slice(description, 0, @caption_chars - 1) <> "…",
+      else: description
+  end
+
+  defp ask_owner(inst, job, entry) do
+    url = Panel.url(inst, [{"music", job.token}])
+    text = "Песня: #{job.caption}, #{entry["name"] || entry["id"]}, #{Audio.rub(job.quoted_kopecks)}"
+    markup = %{inline_keyboard: [[%{text: "Оплатить", web_app: %{url: url}}]]}
+
+    case API.send_message(inst.telegram_token, inst.owner_telegram_id, text, %{reply_markup: markup}) do
+      {:ok, _} ->
+        :ok
+
+      {:error, why} ->
+        Logger.warning("[music] #{inst.name} job #{job.id}: owner not asked: #{inspect(why) |> String.slice(0, 200)}")
+        Repo.update_all(from(j in Job, where: j.id == ^job.id and j.status == "awaiting_owner"),
+          set: [status: "cancelled", error: "владелец не получил сообщение", finished_at: now()]
+        )
+
+        {:error, "Не получилось написать владельцу. Попробуйте позже."}
+    end
+  end
+
+  # --- the owner's panel -----------------------------------------------------
+
+  @doc "What the panel's «Песня» screen shows for `token` of bot `inst`, or `:not_found`."
+  def view(%Instance{} = inst, token) do
+    expire_stale(inst.id)
+
+    case fetch(inst, token) do
+      nil -> :not_found
+      job -> {:ok, describe(job)}
+    end
+  end
+
+  @doc """
+  The owner's «Оплатить»: `{:ok, view}` once the row is `submitting` (the submit
+  runs in the background), or `{:error, status, type, message}`.
+  """
+  def pay(%Instance{} = inst, token) do
+    expire_stale(inst.id)
+
+    case fetch(inst, token) do
+      nil ->
+        {:error, 404, "not_found", "no such song"}
+
+      job ->
+        cutoff = DateTime.add(now(), -@awaiting_ttl_s, :second)
+
+        result =
+          Repo.transaction(fn ->
+            if submitted_today(inst.id) >= @per_day, do: Repo.rollback(:daily_cap)
+
+            {n, _} =
+              Repo.update_all(
+                from(j in Job,
+                  where:
+                    j.id == ^job.id and j.instance_id == ^inst.id and j.status == "awaiting_owner" and
+                      j.inserted_at > ^cutoff
+                ),
+                set: [status: "submitting", submitted_at: now(), updated_at: now()]
+              )
+
+            if n != 1, do: Repo.rollback(:not_awaiting)
+          end)
+
+        case result do
+          {:ok, _} ->
+            start_submit(job.id)
+            {:ok, describe(Repo.get!(Job, job.id))}
+
+          {:error, :daily_cap} ->
+            {:error, 429, "music_daily_cap", "Лимит: #{@per_day} песен в день. Попробуйте завтра."}
+
+          {:error, :not_awaiting} ->
+            {:error, 409, "music_not_awaiting", "уже неактуально"}
+        end
+    end
+  end
+
+  @doc "The owner's «Отмена»: `{:ok, view}` or `{:error, status, type, message}`."
+  def cancel(%Instance{} = inst, token) do
+    case fetch(inst, token) do
+      nil ->
+        {:error, 404, "not_found", "no such song"}
+
+      job ->
+        {n, _} =
+          Repo.update_all(
+            from(j in Job, where: j.id == ^job.id and j.instance_id == ^inst.id and j.status == "awaiting_owner"),
+            set: [status: "cancelled", finished_at: now(), updated_at: now()]
+          )
+
+        if n == 1,
+          do: {:ok, describe(Repo.get!(Job, job.id))},
+          else: {:error, 409, "music_not_awaiting", "уже неактуально"}
+    end
+  end
+
+  defp fetch(inst, token) when is_binary(token) and byte_size(token) in 20..100 do
+    Repo.one(from(j in Job, where: j.token == ^token and j.instance_id == ^inst.id))
+  end
+
+  defp fetch(_inst, _token), do: nil
+
+  defp describe(%Job{} = job) do
+    models = case Ruoc.audio_models() do
+      {:ok, list} -> list
+      {:error, _} -> []
+    end
+
+    entry = Enum.find(models, &(&1["id"] == job.model))
+
+    %{
+      id: job.id,
+      state: job.status,
+      description: job.request["text"],
+      lyrics: job.request["lyrics"],
+      duration: job.request["duration"],
+      model: job.model,
+      model_name: (entry && entry["name"]) || job.model,
+      price_kopecks: job.quoted_kopecks,
+      price: Audio.rub(job.quoted_kopecks),
+      error: job.error,
+      created_at: job.inserted_at,
+      expires_at: if(job.status == "awaiting_owner", do: DateTime.add(job.inserted_at, @awaiting_ttl_s, :second))
+    }
+  end
+
+  # --- the submit --------------------------------------------------------------
+
+  defp start_submit(id) do
+    case Application.get_env(:druzhok, :music_submit, :async) do
+      :sync -> submit(id)
+      _ -> Task.Supervisor.start_child(Druzhok.Music.TaskSup, fn -> submit(id) end)
+    end
+  end
+
+  @doc false
+  # One submit, never repeated. What the gateway's answer means for money:
+  # 200 the job runs; any status but a 502 `upstream_error` was answered
+  # before the job was kept or after it was released (nothing charged); a
+  # 502 `upstream_error`, an unreadable 200 or a transport error once the
+  # request may have left: unknown.
+  def submit(id) do
+    with %Job{status: "submitting", gateway_job_id: nil} = job <- Repo.get(Job, id),
+         %Instance{} = inst <- Repo.get(Instance, job.instance_id) do
+      outcome =
+        if is_binary(inst.ruoc_api_key),
+          do: Audio.submit(inst.ruoc_api_key, job.request, job.quoted_kopecks),
+          else: {:error, :no_key_not_sent}
+
+      case outcome do
+        {:ok, gateway_id, _headers} ->
+          {n, _} =
+            Repo.update_all(from(j in Job, where: j.id == ^id and j.status == "submitting"),
+              set: [status: "pending", gateway_job_id: gateway_id, updated_at: now()]
+            )
+
+          if n == 1,
+            do: Logger.info("[music] #{inst.name} job #{id}: submitted as #{gateway_id}"),
+            else: Logger.error("[music] #{inst.name} job #{id}: gateway job #{gateway_id} started, row no longer submitting")
+
+        {:status, 409, _headers, _body} ->
+          fail(job, inst, "цена изменилась, попросите бота ещё раз", :not_started)
+
+        {:status, 502, _headers, body} = refused ->
+          case Audio.error_of(body) do
+            {"upstream_error", _} -> fail(job, inst, "неизвестно, возможно списано", :unknown)
+            _ -> refused_before_start(job, inst, refused)
+          end
+
+        {:status, _status, _headers, _body} = refused ->
+          refused_before_start(job, inst, refused)
+
+        {:error, :no_key_not_sent} ->
+          fail(job, inst, "бот не настроен", :not_started)
+
+        {:error, reason} ->
+          if Audio.sent?(reason) do
+            Logger.error("[music] #{inst.name} job #{id}: submit outcome unknown: #{inspect(reason) |> String.slice(0, 200)}")
+            fail(job, inst, "неизвестно, возможно списано", :unknown)
+          else
+            fail(job, inst, "сервис музыки не ответил", :not_started)
+          end
+      end
+    else
+      _ -> :ok
+    end
+  rescue
+    e -> Logger.error("[music] job #{id}: submit crashed: #{Exception.message(e)}")
+  end
+
+  defp refused_before_start(job, inst, {:status, status, _headers, body}) do
+    {type, message} = Audio.error_of(body)
+    Logger.warning("[music] #{inst.name} job #{job.id}: refused HTTP #{status} #{type} #{message}")
+
+    if status == 402 or (status == 429 and type == "usage_limit_reached"),
+      do: Druzhok.Cabinet.out_of_money(inst.id)
+
+    why =
+      cond do
+        status == 402 or type == "usage_limit_reached" -> "лимит тарифа исчерпан, подробности в «Кабинете»"
+        status == 429 -> "слишком много заданий сразу, попробуйте через пару минут"
+        status == 422 -> "сервис отказался делать песню по этому описанию"
+        true -> "сервис музыки не принял задание"
+      end
+
+    fail(job, inst, why, :not_started)
+  end
+
+  # --- the poller's pass -----------------------------------------------------
+
+  @doc """
+  One pass over every unfinished song: expire what waited too long, fail a
+  submit that never came back, follow running jobs and deliver finished ones.
+  """
+  def sweep do
+    expire_stale(nil)
+    stale_submits()
+
+    from(j in Job, where: j.status == "pending", order_by: j.id)
+    |> Repo.all()
+    |> Task.async_stream(&follow/1, max_concurrency: 4, timeout: 600_000, on_timeout: :kill_task)
+    |> Stream.run()
+  end
+
+  # `instance_id` nil: every bot's.
+  defp expire_stale(instance_id) do
+    cutoff = DateTime.add(now(), -@awaiting_ttl_s, :second)
+    q = from(j in Job, where: j.status == "awaiting_owner" and j.inserted_at <= ^cutoff)
+    q = if instance_id, do: where(q, [j], j.instance_id == ^instance_id), else: q
+    Repo.update_all(q, set: [status: "expired", finished_at: now(), updated_at: now()])
+  end
+
+  defp stale_submits do
+    cutoff = DateTime.add(now(), -@submit_stale_s, :second)
+
+    from(j in Job, where: j.status == "submitting" and is_nil(j.gateway_job_id) and j.submitted_at <= ^cutoff)
+    |> Repo.all()
+    |> Enum.each(fn job ->
+      case Repo.get(Instance, job.instance_id) do
+        nil -> :ok
+        inst -> fail(job, inst, "неизвестно, возможно списано", :unknown)
+      end
+    end)
+  end
+
+  defp follow(%Job{} = job) do
+    case Repo.get(Instance, job.instance_id) do
+      %Instance{ruoc_api_key: key} = inst when is_binary(key) ->
+        case Audio.status(key, job.gateway_job_id) do
+          {:ok, %{"status" => "completed"}} ->
+            deliver(job, inst)
+
+          {:ok, %{"status" => s} = st} when s in ["failed", "cancelled", "expired"] ->
+            why = if st["error"] == "content policy violation", do: "сервис отказался делать песню по этому описанию", else: "сервис не смог её сделать"
+            fail(job, inst, why, :ended)
+
+          _other ->
+            if overdue?(job), do: fail(job, inst, "не дождалась ответа сервиса", :ended), else: :ok
+        end
+
+      _ ->
+        if overdue?(job), do: mark(job, "failed", "бот не настроен"), else: :ok
+    end
+  rescue
+    e -> Logger.error("[music] job #{job.id}: follow crashed: #{Exception.message(e)}")
+  end
+
+  defp overdue?(job), do: DateTime.diff(now(), job.submitted_at, :second) > @pending_cap_s
+
+  defp deliver(job, inst) do
+    case Audio.content(inst.ruoc_api_key, job.gateway_job_id) do
+      {:ok, bytes, type} ->
+        send_file(job, inst, bytes, type)
+
+      other ->
+        Logger.warning("[music] #{inst.name} job #{job.id}: download failed: #{inspect(other) |> String.slice(0, 200)}")
+        if overdue?(job), do: fail(job, inst, "песня готова, но файл не скачался", :ended), else: :ok
+    end
+  end
+
+  defp send_file(job, inst, bytes, type) do
+    if byte_size(bytes) > Application.get_env(:druzhok, :music_max_bytes, @telegram_max_bytes),
+      do: too_big(job, inst),
+      else: upload(job, inst, bytes, type)
+  end
+
+  defp too_big(job, inst) do
+    tell(inst, "Песня «#{job.caption}» готова, но файл больше 50 МБ: Telegram не принимает такие от ботов. Номер для поддержки: music-#{job.id}.")
+    mark(job, "failed", "файл больше 50 МБ")
+  end
+
+  defp upload(job, inst, bytes, type) do
+    format = job.format || "mp3"
+    file = {:upload, bytes, "song-#{job.id}.#{format}", content_type(format, type)}
+    caption = "Песня: #{job.caption}"
+
+    result =
+      if format in ["mp3", "m4a"],
+        do: API.send_audio(inst.telegram_token, inst.owner_telegram_id, file, %{caption: caption, title: job.caption}),
+        else: API.send_document(inst.telegram_token, inst.owner_telegram_id, file, %{caption: caption})
+
+    case result do
+      {:ok, _} ->
+        Logger.info("[music] #{inst.name} job #{job.id}: delivered (#{byte_size(bytes)} bytes)")
+        mark(job, "done", nil)
+
+      {:error, why} ->
+        Logger.warning("[music] #{inst.name} job #{job.id}: Telegram refused the file: #{inspect(why) |> String.slice(0, 200)}")
+        tell(inst, "Песня «#{job.caption}» готова, но Telegram не принял файл. Номер для поддержки: music-#{job.id}.")
+        mark(job, "failed", "Telegram не принял файл")
+    end
+  end
+
+  defp content_type("mp3", _), do: "audio/mpeg"
+  defp content_type("m4a", _), do: "audio/mp4"
+  defp content_type("wav", _), do: "audio/wav"
+  defp content_type("flac", _), do: "audio/flac"
+  defp content_type(_, type), do: type
+
+  # The row ends as failed and the owner hears why: `:not_started` (nothing
+  # was charged), `:unknown` (the submit may have gone through), `:ended` (the
+  # gateway's job failed: it charges nothing for that).
+  defp fail(job, inst, why, kind) do
+    if mark(job, "failed", why) do
+      text =
+        case kind do
+          :not_started -> "Песня «#{job.caption}» не началась: #{why}. Денег не списано."
+          :unknown -> "Песня «#{job.caption}»: неизвестно, началась ли она, возможно, деньги списаны. Номер для поддержки: music-#{job.id}."
+          :ended -> "Песня «#{job.caption}» не получилась: #{why}. Денег не списано."
+        end
+
+      tell(inst, text)
+    end
+
+    :ok
+  end
+
+  # Ends an unfinished row once: false when something else already ended it.
+  defp mark(job, status, error) do
+    {n, _} =
+      Repo.update_all(from(j in Job, where: j.id == ^job.id and j.status in ^Job.unfinished()),
+        set: [status: status, error: error, finished_at: now(), updated_at: now()]
+      )
+
+    n == 1
+  end
+
+  defp tell(%Instance{telegram_token: t, owner_telegram_id: o} = inst, text) when is_binary(t) and is_integer(o) do
+    with {:error, why} <- API.send_message(t, o, text) do
+      Logger.warning("[music] #{inst.name}: owner not told: #{inspect(why) |> String.slice(0, 200)}")
+    end
+  end
+
+  defp tell(_inst, _text), do: :ok
+
+  # --- catalogue helpers -----------------------------------------------------
+
+  # The default model first: Settings `music_default_model` when listed, else ruoc's first.
+  defp ordered(list) do
+    best = default_model_id(list)
+    {first, rest} = Enum.split_with(list, &(&1["id"] == best))
+    first ++ rest
+  end
+
+  defp default_model_id([]), do: nil
+
+  defp default_model_id([first | _] = list) do
+    wanted = Settings.get("music_default_model")
+    if Enum.any?(list, &(&1["id"] == wanted)), do: wanted, else: first["id"]
+  end
+
+  defp seconds(%{"kopecks_per_second" => k, "min_seconds" => lo, "max_seconds" => hi})
+       when is_integer(k) and k > 0 and is_integer(lo) and is_integer(hi),
+       do: %{min: lo, max: hi}
+
+  defp seconds(_), do: nil
+
+  defp lyrics?(m), do: is_integer(m["max_lyrics_chars"]) and m["max_lyrics_chars"] > 0
+
+  @doc false
+  # For display only: the price a model's own unit sells at.
+  def price_text(%{"kopecks_per_track" => k}) when is_integer(k) and k > 0, do: "#{Audio.rub(k)} за трек"
+
+  def price_text(%{"kopecks_per_second" => k} = m) when is_integer(k) and k > 0 do
+    d = m["default_seconds"]
+    example = if is_integer(d) and d > 0, do: " (#{d} с — #{Audio.rub(k * d)})", else: ""
+    "#{Audio.rub(k)} за секунду#{example}"
+  end
+
+  def price_text(_), do: "цена по запросу"
+
+  defp present?(v), do: is_binary(v) and v != ""
+
+  defp now, do: DateTime.utc_now()
+end

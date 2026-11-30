@@ -192,6 +192,11 @@ export interface Bot {
     sleep_idle_minutes: number
     image_gen_enabled: boolean
     image_gen_model: string | null
+    /** The owner's voice for voice answers; both null = the default. */
+    tts_model: string | null
+    tts_voice: string | null
+    /** «Алиса · Быстрый голос»: the voice the bot speaks with now; null when not known yet. */
+    tts_voice_name: string | null
     /** «Картинки в группах»: draws and sees photos in approved groups, only while image_gen_enabled. */
     group_images_enabled: boolean
     website_hosting_enabled: boolean
@@ -221,6 +226,44 @@ export interface SettingChanges {
   image_gen_model?: string | null
   website_hosting_enabled?: boolean
   group_images_enabled?: boolean
+  /** Saved together; both null = the default voice. */
+  tts_model?: string | null
+  tts_voice?: string | null
+}
+
+/** One voice of a speech model, as ruoc lists it. */
+export interface Voice {
+  id: string
+  name: string
+  gender?: string
+  tone?: string
+  sample_url?: string
+}
+
+/** A speech model from ruoc's `/v1/audio/models`; prices are for display only. */
+export interface VoiceModel {
+  id: string
+  name: string
+  description: string
+  kopecks_per_1000_chars?: number
+  voices?: Voice[]
+  default_voice?: string
+}
+
+export type MusicState = "awaiting_owner" | "cancelled" | "expired" | "submitting" | "pending" | "done" | "failed"
+
+/** A song the bot asked for, waiting for the owner's «Оплатить» or on its way. */
+export interface MusicJob {
+  id: number
+  state: MusicState
+  description: string
+  lyrics: string | null
+  duration: number | null
+  model: string
+  model_name: string
+  price: string
+  error: string | null
+  expires_at: string | null
 }
 
 export interface ImageModel {
@@ -331,6 +374,11 @@ export const panelApi = {
   published: () => panel<{ published: PublishedSite[] | null }>("site/published"),
   invites: () => panel<{ links: Invite[]; used: number }>("invites"),
   imageModels: () => panel<{ models: ImageModel[] }>("image-models"),
+  voiceModels: () =>
+    panel<{ models: VoiceModel[]; default: { model: string; voice: string } | null }>("voice-models"),
+  music: (token: string) => panel<MusicJob>(`music/${encodeURIComponent(token)}`),
+  payMusic: (token: string) => panelPost<MusicJob>(`music/${encodeURIComponent(token)}/pay`, {}),
+  cancelMusic: (token: string) => panelPost<MusicJob>(`music/${encodeURIComponent(token)}/cancel`, {}),
   saveSettings: (changes: SettingChanges) => panelPost<{ bot: Bot }>("settings", { changes }),
   deleteBot: () => panelPost<{ deleted: true }>("delete", {}),
   groups: () => panel<{ groups: GroupChat[] }>("groups"),

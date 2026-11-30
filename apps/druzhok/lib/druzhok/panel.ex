@@ -100,6 +100,10 @@ defmodule Druzhok.Panel do
         sleep_idle_minutes: div(Lifecycle.Idle.window_s(), 60),
         image_gen_enabled: inst.image_gen_enabled,
         image_gen_model: inst.image_gen_model,
+        tts_model: inst.tts_model,
+        tts_voice: inst.tts_voice,
+        # The voice's name from the cached catalogue, nil when not cached yet.
+        tts_voice_name: voice_name(inst),
         group_images_enabled: inst.group_images_enabled,
         website_hosting_enabled: inst.website_hosting_enabled,
         memory_provider: inst.memory_provider,
@@ -285,6 +289,46 @@ defmodule Druzhok.Panel do
   end
 
   def invites(_, _opts), do: :error
+
+  @doc """
+  ruoc's speech models for the panel's «Голос» screen, as the gateway lists
+  them, and the pair a bot that chose nothing speaks with:
+  `{:ok, %{models: [...], default: %{model, voice} | nil}}` or `:error`.
+  """
+  def voice_models do
+    case Druzhok.Ruoc.audio_models() do
+      {:ok, models} = catalog ->
+        default =
+          case Druzhok.Speech.default_pair(catalog) do
+            {:ok, %{model: m, voice: v}} -> %{model: m, voice: v}
+            :none -> nil
+          end
+
+        {:ok, %{models: Druzhok.Ruoc.speech_models(models), default: default}}
+
+      {:error, _} ->
+        :error
+    end
+  end
+
+  # The name the owner sees for the bot's voice, from the cache only: the bot
+  # view never waits on ruoc. nil when cached nothing or nothing matches.
+  defp voice_name(%Instance{} = inst) do
+    case Druzhok.Ruoc.cached_audio_models() do
+      [] ->
+        nil
+
+      models ->
+        case Druzhok.Speech.pair(inst, {:ok, models}) do
+          {:ok, %{entry: %{} = entry, voice: v}} ->
+            voice = Enum.find(entry["voices"] || [], &(&1["id"] == v))
+            ((voice && voice["name"]) || v) <> " · " <> (entry["name"] || entry["id"])
+
+          _ ->
+            nil
+        end
+    end
+  end
 
   @doc "ruoc's picture models for the panel's picker, or `:error`."
   def image_models do

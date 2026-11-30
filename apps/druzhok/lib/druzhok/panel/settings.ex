@@ -11,7 +11,7 @@ defmodule Druzhok.Panel.Settings do
 
   alias Druzhok.{BotSettings, Instance, Repo}
 
-  @fields ~w(language timezone mention_only trigger_name image_gen_enabled image_gen_model website_hosting_enabled group_images_enabled)
+  @fields ~w(language timezone mention_only trigger_name image_gen_enabled image_gen_model website_hosting_enabled group_images_enabled tts_model tts_voice)
   @languages ~w(ru en)
   @booleans ~w(mention_only image_gen_enabled website_hosting_enabled group_images_enabled)
 
@@ -57,6 +57,7 @@ defmodule Druzhok.Panel.Settings do
          {:ok, typed} <- typed(changes),
          :ok <- images_on(inst, typed),
          :ok <- image_model(typed),
+         :ok <- voice(typed),
          changed = typed |> Enum.reject(fn {k, v} -> Map.get(inst, k) == v end) |> Map.new(),
          :ok <- group_images(inst, changed) do
       {:ok, changed}
@@ -99,6 +100,11 @@ defmodule Druzhok.Panel.Settings do
   defp value("image_gen_model", nil), do: {:ok, nil}
 
   defp value("image_gen_model", v) when is_binary(v) and byte_size(v) in 1..200,
+    do: {:ok, String.trim(v)}
+
+  defp value(key, nil) when key in ~w(tts_model tts_voice), do: {:ok, nil}
+
+  defp value(key, v) when key in ~w(tts_model tts_voice) and is_binary(v) and byte_size(v) in 1..200,
     do: {:ok, String.trim(v)}
 
   defp value(_key, _v), do: :error
@@ -146,6 +152,30 @@ defmodule Druzhok.Panel.Settings do
   end
 
   defp image_model(_typed), do: :ok
+
+  # The voice is a pair: both names in one request, checked together against
+  # ruoc's speech models (nil/nil = the default voice).
+  defp voice(typed) do
+    case {Map.fetch(typed, :tts_model), Map.fetch(typed, :tts_voice)} do
+      {:error, :error} ->
+        :ok
+
+      {{:ok, nil}, {:ok, nil}} ->
+        :ok
+
+      {{:ok, model}, {:ok, voice}} ->
+        case Druzhok.Ruoc.audio_models() do
+          {:ok, models} ->
+            if Druzhok.Speech.valid_pair?(model, voice, models), do: :ok, else: invalid("unknown voice")
+
+          {:error, _} ->
+            {:error, 502, "catalogue_unavailable", "could not load the voices"}
+        end
+
+      _ ->
+        invalid("tts_model and tts_voice are saved together")
+    end
+  end
 
   defp invalid(message), do: {:error, 400, "invalid_setting", message}
 
