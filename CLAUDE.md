@@ -64,6 +64,26 @@ Always use `/my-commit` for committing changes.
   panel-save, tenant-fs temp names, the fork; `ops/smoke.sh` checks a root bot. Hermes trees under `/data/opt` from before 0.23.1-6 name it, so
   they are removed before a bot gets a root. Env: `HERMES_GROUP_CHATS`/`HERMES_SITES_ENABLED` (read by the fork from 0.23.1-6; the old
   `DRUZHOK_*` names are no longer written).
+- **A bot may run in its own gVisor sandbox** (`instances.runtime` = `gvisor`, `Druzhok.BotSandbox`, gVisor phase 3; default `native`, unchanged):
+  runsc **release-20261123.2** (`ops/install-runsc`: `https://storage.googleapis.com/gvisor/releases/release/20261123.2/x86_64/gvisor.tar.bz2`,
+  sha512 pinned there and checked against the published one) at `/usr/local/lib/runsc/runsc`, platform systrap, `--network=sandbox`, `--host-uds=open`,
+  state `/run/runsc`. Needs `root_image` (an image with `tini`, `sudo druzhok-ctl root-check <date>`) and `net_isolated`: `ops/druzhok set`
+  refuses `runtime=gvisor`, and a new `root_image` on a gvisor bot, unless root-check passes. `BOT_RUNTIME="gvisor"` in the env file makes
+  `druzhok-ctl` write `zz-gvisor.conf` instead of `root.conf` (`+` ExecStartPre `sandbox-pre`, ExecStart `sandbox-run`, ExecStopPost
+  `sandbox-post`); a gvisor bot with `hermes-new.conf` is refused. `sandbox-run` takes `/run/bot-sandbox/<name>.lock` (fd 9, inherited by
+  runsc: held for the sandbox's life), writes `/run/bot-sandbox/<name>/config.json` (root 0700: secrets) from its own env (systemd's keys
+  dropped, PATH = the tree's) with `tini -- <tree>/.venv/bin/hermes gateway run` as PID 1 (`<tree>` = `/var/lib/bot-root/<name>/hermes-tree`,
+  update-hermes's, else `/opt/hermes`), hostname `bot`, the root read-only, tmpfs at `/data` `/run` `/var/backups` before the binds (runsc makes
+  a missing target on the root itself), only the notify socket file, and `linux.cgroupsPath` = the unit's own cgroup: runsc finds it made,
+  keeps everything in it (MemoryMax bounds sentry, gofer and bot) and reports its `memory.max` as the bot's MemTotal. runsc strips the netns's
+  addresses: `netns-addr` puts them back before and after every sandbox. Host access to a gvisor bot's files takes its lock (`host_access`):
+  free = no sandbox, work natively as before; held and `runsc state` running = through `runsc exec` (the bundle's identity and env); else
+  wait 60 s and fail. So `druzhok-ctl exec` (panel, pairing, smoke), `druzhok-ctl db-copy` (backups, update-hermes's snapshot: the
+  copy is made inside with `/usr/local/lib/bot-tools/sqlite-copy.py` on the venv's python into `/data/sandbox-stage/<name>`, seen as
+  `/var/backups/self`) and `procs` (`runsc ps` minus tini) never open a sandboxed bot's SQLite from the host. tenant-fs is unchanged (the
+  tenant mount is `share=shared`). Hermes gets `HERMES_ALLOW_WAL_ON_SANDBOX_FS=1` (fork 0.23.1-7) and `agent.agent_cache.memory_high_mb: 520`
+  (its cgroup tree is empty inside). Stored only: restart when idle; rollback = `runtime=native`. What runs reads `started_runtime`.
+  Known leaks kept: host disk size in `df`, the panel URL. `ops/smoke.sh` checks a gvisor bot from inside.
 - **A bot sees only its own dir** (`ops/hermes@.service`, spec `docs/superpowers/specs/2026-11-27-bot-sandbox-visibility-design.md`):
   under `/data` only `tenants/<name>` and `opt`; `/run`, `/var`, the cgroup tree, `/etc/druzhok`, `/etc/caddy`, `/etc/systemd`,
   `/usr/local/sbin` are hidden. `ops/smoke.sh` checks it. A process that runs as a bot's uid is visible to that bot, and through
@@ -291,6 +311,8 @@ sudo install -d -m 0755 -o root -g root /var/lib/bot-root                       
 sudo install -m 0755 -o root -g root ops/docs-convert /usr/local/lib/druzhok/docs-convert                       # every deploy
 sudo install -m 0755 -o root -g root apps/druzhok/priv/tenant-fs/tenant_fs.py /usr/local/lib/druzhok/tenant-fs   # every deploy
 sudo install -m 0755 -o root -g root apps/druzhok/priv/sqlite-copy/sqlite_copy.py /usr/local/lib/druzhok/sqlite-copy   # every deploy, before druzhok-backup
+sudo install -m 0644 -o root -g root apps/druzhok/priv/sqlite-copy/sqlite_copy.py /usr/local/lib/bot-tools/sqlite-copy.py   # every deploy (gvisor bots' db-copy)
+sudo ops/install-runsc                                                                                          # once, and when its pin changes (no gvisor bot awake)
 sudo install -m 0755 -o root -g root ops/druzhok-backup /usr/local/sbin/druzhok-backup                          # when it changed
 sudo install -m 0755 -o root -g root ops/druzhok-ctl /usr/local/sbin/druzhok-ctl                                # when it changed
 sudo install -m 0755 -o root -g root ops/nft-apply-confirm.sh /usr/local/sbin/nft-apply-confirm                  # when it changed
