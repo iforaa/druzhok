@@ -21,7 +21,7 @@ die() { echo "install-runsc: $*" >&2; exit 1; }
 [ "$(id -u)" -eq 0 ] || die "must run as root"
 [ "$(uname -m)" = x86_64 ] || die "the pin is for x86_64, this is $(uname -m)"
 
-if [ -x "$DEST/runsc" ] && [ "$(cat "$DEST/VERSION" 2>/dev/null || true)" = "$VERSION" ]; then
+if [ -x "$DEST/runsc" ] && [ -x "$DEST/gvisor-bin/gvisor_sentry" ] && [ "$(cat "$DEST/VERSION" 2>/dev/null || true)" = "$VERSION" ]; then
   echo "runsc release-$VERSION already installed"
   exit 0
 fi
@@ -32,10 +32,20 @@ curl -fsSL --proto '=https' -o "$tmp/gvisor.tar.bz2" "$URL"
 curl -fsSL --proto '=https' -o "$tmp/gvisor.tar.bz2.sha512" "$URL.sha512"
 echo "$SHA512  $tmp/gvisor.tar.bz2" | sha512sum -c --quiet - || die "gvisor.tar.bz2 does not match the pinned sha512"
 [ "$(cut -d' ' -f1 "$tmp/gvisor.tar.bz2.sha512")" = "$SHA512" ] || die "the published sha512 is not the pinned one"
-tar -xjf "$tmp/gvisor.tar.bz2" -C "$tmp" runsc
+# runsc starts its sentry and helpers from gvisor-bin/ next to itself (sidecar "gvisor_sentry").
+tar -xjf "$tmp/gvisor.tar.bz2" -C "$tmp" runsc gvisor-bin
 [ -f "$tmp/runsc" ] && [ ! -L "$tmp/runsc" ] || die "no runsc in the tarball"
+[ -f "$tmp/gvisor-bin/gvisor_sentry" ] && [ ! -L "$tmp/gvisor-bin/gvisor_sentry" ] || die "no gvisor-bin/gvisor_sentry in the tarball"
+find "$tmp/gvisor-bin" -mindepth 1 ! -type f | grep -q . && die "gvisor-bin holds something other than files"
 
 install -d -m 0755 -o root -g root "$DEST"
+rm -rf "$DEST/.gvisor-bin.new"
+install -d -m 0755 -o root -g root "$DEST/.gvisor-bin.new"
+install -m 0755 -o root -g root "$tmp"/gvisor-bin/* "$DEST/.gvisor-bin.new/"
+rm -rf "$DEST/gvisor-bin.old"
+[ ! -e "$DEST/gvisor-bin" ] || mv -T "$DEST/gvisor-bin" "$DEST/gvisor-bin.old"
+mv -T "$DEST/.gvisor-bin.new" "$DEST/gvisor-bin"
+rm -rf "$DEST/gvisor-bin.old"
 install -m 0755 -o root -g root "$tmp/runsc" "$DEST/.runsc.new"
 mv -f "$DEST/.runsc.new" "$DEST/runsc"
 echo "$VERSION" > "$DEST/.VERSION.new"
