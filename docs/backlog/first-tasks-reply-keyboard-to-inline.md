@@ -12,6 +12,7 @@ message instead.
 
 The catch: an inline button sends a `callback_query`, not a text message, so hermes would not see a request.
 Druzhok's webhook would have to catch those callbacks (own `callback_data` prefix, owner only) and hand the
-button's text to the bot as if the owner had typed it, then remove the buttons or mark the one used. The
-music work (voice-music spec, «Оплатить» buttons) adds the same druzhok-side callback handling before `Inbox`,
-so build on that once it lands. Also change the line's wording («внизу») and drop `one_time_keyboard`.
+button's text to the bot as if the owner had typed it, then remove the buttons or mark the one used. The bot
+holds the webhook secret, so such a callback is forgeable by the bot itself; that is harmless here (it only
+injects a request into its own chat) but must not be reused for anything that spends money. Also change the
+line's wording («внизу») and drop `one_time_keyboard`.
