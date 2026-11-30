@@ -12,7 +12,7 @@ defmodule Druzhok.GroupChats do
   The first update from an unknown group makes a `pending` row and tells the owner
   (`Druzhok.Cabinet`). Only the owner's panel changes a status (`decide/3`).
 
-  Hermes reads the approved ids from `DRUZHOK_GROUP_CHATS` at start and refuses
+  Hermes reads the approved ids from `HERMES_GROUP_CHATS` at start and refuses
   any other group (`env_value/1`). Approving restarts an awake bot at once, because
   hermes would refuse the chat until then, and a quiet restart can wait as long as
   the group keeps talking. Blocking or removing holds here at once, and reaches the
@@ -275,7 +275,7 @@ defmodule Druzhok.GroupChats do
   # --- Env ---------------------------------------------------------------------
 
   @doc """
-  `DRUZHOK_GROUP_CHATS`: the approved chat ids, comma-separated, no spaces. Empty
+  `HERMES_GROUP_CHATS`: the approved chat ids, comma-separated, no spaces. Empty
   for a polling bot: druzhok's gate never sees its updates, so hermes refuses every group.
   """
   def env_value(instance) do

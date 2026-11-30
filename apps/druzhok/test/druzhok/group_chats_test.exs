@@ -63,13 +63,13 @@ defmodule Druzhok.GroupChatsTest do
     test "empty for a polling bot, whatever is approved", %{inst: inst} do
       group(inst, "approved")
       assert GroupChats.env_value(%{inst | telegram_mode: "polling"}) == ""
-      assert Hermes.env_vars(%{inst | telegram_mode: "polling"})["DRUZHOK_GROUP_CHATS"] == ""
+      assert Hermes.env_vars(%{inst | telegram_mode: "polling"})["HERMES_GROUP_CHATS"] == ""
     end
 
     test "reaches the bot's env", %{inst: inst} do
-      assert Hermes.env_vars(inst)["DRUZHOK_GROUP_CHATS"] == ""
+      assert Hermes.env_vars(inst)["HERMES_GROUP_CHATS"] == ""
       group(inst, "approved")
-      assert Hermes.env_vars(inst)["DRUZHOK_GROUP_CHATS"] == "#{@chat}"
+      assert Hermes.env_vars(inst)["HERMES_GROUP_CHATS"] == "#{@chat}"
     end
   end
 

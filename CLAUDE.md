@@ -62,8 +62,8 @@ Always use `/my-commit` for committing changes.
   build, then roll one bot at a time. The image's `/opt/hermes` links to `/data/opt/hermes`, which update-hermes flips (the host's `/opt/hermes`
   links there too). Nothing a bot can read names druzhok: config comments (`sync_config` drops the old ones), the locale marker, the shim,
   panel-save, tenant-fs temp names, the fork; `ops/smoke.sh` checks a root bot. Hermes trees under `/data/opt` from before 0.23.1-6 name it, so
-  they are removed before a bot gets a root. Env: `HERMES_GROUP_CHATS`/`HERMES_SITES_ENABLED` (read by the fork from 0.23.1-6), written with the
-  old `DRUZHOK_*` names until every bot runs it.
+  they are removed before a bot gets a root. Env: `HERMES_GROUP_CHATS`/`HERMES_SITES_ENABLED` (read by the fork from 0.23.1-6; the old
+  `DRUZHOK_*` names are no longer written).
 - **A bot sees only its own dir** (`ops/hermes@.service`, spec `docs/superpowers/specs/2026-11-27-bot-sandbox-visibility-design.md`):
   under `/data` only `tenants/<name>` and `opt`; `/run`, `/var`, the cgroup tree, `/etc/druzhok`, `/etc/caddy`, `/etc/systemd`,
   `/usr/local/sbin` are hidden. `ops/smoke.sh` checks it. A process that runs as a bot's uid is visible to that bot, and through
@@ -91,7 +91,7 @@ Always use `/my-commit` for committing changes.
   `docs/superpowers/specs/2026-10-20-telegram-webhook-relay-design.md`.
 - **Groups are approved per bot** (`Druzhok.GroupChats`, table `group_chats`, release spec PR M). `TelegramWebhookController` asks `GroupChats.gate/3` before `Inbox.enqueue`,
   for every update that carries a chat: an unapproved or blocked group gets a 200 with nothing stored, no wake and no spend, the owner's own messages included. The first update makes a
-  `pending` row and a plain note to the owner (`Druzhok.Cabinet`); only the panel decides (`POST /app/api/groups/:chat_id`, init data under 10 min). `HERMES_GROUP_CHATS` (and the old `DRUZHOK_GROUP_CHATS`) carries the approved ids to
+  `pending` row and a plain note to the owner (`Druzhok.Cabinet`); only the panel decides (`POST /app/api/groups/:chat_id`, init data under 10 min). `HERMES_GROUP_CHATS` carries the approved ids to
   hermes, empty on a polling bot. Approving restarts an awake bot at once (the one panel save that does); a sleeping bot needs nothing; block or remove holds at once in the gate, drops what
   that chat had queued, and reaches the env through the `settings_seq` quiet restart. Tools in a group: `group_toolsets` = web, plus `image_gen` and `group_media: [image]` when «Картинки в группах»
   (`instances.group_images_enabled`, default on, panel Настройки) and `image_gen_enabled` are both on (`Voice.group_images?/1`, which also picks the group rule of the bot's prompt; else no `group_media` key):
@@ -173,7 +173,7 @@ leftovers are swept once per boot of druzhok.service (not in one-off BEAMs). Log
 Dev: `Docs.Runner.Local` uses the developer's soffice. `ops/smoke.sh` converts a Cyrillic .docx from the bot's uid.
 
 Sites (`Druzhok.Sites`, CleoHub release spec PR G): ruoc-gateway stores and serves `<slug>.oldey.dev`; hermes's `site_publish` and `site_delete` call
-`/v2/sites/:site` and are on only with env `HERMES_SITES_ENABLED=1` (and the old `DRUZHOK_SITES_ENABLED`), written when `website_hosting_enabled` is on. Clients use the `url` the API returns and never
+`/v2/sites/:site` and are on only with env `HERMES_SITES_ENABLED=1`, written when `website_hosting_enabled` is on. Clients use the `url` the API returns and never
 build one. Turning hosting off (`BotSettings.update`, so the panel and `ops/druzhok set`) takes every published site down, then writes the row, then sweeps once more; if
 the gateway refuses the first pass nothing is saved (sites already down stay down), and a publish still uploading takes itself down when it ends. A delete calls `DELETE /partner/accounts/{id}/sites` before the suspend,
 on the same backoff. Files stay in `workspace/sites`. Deploy after the gateway has the site API and hermes has the tools.
