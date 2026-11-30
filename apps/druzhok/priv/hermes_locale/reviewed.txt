@@ -89,14 +89,9 @@ gateway.busy.unknown_mode	unreachable: /busy is admin-only
 gateway.clarify.*	clean
 gateway.codex_runtime.*	unreachable: /codex_runtime and its replies are admin-only for tenants
 gateway.commands.*	unreachable: /commands and its replies are admin-only for tenants
-gateway.compress.aggressive_unsupported	unreachable: manual /compress is denied for tenants
 gateway.compress.codex_compacted	unreachable: Codex app-server runtime not used
 gateway.compress.codex_incomplete	unreachable: Codex app-server runtime not used
 gateway.compress.codex_nothing	unreachable: Codex app-server runtime not used
-gateway.compress.focus_line	unreachable: manual /compress is denied for tenants
-gateway.compress.no_provider	unreachable: manual /compress is denied for tenants
-gateway.compress.not_enough	unreachable: manual /compress is denied for tenants
-gateway.compress.nothing_to_do	unreachable: manual /compress is denied for tenants
 gateway.confirm.*	unreachable: approvals.destructive_slash_confirm is false
 gateway.context.*	unreachable: /context and its replies are admin-only for tenants
 gateway.credits.*	unreachable: Nous Portal credits, not used

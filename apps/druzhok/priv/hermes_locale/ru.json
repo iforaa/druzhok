@@ -4,6 +4,7 @@
   "slash.voice.description": "Голосовые ответы",
   "slash.help.description": "Что я умею",
   "slash.start.description": "Начать",
+  "slash.compress.description": "Сократить разговор",
   "slash.whoami.description": "Мой доступ",
   "slash.shared.alias_note": "",
 
@@ -64,6 +65,11 @@
   "gateway.compress.summary_failed": "⚠️ Разговор стал слишком длинным, часть старых сообщений пришлось убрать. Если я что-то забыл — напомните.",
   "gateway.compress.aborted": "⚠️ Сократить разговор не получилось, он не изменился. Если ответы станут хуже — начните новый: /new.",
   "gateway.compress.failed": "Сократить разговор не получилось.",
+  "gateway.compress.not_enough": "Разговор ещё короткий, сокращать нечего.",
+  "gateway.compress.no_provider": "Сократить разговор сейчас не получится. Напишите ещё раз чуть позже.",
+  "gateway.compress.nothing_to_do": "Пока сокращать нечего.",
+  "gateway.compress.aggressive_unsupported": "",
+  "gateway.compress.focus_line": "Тема: «{topic}»",
 
   "gateway.errors.rate_limited": "⏱️ Сервис сейчас перегружен. Подождите минуту и напишите ещё раз.",
   "gateway.errors.auth_failed": "⚠️ Сервис временно недоступен. Напишите ещё раз чуть позже.",

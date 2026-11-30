@@ -116,7 +116,7 @@ defmodule Druzhok.Runtime.Hermes.LocaleTest do
   describe "audit against hermes's catalog" do
     @catalogs Path.expand("../../../../../../hermes-agent/locales", __DIR__)
     @roots ["gateway.", "explainer.", "approval.", "platform.telegram."]
-    @slash ~w(new stop voice help start whoami) |> Enum.map(&"slash.#{&1}.description")
+    @slash ~w(new stop voice compress help start whoami) |> Enum.map(&"slash.#{&1}.description")
     @leak ~r/Hermes|hermes |config\.yaml|doctor|\/login|\/model|\/retry|\/compress|\/reset|\/resume|\/commands|\/busy|\/approve|провайдер|TTS|state\.db/u
 
     defp catalog(lang) do
