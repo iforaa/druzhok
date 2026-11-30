@@ -498,7 +498,7 @@ defmodule Druzhok.Ops.DruzhokCtlTest do
 
     # exec runs systemd-run with `exec`, which needs a file, not a function.
     for {tool, body} <- [
-          {"systemd-run", ~s(echo "systemd-run $*" >> #{calls})},
+          {"systemd-run", ~s(echo "systemd-run $*" >> #{calls}; printf '%s\\n' "$@" > #{dir}/run_args)},
           {"nft-apply-confirm", """
           echo "nft-apply-confirm $*" >> #{calls}
           [ "$1" != apply ] || cp "$2" #{dir}/loaded
@@ -520,6 +520,8 @@ defmodule Druzhok.Ops.DruzhokCtlTest do
       |> String.replace("NFT_STAGED=/etc/nftables.d/druzhok.nft.new", "NFT_STAGED=#{dir}/nft/druzhok.nft.new")
       |> String.replace("NFT_APPLY_CONFIRM=/usr/local/sbin/nft-apply-confirm", "NFT_APPLY_CONFIRM=#{bin}/nft-apply-confirm")
       |> String.replace("NETNS_DIR=/run/netns", "NETNS_DIR=#{dir}/netns")
+      |> String.replace("ROOTS_DIR=/data/opt", "ROOTS_DIR=#{dir}/opt")
+      |> String.replace("ROOT_STATE=/var/lib/bot-root", "ROOT_STATE=#{dir}/bot-root")
 
     uids = Keyword.get(opts, :live_uids, "990, 991, 992")
     pairs = Keyword.get(opts, :live_pairs, "990 . 20005")
@@ -824,6 +826,165 @@ defmodule Druzhok.Ops.DruzhokCtlTest do
         assert run_line(log) =~ " -p BindReadOnlyPaths=/usr/local/share/bot-net/resolv.conf:/run/systemd/resolve/stub-resolv.conf "
         File.rm!(Path.join(dir, "calls"))
       end
+    end
+  end
+
+  # Each bot on its own minimal root (gVisor phase 2): root.conf and exec's
+  # root arguments come from one function, root_props.
+  describe "the root image" do
+    @root_env ~s(TELEGRAM_WEBHOOK_PORT="20005"\nBOT_NET_ADDR="10.78.0.5"\nBOT_ROOT="20261201"\n)
+
+    defp root_dropin(dir), do: Path.join(dir, "units/hermes@kot.service.d/root.conf")
+
+    defp image(dir) do
+      File.mkdir_p!(Path.join(dir, "opt/root-20261201"))
+      Path.join(dir, "opt/root-20261201")
+    end
+
+    # root_props' output, run alone with the same stubs' paths.
+    defp props(dir) do
+      script =
+        File.read!(@ctl)
+        |> then(&Regex.run(~r/^root_props\(\) \{.*?^\}\n/ms, &1))
+        |> hd()
+
+      body = """
+      die() { echo "$*" >&2; exit 1; }
+      bot_net_addr() { echo 10.78.0.5; }
+      ROOTS_DIR=#{dir}/opt ROOT_STATE=#{dir}/bot-root SOFFICE_SHIM=/usr/local/bin/soffice
+      BOT_TOOLS=/usr/local/lib/bot-tools name=kot
+      #{script}
+      root_props 20261201
+      """
+
+      {out, 0} = System.cmd("bash", ["-c", body], stderr_to_stdout: true)
+      String.split(out, "\n", trim: true)
+    end
+
+    defp run_args(dir), do: File.read!(Path.join(dir, "run_args")) |> String.split("\n", trim: true)
+
+    # `-p` values of a systemd-run argument list, as {key, value}.
+    defp p_args(args) do
+      args
+      |> Enum.chunk_every(2, 1, :discard)
+      |> Enum.filter(fn [flag, _] -> flag == "-p" end)
+      |> Enum.map(fn [_, kv] -> kv |> String.split("=", parts: 2) |> List.to_tuple() end)
+    end
+
+    test "a start writes root.conf from root_props, and the bot's own passwd and group", %{dir: dir} do
+      image = image(dir)
+      assert {out, 0, log} = net_ctl(dir, ~w(start kot), env: @root_env)
+
+      assert File.read!(root_dropin(dir)) == Enum.join(["[Service]" | props(dir)], "\n") <> "\n", out
+      assert hd(props(dir)) == "RootDirectory=#{image}"
+      assert "InaccessiblePaths=" in props(dir)
+      assert index_of(log, "systemctl daemon-reload") < index_of(log, "systemctl start hermes@kot.service")
+
+      assert File.read!(Path.join(dir, "bot-root/kot/passwd")) ==
+               "root:x:0:0:root:/root:/usr/sbin/nologin\n" <>
+                 "nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin\n" <>
+                 "bot-kot:x:990:990::#{dir}/tenants/kot/home:/bin/bash\n"
+
+      assert File.read!(Path.join(dir, "bot-root/kot/group")) == "root:x:0:\nnogroup:x:65534:\nbot-kot:x:990:\n"
+
+      # Unchanged: no second daemon-reload.
+      File.rm!(Path.join(dir, "calls"))
+      assert {_, 0, log} = net_ctl(dir, ~w(restart kot), env: @root_env)
+      refute "systemctl daemon-reload" in log
+    end
+
+    test "exec on a root bot passes exactly root_props, and none of the host masks", %{dir: dir} do
+      image(dir)
+      assert {out, 0, _} = net_ctl(dir, ~w(exec kot /bin/true), env: @root_env)
+      pairs = p_args(run_args(dir))
+      root_pairs = Enum.map(props(dir), &(&1 |> String.split("=", parts: 2) |> List.to_tuple()))
+
+      assert Enum.filter(pairs, &(&1 in root_pairs)) == root_pairs, out
+      # Its only InaccessiblePaths is root_props' reset.
+      assert Enum.filter(pairs, &match?({"InaccessiblePaths", _}, &1)) == [{"InaccessiblePaths", ""}]
+    end
+
+    # systemd makes a missing mount target in the image, which every bot
+    # shares; and a mount source or target is in /proc/self/mountinfo.
+    test "every mount of a root job lands where the image has a place for it, and none names druzhok",
+         %{dir: dir} do
+      image(dir)
+      assert {_, 0, _} = net_ctl(dir, ~w(exec kot /bin/true), env: @root_env)
+      tenant = "#{dir}/tenants/kot"
+
+      fixed = ~w(/run /var /usr/local/sbin /etc/passwd /etc/group /usr/local/bin/soffice
+                 /usr/local/bin/libreoffice /usr/local/lib/bot-tools)
+
+      mount_keys = ~w(BindPaths BindReadOnlyPaths TemporaryFileSystem InaccessiblePaths ReadWritePaths RootDirectory)
+
+      mounts = Enum.filter(p_args(run_args(dir)), fn {k, _} -> k in mount_keys end)
+      assert mounts != []
+
+      for {key, value} <- mounts, value != "" do
+        value = String.replace(value, tenant, "/data/tenants/kot")
+        refute value =~ ~r/druzhok/i, "#{key}=#{value}"
+
+        unless key == "RootDirectory" do
+          parts = value |> String.trim_leading("-") |> String.split(":")
+
+          target =
+            case {key, parts} do
+              {"TemporaryFileSystem", [path | _]} -> path
+              {_, [_src, dst | _]} -> dst
+              {_, [path]} -> path
+            end
+
+          assert String.starts_with?(target, ["/data/", "/proc/", "/sys/", "/run/", "/var/"]) or
+                   target in ["/data" | fixed],
+                 "#{key}=#{value}: #{target} is not a place the image has"
+        end
+      end
+    end
+
+    test "BOT_ROOT without BOT_NET_ADDR, a bad date, or a missing image are refused", %{dir: dir} do
+      image(dir)
+
+      for {env, msg} <- [
+            {~s(BOT_ROOT="20261201"\n), "without BOT_NET_ADDR"},
+            {~s(BOT_NET_ADDR="10.78.0.5"\nBOT_ROOT="2026-12-01"\n), "not a date"},
+            {~s(BOT_NET_ADDR="10.78.0.5"\nBOT_ROOT="20250101"\n), "no root image"}
+          ] do
+        assert {out, 1, log} = net_ctl(dir, ~w(start kot), env: env)
+        assert out =~ msg
+        refute "systemctl start hermes@kot.service" in log
+        refute File.exists?(root_dropin(dir))
+
+        assert {out, 1, _} = net_ctl(dir, ~w(exec kot /bin/true), env: env)
+        assert out =~ msg
+        File.rm(Path.join(dir, "calls"))
+      end
+    end
+
+    test "a bot back on the host's root loses root.conf and its passwd", %{dir: dir} do
+      image(dir)
+      net_ctl(dir, ~w(start kot), env: @root_env)
+      assert File.exists?(root_dropin(dir))
+      File.rm!(Path.join(dir, "calls"))
+
+      assert {_, 0, log} = net_ctl(dir, ~w(start kot))
+      refute File.exists?(root_dropin(dir))
+      refute File.exists?(Path.join(dir, "bot-root/kot"))
+      # netns.conf stays, and the dir with it.
+      assert File.exists?(dropin(dir))
+      assert index_of(log, "systemctl daemon-reload") < index_of(log, "systemctl start hermes@kot.service")
+
+      # A host-root exec keeps the host masks.
+      assert {_, 0, _} = net_ctl(dir, ~w(exec kot /bin/true))
+      assert {"InaccessiblePaths", "/etc/druzhok"} in p_args(run_args(dir))
+      refute Enum.any?(p_args(run_args(dir)), &match?({"RootDirectory", _}, &1))
+    end
+
+    test "destroy removes root.conf, the passwd dir, and then the drop-in dir", %{dir: dir} do
+      image(dir)
+      net_ctl(dir, ~w(start kot), env: @root_env)
+      assert {_, 0, _} = net_ctl(dir, ~w(destroy kot), env: @root_env)
+      refute File.exists?(Path.join(dir, "units/hermes@kot.service.d"))
+      refute File.exists?(Path.join(dir, "bot-root/kot"))
     end
   end
 
