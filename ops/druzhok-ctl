@@ -496,7 +496,8 @@ root_mounts() {
 
 # Every mount of a gvisor bot's sandbox, in the order runsc makes them (it
 # keeps the spec's order). runsc creates a missing mount target on the root
-# itself (runsc/boot/vfs.go makeMountPoint), and the image is shared: so the
+# itself (runsc/boot/vfs.go makeMountPoint; on the root's host dir, before the
+# sandbox starts, so the root is a per-start overlay: rootfs_mount), so the
 # tmpfs at /data, /run and /var/backups come first, as the base unit's
 # TemporaryFileSystem= do, and every target below them is made in the
 # sentry's memory; every other target is in the image (root_check). Only the
@@ -648,7 +649,7 @@ root_check() {
       case "$dst" in "$p"/*) continue 2 ;; esac
     done
     if [ ! -e "$image$dst" ] && [ ! -L "$image$dst" ]; then
-      die "root-$date has no $dst: runsc would make it in the shared image (build a new one)"
+      die "root-$date has no $dst: build a new image (sudo ops/build-root)"
     fi
     if [ "$kind" = tmpfs ]; then under="$under$dst "; fi
   done < <(sandbox_mounts x)
@@ -724,7 +725,9 @@ if mode == "bundle":
     spec = {
         "ociVersion": "1.0.2",
         "process": proc,
-        "root": {"path": image, "readonly": True},
+        # The per-start overlay (rootfs_mount), writable so runsc makes its mount
+        # points in the overlay upper layer and never in the shared image.
+        "root": {"path": image, "readonly": False},
         "hostname": "bot",
         "mounts": [mount(l) for l in sys.stdin.read().splitlines() if l.strip()],
         # Files druzhok writes from the host (tenant-fs) must show inside at once.
@@ -866,6 +869,7 @@ gvisor_conf() {
     "ExecStopPost=+/usr/local/sbin/druzhok-ctl sandbox-post %i" \
     "NotifyAccess=all" \
     "KillMode=mixed" \
+    "PrivateMounts=yes" \
     "RootDirectory=" \
     "TemporaryFileSystem=" \
     "BindPaths=" \
@@ -932,11 +936,60 @@ remove_gvisor_dropin() {
   systemctl daemon-reload
 }
 
-# runsc's state and the bundle of this bot only: the exact path, never a glob
-# (foo must not match foobar).
+# The root a sandbox runs on: runsc makes every missing mount target on its
+# root from the host before the sandbox starts, whatever the bundle's mount
+# order, and the image is shared by every bot. So each start gets its own
+# overlay: the image as the lower layer, upper and work on a small tmpfs of
+# its own (what runsc or the bot adds there is capped and goes with the stop),
+# at $SANDBOX_DIR/<name>/rootfs. Mounted by sandbox-run itself, right before it
+# execs runsc: each Exec line of the unit has a mount namespace of its own
+# (NetworkNamespacePath= implies it on systemd 255, and zz-gvisor.conf says
+# PrivateMounts=yes), so a mount made by sandbox-pre would be gone, and this
+# one goes with the sandbox's last process. sandbox_cleanup still unmounts
+# whatever it can see before it removes anything.
+ROOTFS_TMPFS_SIZE=64m
+rootfs_mount() {
+  local dir="$SANDBOX_DIR/$name" image
+  image="$ROOTS_DIR/root-$(bot_root)"
+  install -d -m 0700 -o root -g root "$SANDBOX_DIR"
+  install -d -m 0700 -o root -g root "$dir"
+  if mountpoint -q "$dir/rootfs" || mountpoint -q "$dir/ovl"; then die "a root overlay is already mounted at $dir"; fi
+  local d
+  for d in ovl rootfs; do [ -d "$dir/$d" ] || mkdir -m 0700 "$dir/$d"; done
+  mount -t tmpfs -o "size=$ROOTFS_TMPFS_SIZE,mode=0700,nosuid,nodev" tmpfs "$dir/ovl" ||
+    die "could not mount the overlay's tmpfs for $name"
+  # upper's own mode is the merged root's: the image's 0755.
+  mkdir -m 0755 "$dir/ovl/upper"
+  mkdir -m 0700 "$dir/ovl/work"
+  if ! mount -t overlay overlay -o "lowerdir=$image,upperdir=$dir/ovl/upper,workdir=$dir/ovl/work" "$dir/rootfs"; then
+    umount "$dir/ovl" || true
+    die "could not mount the root overlay of $name on $image"
+  fi
+}
+
+# Unmounts the rootfs overlay, then its tmpfs; true once neither is mounted
+# (a busy one is detached lazily: nothing may reach the image through a
+# directory that is about to be removed).
+rootfs_unmount() {
+  local dir="$SANDBOX_DIR/$name" m
+  for m in rootfs ovl; do
+    if mountpoint -q "$dir/$m"; then umount "$dir/$m" 2>/dev/null || umount -l "$dir/$m" || true; fi
+  done
+  ! mountpoint -q "$dir/rootfs" && ! mountpoint -q "$dir/ovl"
+}
+
+# runsc's state, the root overlay and the bundle of this bot only: the exact
+# path, never a glob (foo must not match foobar). The dir is removed only
+# with nothing mounted below it, and never across a filesystem.
 sandbox_cleanup() {
+  local dir="$SANDBOX_DIR/$name"
   if [ -x "$RUNSC" ]; then runsc_cmd delete --force "bot-$name" >/dev/null 2>&1 || true; fi
-  rm -rf -- "${SANDBOX_DIR:?}/$name"
+  [ -e "$dir" ] || return 0
+  if rootfs_unmount; then
+    rm -rf --one-file-system -- "${SANDBOX_DIR:?}/$name"
+  else
+    echo "druzhok-ctl: $dir still has a mount: left in place" >&2
+  fi
 }
 
 # sandbox-pre step 3: hermes in a new sandbox is pid 1 again, and these name
@@ -961,16 +1014,15 @@ sandbox_pre() {
   is_gvisor || die "sandbox-pre: $name is not a gvisor bot"
   gvisor_prereqs
   sandbox_cleanup
+  [ ! -e "$SANDBOX_DIR/$name" ] || die "the last sandbox of $name is still mounted at $SANDBOX_DIR/$name"
   netns_addr
   remove_stale_state
   stage_dir
 }
 
 sandbox_run() {
-  local dir="$SANDBOX_DIR/$name" tree date image cg uid gid cwd
+  local dir="$SANDBOX_DIR/$name" tree cg uid gid cwd
   is_gvisor || die "sandbox-run: $name is not a gvisor bot"
-  date=$(bot_root)
-  image="$ROOTS_DIR/root-$date"
   install -d -m 0700 -o root -g root "$SANDBOX_DIR"
   # fd 9 has no close-on-exec: runsc inherits it, so the lock is held from
   # before the sandbox starts until runsc exits; exclusive, so no host
@@ -981,11 +1033,11 @@ sandbox_run() {
   cg=$(own_cgroup)
   [ -n "$cg" ] && [ "$cg" != / ] || die "sandbox-run: not in a unit's cgroup"
   read -r uid gid cwd < <(bot_identity)
-  rm -rf -- "${SANDBOX_DIR:?}/$name"
-  install -d -m 0700 -o root -g root "$dir"
-  # The bundle holds the bot's secrets: root's only.
+  rootfs_mount
+  # The bundle holds the bot's secrets: root's only (the dir is 0700).
+  rm -f -- "$dir/config.json"
   (umask 077; sandbox_mounts "$name" |
-    spec_json bundle "$user" "$uid" "$gid" "$cwd" "$image" "$NETNS_DIR/$name" "$cg" "$TENANTS/$name" "$tree" \
+    spec_json bundle "$user" "$uid" "$gid" "$cwd" "$dir/rootfs" "$NETNS_DIR/$name" "$cg" "$TENANTS/$name" "$tree" \
       > "$dir/config.json") || die "could not write the bundle of $name"
   exec "$RUNSC" "${RUNSC_GLOBAL[@]}" run --bundle "$dir" "bot-$name"
 }

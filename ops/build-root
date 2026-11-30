@@ -22,6 +22,7 @@ OPT=/data/opt
 BUILD_ROOT_DIR=/data/.bot-root-build
 SUITE=noble
 DRUZHOK_ENV=/etc/druzhok/druzhok.env
+MOUNTINFO=/proc/self/mountinfo
 # Only these, with their dependencies, on top of debootstrap's minbase. No
 # python3 (hermes and the shim use the hermes venv), no LibreOffice (the host's
 # converter), no build tools, nftables, systemd, sudo, curl or wget. tini is a
@@ -193,6 +194,8 @@ prune() {
     if [ "$img" = "$newest" ]; then echo "keep $img (newest)"; continue; fi
     if printf '%s\n' "$names" | grep -qx "$date"; then echo "keep $img (named by a bot)"; continue; fi
     case "$live" in *" $(stat -c %d:%i "$OPT/$img/") "*) echo "keep $img (a process runs on it)"; continue ;; esac
+    # A gvisor sandbox runs on an overlay whose lower layer is the image.
+    if grep -qF "lowerdir=$OPT/$img," "$MOUNTINFO" 2>/dev/null; then echo "keep $img (a sandbox's overlay is on it)"; continue; fi
     rm -rf --one-file-system -- "${OPT:?}/$img"
     echo "removed $img"
   done

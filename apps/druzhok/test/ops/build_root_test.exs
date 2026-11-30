@@ -68,6 +68,7 @@ defmodule Druzhok.Ops.BuildRootTest do
       |> String.replace("OPT=/data/opt", "OPT=#{dir}/opt")
       |> String.replace("BUILD_ROOT_DIR=/data/.bot-root-build", "BUILD_ROOT_DIR=#{dir}/build")
       |> String.replace("DRUZHOK_ENV=/etc/druzhok/druzhok.env", "DRUZHOK_ENV=#{dir}/druzhok.env")
+      |> String.replace("MOUNTINFO=/proc/self/mountinfo", "MOUNTINFO=#{dir}/mountinfo")
 
     File.write!(Path.join(dir, "druzhok.env"), "DATABASE_PATH=#{dir}/db\n")
     File.write!(Path.join(dir, "db"), "")
@@ -169,6 +170,22 @@ defmodule Druzhok.Ops.BuildRootTest do
       File.write!(Path.join(dir, "patched"), script)
       assert {out, 0, _} = build_root(dir, ["--prune"], script: Path.join(dir, "patched"))
       assert out =~ "keep root-20261101 (a process runs on it)"
+      assert out =~ "removed root-20261115"
+    end
+
+    # A gvisor bot's sandbox runs on an overlay with the image as its lower layer.
+    test "keeps an image a sandbox's overlay is on, which no row names", %{dir: dir} do
+      images(dir, ~w(20261101 20261110 20261115 20261201))
+
+      File.write!(
+        Path.join(dir, "mountinfo"),
+        "412 30 0:91 / /run/bot-sandbox/kot/rootfs rw,relatime - overlay overlay " <>
+          "rw,lowerdir=#{dir}/opt/root-20261101,upperdir=/run/bot-sandbox/kot/ovl/upper,workdir=/run/bot-sandbox/kot/ovl/work\n"
+      )
+
+      assert {out, 0, _} = build_root(dir, ["--prune"])
+      assert out =~ "keep root-20261101 (a sandbox's overlay is on it)"
+      assert out =~ "removed root-20261110"
       assert out =~ "removed root-20261115"
     end
 

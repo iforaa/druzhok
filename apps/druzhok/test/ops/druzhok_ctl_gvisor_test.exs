@@ -94,6 +94,7 @@ defmodule Druzhok.Ops.DruzhokCtlGvisorTest do
       |> String.replace(~s(DB_COPY_DESTS="/data/backup-stage/ /data/backups/ /data/.smoke-copy."), ~s(DB_COPY_DESTS="#{dir}/out/"))
       |> String.replace("HOST_LOCK_WAIT=60", "HOST_LOCK_WAIT=#{Keyword.get(opts, :wait, 2)}")
       |> String.replace("/proc/self/cgroup", "#{dir}/cgroup")
+      |> String.replace("rm -rf --one-file-system --", "rm -rf --")
       |> String.replace("env -i PATH=/usr/bin:/bin timeout", "env -i PATH=#{dir}/bin:/usr/bin:/bin timeout")
 
     stdin = Path.join(dir, "stdin")
@@ -113,6 +114,16 @@ defmodule Druzhok.Ops.DruzhokCtlGvisorTest do
     pgrep() { return 1; }
     userdel() { echo "userdel $*" >> #{calls}; }
     nft() { :; }
+    # Mounts are lines in `mounts`; `umount_busy` makes a plain umount fail,
+    # `umount_stuck` makes the lazy one fail too.
+    mount() { echo "mount $*" >> #{calls}; echo "${@: -1}" >> #{dir}/mounts; }
+    umount() {
+      echo "umount $*" >> #{calls}
+      if [ "$1" = -l ]; then [ ! -f #{dir}/umount_stuck ] || return 1; shift
+      else [ ! -f #{dir}/umount_busy ] || return 1; fi
+      grep -vxF "$1" #{dir}/mounts > #{dir}/mounts.new || true; mv #{dir}/mounts.new #{dir}/mounts
+    }
+    mountpoint() { [ "$1" = -q ] && shift; grep -qxF "$1" #{dir}/mounts 2>/dev/null; }
     timeout() { while [ $# -gt 0 ] && { [ "${1#-}" != "$1" ] || [ -z "${1//[0-9]/}" ]; }; do shift; done; "$@"; }
     stat() { case "$2" in %u) echo 0 ;; %h) echo 1 ;; *) command stat "$@" ;; esac; }
     flock() {
@@ -189,6 +200,7 @@ defmodule Druzhok.Ops.DruzhokCtlGvisorTest do
   ExecStopPost=+/usr/local/sbin/druzhok-ctl sandbox-post %i
   NotifyAccess=all
   KillMode=mixed
+  PrivateMounts=yes
   RootDirectory=
   TemporaryFileSystem=
   BindPaths=
@@ -312,7 +324,9 @@ defmodule Druzhok.Ops.DruzhokCtlGvisorTest do
       File.mkdir_p!(Path.join(dir, "run/bot-sandbox/kotx"))
       File.write!(Path.join(dir, "run/bot-sandbox/kot.lock"), "")
 
+      File.write!(Path.join(dir, "mounts"), "#{dir}/run/bot-sandbox/kot/rootfs\n")
       assert {_, 0, log} = gctl(dir, ~w(start kot), env: @native_env)
+      assert "umount #{dir}/run/bot-sandbox/kot/rootfs" in log
       refute File.exists?(Path.join(dropin_dir(dir), "zz-gvisor.conf"))
       assert File.exists?(Path.join(dropin_dir(dir), "root.conf"))
       refute File.exists?(Path.join(dir, "run/bot-sandbox/kot"))
@@ -329,8 +343,11 @@ defmodule Druzhok.Ops.DruzhokCtlGvisorTest do
 
       File.write!(Path.join(dir, "run/bot-sandbox/kot.lock"), "")
       File.write!(Path.join(dir, "bot-root/kot/hermes-tree"), "/data/opt/hermes-1\n")
+      File.write!(Path.join(dir, "mounts"), "#{dir}/run/bot-sandbox/kot/rootfs\n#{dir}/run/bot-sandbox/kot/ovl\n")
 
       assert {_, 0, log} = gctl(dir, ~w(destroy kot))
+      assert "umount #{dir}/run/bot-sandbox/kot/rootfs" in log
+      assert File.read!(Path.join(dir, "mounts")) == ""
       assert index_of(log, "systemctl stop hermes@kot.service") < index_of(log, "userdel bot-kot")
       refute File.exists?(dropin_dir(dir))
       for gone <- ~w(run/bot-sandbox/kot run/bot-sandbox/kot.lock sandbox-stage/kot bot-root/kot),
@@ -380,6 +397,12 @@ defmodule Druzhok.Ops.DruzhokCtlGvisorTest do
     end
   end
 
+  # What sandbox-pre leaves for sandbox-run: the bot's root overlay, mounted.
+  defp mounted_rootfs(dir) do
+    File.mkdir_p!(Path.join(dir, "run/bot-sandbox/kot/rootfs"))
+    File.write!(Path.join(dir, "mounts"), "#{dir}/run/bot-sandbox/kot/rootfs\n")
+  end
+
   describe "sandbox-run" do
     defp run_bundle(dir, opts \\ []) do
       image(dir)
@@ -408,9 +431,24 @@ defmodule Druzhok.Ops.DruzhokCtlGvisorTest do
       assert "runsc --root=/run/runsc --platform=systrap --network=sandbox --host-uds=open run --bundle #{dir}/run/bot-sandbox/kot bot-kot" in log
 
       assert "runsc holds fd 9" in log
+
+      # A fresh overlay over the image, upper and work on a capped tmpfs of its
+      # own, mounted by sandbox-run itself so runsc inherits it.
+      d = "#{dir}/run/bot-sandbox/kot"
+      tmpfs = index_of(log, "mount -t tmpfs -o size=64m,mode=0700,nosuid,nodev tmpfs #{d}/ovl")
+
+      ovl =
+        index_of(log, "mount -t overlay overlay -o lowerdir=#{dir}/opt/root-20261201,upperdir=#{d}/ovl/upper,workdir=#{d}/ovl/work #{d}/rootfs")
+
+      run = Enum.find_index(log, &(&1 =~ " run --bundle "))
+      assert tmpfs && ovl && tmpfs < ovl && ovl < run, inspect(log)
+      assert index_of(log, "flock -x -w 120 9") < tmpfs
+      assert File.stat!(d).mode |> Bitwise.band(0o777) == 0o700
+      assert File.stat!("#{d}/ovl/upper").mode |> Bitwise.band(0o777) == 0o755
       b = json(Path.join(dir, "bundle.json"))
 
-      assert b["root"] == %{"path" => "#{dir}/opt/root-20261201", "readonly" => true}
+      # The per-start overlay sandbox-pre mounted, never the image itself.
+      assert b["root"] == %{"path" => "#{dir}/run/bot-sandbox/kot/rootfs", "readonly" => false}
       assert b["hostname"] == "bot"
       assert b["process"]["args"] == ["/usr/bin/tini", "--", "/opt/hermes/.venv/bin/hermes", "gateway", "run"]
       assert b["process"]["user"] == %{"uid" => 990, "gid" => 990, "additionalGids" => []}
@@ -432,8 +470,8 @@ defmodule Druzhok.Ops.DruzhokCtlGvisorTest do
       assert b["annotations"]["dev.gvisor.spec.mount.tenant.share"] == "shared"
       assert b["annotations"]["dev.gvisor.spec.mount.tenant.type"] == "bind"
 
-      # Root's only: the bundle holds the bot's secrets.
-      assert File.stat!(Path.join(dir, "run/bot-sandbox/kot")).mode |> Bitwise.band(0o777) == 0o700
+      # Root's only: the bundle holds the bot's secrets (its dir is 0700).
+      assert File.stat!(Path.join(dir, "run/bot-sandbox/kot/config.json")).mode |> Bitwise.band(0o777) == 0o600
     end
 
     # runsc makes a missing target on the root (shared by every bot): every
@@ -491,6 +529,15 @@ defmodule Druzhok.Ops.DruzhokCtlGvisorTest do
       refute Enum.any?(log, &(&1 =~ " run --bundle"))
     end
 
+    test "an overlay already mounted there: sandbox-run refuses and never runs runsc", %{dir: dir} do
+      image(dir)
+      gctl(dir, ~w(start kot))
+      mounted_rootfs(dir)
+      assert {out, 1, log} = gctl(dir, ~w(sandbox-run kot))
+      assert out =~ "already mounted"
+      refute Enum.any?(log, &(&1 =~ " run --bundle"))
+    end
+
     test "a native bot has no sandbox-run", %{dir: dir} do
       assert {out, 1, _} = gctl(dir, ~w(sandbox-run kot), env: @native_env)
       assert out =~ "not a gvisor bot"
@@ -515,6 +562,32 @@ defmodule Druzhok.Ops.DruzhokCtlGvisorTest do
       assert Enum.map(job["ops"], & &1["path"]) == [["gateway.lock"], ["gateway.pid"], ["gateway_state.json"]]
       assert Enum.all?(job["ops"], &(&1["op"] == "delete"))
       assert File.dir?(Path.join(dir, "sandbox-stage/kot"))
+      # Each Exec line has its own mount namespace: sandbox-pre mounts nothing.
+      refute Enum.any?(log, &String.starts_with?(&1, "mount "))
+    end
+
+    test "pre: the last overlay comes off first; one that will not, refuses the start", %{dir: dir} do
+      image(dir)
+      File.touch!(Path.join(dir, "netns/kot"))
+      d = "#{dir}/run/bot-sandbox/kot"
+      File.mkdir_p!("#{d}/rootfs")
+      File.mkdir_p!("#{d}/ovl/upper/data/tenants/kot")
+      File.write!(Path.join(dir, "mounts"), "#{d}/rootfs\n#{d}/ovl\n")
+
+      assert {_, 0, log} = gctl(dir, ~w(sandbox-pre kot))
+      assert index_of(log, "umount #{d}/rootfs") < index_of(log, "umount #{d}/ovl")
+      refute File.exists?("#{d}/ovl/upper/data")
+
+      File.rm!(Path.join(dir, "calls"))
+      File.mkdir_p!("#{d}/rootfs")
+      File.write!(Path.join(dir, "mounts"), "#{d}/rootfs\n")
+      File.write!(Path.join(dir, "umount_busy"), "")
+      File.write!(Path.join(dir, "umount_stuck"), "")
+      assert {out, 1, log} = gctl(dir, ~w(sandbox-pre kot))
+      assert out =~ "still has a mount"
+      assert out =~ "still mounted"
+      refute Enum.any?(log, &String.starts_with?(&1, "mount "))
+      assert File.dir?("#{d}/rootfs")
     end
 
     test "pre: nothing to add when the netns has it all", %{dir: dir} do
@@ -538,12 +611,16 @@ defmodule Druzhok.Ops.DruzhokCtlGvisorTest do
       assert out =~ "not_regular"
     end
 
-    test "post: the container and only this bot's bundle go, the addresses come back", %{dir: dir} do
+    test "post: the container, the overlay and only this bot's bundle go, the addresses come back", %{dir: dir} do
       File.touch!(Path.join(dir, "netns/kot"))
-      File.mkdir_p!(Path.join(dir, "run/bot-sandbox/kot"))
+      d = "#{dir}/run/bot-sandbox/kot"
+      File.mkdir_p!("#{d}/rootfs")
       File.mkdir_p!(Path.join(dir, "run/bot-sandbox/kotx"))
+      File.write!(Path.join(dir, "mounts"), "#{d}/rootfs\n#{d}/ovl\n#{dir}/run/bot-sandbox/kotx/rootfs\n")
       assert {_, 0, log} = gctl(dir, ~w(sandbox-post kot))
-      assert Enum.any?(log, &String.ends_with?(&1, "delete --force bot-kot"))
+      delete = Enum.find_index(log, &String.ends_with?(&1, "delete --force bot-kot"))
+      assert delete < index_of(log, "umount #{d}/rootfs")
+      assert File.read!(Path.join(dir, "mounts")) == "#{dir}/run/bot-sandbox/kotx/rootfs\n"
       assert "ip -n kot addr add 10.78.0.5/32 dev eth0" in log
       refute File.exists?(Path.join(dir, "run/bot-sandbox/kot"))
       assert File.exists?(Path.join(dir, "run/bot-sandbox/kotx"))
@@ -551,6 +628,23 @@ defmodule Druzhok.Ops.DruzhokCtlGvisorTest do
 
     test "post never fails the stop, even without the netns", %{dir: dir} do
       assert {_, 0, _} = gctl(dir, ~w(sandbox-post kot))
+    end
+
+    test "post: a busy overlay is detached lazily; one that will not go leaves the dir alone", %{dir: dir} do
+      d = "#{dir}/run/bot-sandbox/kot"
+      File.mkdir_p!("#{d}/rootfs")
+      File.write!(Path.join(dir, "mounts"), "#{d}/rootfs\n")
+      File.write!(Path.join(dir, "umount_busy"), "")
+      assert {_, 0, log} = gctl(dir, ~w(sandbox-post kot))
+      assert "umount -l #{d}/rootfs" in log
+      refute File.exists?(d)
+
+      File.mkdir_p!("#{d}/rootfs")
+      File.write!(Path.join(dir, "mounts"), "#{d}/rootfs\n")
+      File.write!(Path.join(dir, "umount_stuck"), "")
+      assert {out, 0, _} = gctl(dir, ~w(sandbox-post kot))
+      assert out =~ "still has a mount"
+      assert File.dir?("#{d}/rootfs")
     end
   end
 
