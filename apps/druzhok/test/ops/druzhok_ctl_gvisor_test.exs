@@ -470,7 +470,7 @@ defmodule Druzhok.Ops.DruzhokCtlGvisorTest do
       assert b["annotations"]["dev.gvisor.spec.mount.tenant.share"] == "shared"
       assert b["annotations"]["dev.gvisor.spec.mount.tenant.type"] == "bind"
 
-      # Root's only: the bundle holds the bot's secrets (its dir is sandbox-pre's 0700).
+      # Root's only: the bundle holds the bot's secrets (its dir is 0700).
       assert File.stat!(Path.join(dir, "run/bot-sandbox/kot/config.json")).mode |> Bitwise.band(0o777) == 0o600
     end
 
