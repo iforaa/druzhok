@@ -101,7 +101,7 @@ Always use `/my-commit` for committing changes.
   A new host path hermes needs goes into the unit as a bind, never by dropping a hiding line.
 - **One Telegram poller per token.** Stop a bot on the old host before starting it elsewhere.
 - Hermes source is the fork `github.com/iforaa/druzhok-hermes` (local clone `hermes-agent/`, remote `origin`; nousresearch is remote `upstream`). Updates go through the `update-hermes` skill.
-- Tenants get hermes's *user* slash tier (`/start /new /stop /voice`, plus `/help /whoami`); the operator
+- Tenants get hermes's *user* slash tier (`/start /new /stop /voice /compress` — `/compact` is its alias — plus `/help /whoami`); the operator
   (Settings `operator_telegram_id` / `OPERATOR_TELEGRAM_ID`) is admin on every bot. Enforced via upstream
   `platforms.telegram.extra` keys written by `Runtime.Hermes.sync_config/2` on each start — no fork patch.
 - **Telegram delivery is per bot** (`instances.telegram_mode`): `polling` (hermes long-polls) or `webhook`

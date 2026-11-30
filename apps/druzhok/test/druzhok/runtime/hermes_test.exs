@@ -776,6 +776,7 @@ defmodule Druzhok.Runtime.HermesTest do
                      - new
                      - stop
                      - voice
+                     - compress
                    group_allow_admin_from:
                      - "4242"
                    group_user_allowed_commands:
@@ -838,6 +839,8 @@ defmodule Druzhok.Runtime.HermesTest do
 
       assert extra["allow_admin_from"] == ["4242"]
       assert extra["user_allowed_commands"] == Hermes.user_commands()
+      assert "compress" in extra["user_allowed_commands"]
+      refute "compress" in extra["group_user_allowed_commands"]
       assert extra["command_menu"]["max_commands"] == 2
 
       assert extra["dm_topics"] == [
