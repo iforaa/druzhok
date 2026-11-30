@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/bash
 # druzhok-ctl — the single privileged entry point Druzhok uses to manage
 # per-bot Linux users + systemd units. Invoked as root via sudo.
 #
@@ -62,6 +62,9 @@
 # alone decides whether they are on, and every quota command does nothing
 # when they are not.
 set -euo pipefail
+# A gvisor bot's unit runs this as root with the bot's env file in its
+# environment (the `+` helpers): never take a command from that PATH.
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 TENANTS=/data/tenants
 ENVDIR=/etc/druzhok
@@ -148,6 +151,11 @@ write_env() {
   cat > "$tmp"
   if grep -vqE '^[A-Z_][A-Z0-9_]*=".*"$' "$tmp"; then
     rm -f "$tmp"; die "env file must contain only KEY=\"value\" lines"
+  fi
+  # A gvisor bot's unit hands this file to root helpers (zz-gvisor.conf's `+`
+  # commands): nothing the loader, a shell or an interpreter acts on at startup.
+  if grep -qE '^(LD_[A-Z0-9_]*|BASH_[A-Z0-9_]*|BASHOPTS|SHELLOPTS|ENV|PS4|IFS|PATH|CDPATH|GLOBIGNORE|GLIBC_TUNABLES|GCONV_PATH|NLSPATH|LOCPATH|HOSTALIASES|LOCALDOMAIN|RES_OPTIONS|PYTHON[A-Z0-9_]*|PERL5[A-Z0-9_]*|NODE_OPTIONS|GODEBUG|GOTRACEBACK)=' "$tmp"; then
+    rm -f "$tmp"; die "env file sets a variable that changes how programs start: refused"
   fi
   chmod 0600 "$tmp"; chown root:root "$tmp"
   mv -f "$tmp" "$envf"

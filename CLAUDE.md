@@ -71,7 +71,8 @@ Always use `/my-commit` for committing changes.
   refuses `runtime=gvisor`, and a new `root_image` on a gvisor bot, unless root-check passes. `BOT_RUNTIME="gvisor"` in the env file makes
   `druzhok-ctl` write `zz-gvisor.conf` instead of `root.conf` (`+` ExecStartPre `sandbox-pre`, ExecStart `sandbox-run`, ExecStopPost
   `sandbox-post`, and a reset of every mount, namespace and filter setting of the base unit: systemd 255 applies mounts to `+` commands too);
-  a gvisor bot with `hermes-new.conf` is refused. `sandbox-run` takes `/run/bot-sandbox/<name>.lock` (fd 9, inherited by
+  a gvisor bot with `hermes-new.conf` is refused. Those root helpers get the bot's env file in their environment, so `druzhok-ctl create`
+  refuses any key a loader, shell or interpreter acts on at startup (`LD_*`, `BASH_*`, `PATH`, `PYTHON*`, …) and the script pins its own PATH. `sandbox-run` takes `/run/bot-sandbox/<name>.lock` (fd 9, inherited by
   runsc: held exclusively for the sandbox's life), writes `/run/bot-sandbox/<name>/config.json` (root 0700: secrets) from its own env (systemd's keys
   dropped, PATH = the tree's) with `tini -- <tree>/.venv/bin/hermes gateway run` as PID 1 (`<tree>` = `/var/lib/bot-root/<name>/hermes-tree`,
   update-hermes's, else `/opt/hermes`), hostname `bot`, the root read-only, tmpfs at `/data` `/run` `/var/backups` before the binds (runsc makes

@@ -263,6 +263,8 @@ defmodule Druzhok.Ops.DruzhokCtlTest do
   defp ctl(tenants, exists, args) do
     script =
       File.read!(@ctl)
+      # the PATH a root run pins; the stubs here are found on the test PATH
+      |> String.replace(~r/^export PATH=.*$/m, "")
       |> String.replace(~S<[ "$(id -u)" -eq 0 ] || die "must run as root">, "")
       |> String.replace("TENANTS=/data/tenants", "TENANTS=#{tenants}")
 
@@ -329,6 +331,8 @@ defmodule Druzhok.Ops.DruzhokCtlTest do
 
     script =
       File.read!(@ctl)
+      # the PATH a root run pins; the stubs here are found on the test PATH
+      |> String.replace(~r/^export PATH=.*$/m, "")
       |> String.replace(~S<[ "$(id -u)" -eq 0 ] || die "must run as root">, "")
       |> String.replace("TENANTS=/data/tenants", "TENANTS=#{dir}/tenants")
       |> String.replace("ENVDIR=/etc/druzhok", "ENVDIR=#{dir}/envs")
@@ -511,6 +515,8 @@ defmodule Druzhok.Ops.DruzhokCtlTest do
 
     script =
       File.read!(@ctl)
+      # the PATH a root run pins; the stubs here are found on the test PATH
+      |> String.replace(~r/^export PATH=.*$/m, "")
       |> String.replace(~S<[ "$(id -u)" -eq 0 ] || die "must run as root">, "")
       |> String.replace("TENANTS=/data/tenants", "TENANTS=#{dir}/tenants")
       |> String.replace("ENVDIR=/etc/druzhok", "ENVDIR=#{dir}/envs")

@@ -75,6 +75,8 @@ defmodule Druzhok.Ops.DruzhokCtlGvisorTest do
 
     script =
       File.read!(@ctl)
+      # the PATH a root run pins; the stubs here are found on the test PATH
+      |> String.replace(~r/^export PATH=.*$/m, "")
       |> String.replace(~S<[ "$(id -u)" -eq 0 ] || die "must run as root">, "")
       |> String.replace("TENANTS=/data/tenants", "TENANTS=#{dir}/tenants")
       |> String.replace("ENVDIR=/etc/druzhok", "ENVDIR=#{dir}/envs")
@@ -93,6 +95,9 @@ defmodule Druzhok.Ops.DruzhokCtlGvisorTest do
       |> String.replace("HOST_LOCK_WAIT=60", "HOST_LOCK_WAIT=#{Keyword.get(opts, :wait, 2)}")
       |> String.replace("/proc/self/cgroup", "#{dir}/cgroup")
       |> String.replace("env -i PATH=/usr/bin:/bin timeout", "env -i PATH=#{dir}/bin:/usr/bin:/bin timeout")
+
+    stdin = Path.join(dir, "stdin")
+    File.write!(stdin, Keyword.get(opts, :stdin, ""))
 
     stubs = """
     id() { echo 990; }
@@ -142,7 +147,7 @@ defmodule Druzhok.Ops.DruzhokCtlGvisorTest do
     """
 
     {out, code} =
-      System.cmd("bash", ["-c", stubs <> "{\n" <> script <> "\n} < /dev/null", "druzhok-ctl" | args],
+      System.cmd("bash", ["-c", stubs <> "{\n" <> script <> "\n} < #{stdin}", "druzhok-ctl" | args],
         stderr_to_stdout: true,
         env: [{"PATH", "#{dir}/bin:#{System.get_env("PATH")}"} | Keyword.get(opts, :env_vars, [])]
       )
@@ -707,6 +712,38 @@ defmodule Druzhok.Ops.DruzhokCtlGvisorTest do
         assert {out, 1, _} = gctl(dir, ["db-copy", "kot", src, Path.join(dir, "out/x.db")])
         assert out =~ "is not below"
       end
+    end
+  end
+
+  describe "the env file" do
+    # zz-gvisor.conf's `+` helpers run as root with this file in their environment.
+    test "create refuses a variable that changes how a program starts, and writes nothing", %{dir: dir} do
+      for bad <- ~w(BASH_ENV LD_PRELOAD PATH SHELLOPTS PS4 PYTHONSTARTUP GLIBC_TUNABLES ENV IFS) do
+        assert {out, 1, _} = gctl(dir, ~w(create kot), stdin: ~s(OPENAI_API_KEY="k"\n#{bad}="/tmp/x"\n))
+        assert out =~ "changes how programs start", bad
+      end
+
+      assert File.read!(Path.join(dir, "envs/kot.env")) == @gv_env
+      assert File.ls!(Path.join(dir, "envs")) == ["kot.env"]
+    end
+
+    test "every variable druzhok writes passes" do
+      env =
+        Druzhok.Runtime.Hermes.base_env(%{tenant_key: "k", timezone: "UTC"})
+        |> Map.merge(Druzhok.Runtime.Hermes.env_vars(%{name: "kot", workspace: "/data/tenants/kot/workspace", id: 5}))
+        |> Map.merge(%{"BOT_RUNTIME" => "gvisor", "BOT_ROOT" => "20261201", "BOT_NET_ADDR" => "10.78.0.5",
+                       "HERMES_ALLOW_WAL_ON_SANDBOX_FS" => "1"})
+
+      [_, pattern] = Regex.run(~r/grep -qE '\^\(([^']*)\)=' "\$tmp"/, File.read!(@ctl))
+      re = Regex.compile!("^(" <> pattern <> ")$")
+      assert Enum.filter(Map.keys(env), &Regex.match?(re, &1)) == []
+      assert Regex.match?(re, "BASH_ENV")
+    end
+
+    test "the script pins its own PATH and bash" do
+      script = File.read!(@ctl)
+      assert script =~ ~r/\A#!\/bin\/bash\n/
+      assert script =~ ~r/^export PATH=\/usr\/local\/sbin:\/usr\/local\/bin:\/usr\/sbin:\/usr\/bin:\/sbin:\/bin$/m
     end
   end
 
