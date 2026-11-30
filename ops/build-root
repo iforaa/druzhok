@@ -126,6 +126,8 @@ fix_up() {
   rm -rf "$d/var/lib/apt/lists/"* "$d/var/cache/apt/"* "$d/var/cache/debconf/"*-old \
     "$d/usr/share/doc/"* "$d/usr/share/man/"* "$d/usr/share/info/"* "$d/var/log/"* \
     "$d/root/".??* "$d/tmp/"* "$d/var/tmp/"*
+  # No systemd runs in the image: its unit links only trip smoke's /etc/systemd/system probe.
+  rm -rf "$d/etc/systemd"
 }
 
 # Run inside the build, while it still has /proc: the tools the bots use.
