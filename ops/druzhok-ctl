@@ -869,6 +869,7 @@ gvisor_conf() {
     "ExecStopPost=+/usr/local/sbin/druzhok-ctl sandbox-post %i" \
     "NotifyAccess=all" \
     "KillMode=mixed" \
+    "PrivateMounts=yes" \
     "RootDirectory=" \
     "TemporaryFileSystem=" \
     "BindPaths=" \
@@ -940,15 +941,21 @@ remove_gvisor_dropin() {
 # order, and the image is shared by every bot. So each start gets its own
 # overlay: the image as the lower layer, upper and work on a small tmpfs of
 # its own (what runsc or the bot adds there is capped and goes with the stop),
-# at $SANDBOX_DIR/<name>/rootfs. Mounted by sandbox-pre, unmounted by
-# sandbox_cleanup before anything is removed.
+# at $SANDBOX_DIR/<name>/rootfs. Mounted by sandbox-run itself, right before it
+# execs runsc: each Exec line of the unit has a mount namespace of its own
+# (NetworkNamespacePath= implies it on systemd 255, and zz-gvisor.conf says
+# PrivateMounts=yes), so a mount made by sandbox-pre would be gone, and this
+# one goes with the sandbox's last process. sandbox_cleanup still unmounts
+# whatever it can see before it removes anything.
 ROOTFS_TMPFS_SIZE=64m
 rootfs_mount() {
   local dir="$SANDBOX_DIR/$name" image
   image="$ROOTS_DIR/root-$(bot_root)"
   install -d -m 0700 -o root -g root "$SANDBOX_DIR"
   install -d -m 0700 -o root -g root "$dir"
-  mkdir -m 0700 "$dir/ovl" "$dir/rootfs"
+  if mountpoint -q "$dir/rootfs" || mountpoint -q "$dir/ovl"; then die "a root overlay is already mounted at $dir"; fi
+  local d
+  for d in ovl rootfs; do [ -d "$dir/$d" ] || mkdir -m 0700 "$dir/$d"; done
   mount -t tmpfs -o "size=$ROOTFS_TMPFS_SIZE,mode=0700,nosuid,nodev" tmpfs "$dir/ovl" ||
     die "could not mount the overlay's tmpfs for $name"
   # upper's own mode is the merged root's: the image's 0755.
@@ -1011,13 +1018,12 @@ sandbox_pre() {
   netns_addr
   remove_stale_state
   stage_dir
-  rootfs_mount
 }
 
 sandbox_run() {
   local dir="$SANDBOX_DIR/$name" tree cg uid gid cwd
   is_gvisor || die "sandbox-run: $name is not a gvisor bot"
-  mountpoint -q "$dir/rootfs" || die "sandbox-run: no root overlay at $dir/rootfs (sandbox-pre mounts it)"
+  install -d -m 0700 -o root -g root "$SANDBOX_DIR"
   # fd 9 has no close-on-exec: runsc inherits it, so the lock is held from
   # before the sandbox starts until runsc exits; exclusive, so no host
   # operation (shared) is under way while it runs.
@@ -1027,7 +1033,8 @@ sandbox_run() {
   cg=$(own_cgroup)
   [ -n "$cg" ] && [ "$cg" != / ] || die "sandbox-run: not in a unit's cgroup"
   read -r uid gid cwd < <(bot_identity)
-  # The bundle holds the bot's secrets: root's only (the dir is 0700, sandbox-pre's).
+  rootfs_mount
+  # The bundle holds the bot's secrets: root's only (the dir is 0700).
   rm -f -- "$dir/config.json"
   (umask 077; sandbox_mounts "$name" |
     spec_json bundle "$user" "$uid" "$gid" "$cwd" "$dir/rootfs" "$NETNS_DIR/$name" "$cg" "$TENANTS/$name" "$tree" \

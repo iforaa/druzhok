@@ -200,6 +200,7 @@ defmodule Druzhok.Ops.DruzhokCtlGvisorTest do
   ExecStopPost=+/usr/local/sbin/druzhok-ctl sandbox-post %i
   NotifyAccess=all
   KillMode=mixed
+  PrivateMounts=yes
   RootDirectory=
   TemporaryFileSystem=
   BindPaths=
@@ -419,7 +420,6 @@ defmodule Druzhok.Ops.DruzhokCtlGvisorTest do
         {"JOURNAL_STREAM", "8:1"}
       ]
 
-      mounted_rootfs(dir)
       {out, code, log} = gctl(dir, ~w(sandbox-run kot), Keyword.put(opts, :env_vars, env_vars))
       {out, code, log}
     end
@@ -431,6 +431,20 @@ defmodule Druzhok.Ops.DruzhokCtlGvisorTest do
       assert "runsc --root=/run/runsc --platform=systrap --network=sandbox --host-uds=open run --bundle #{dir}/run/bot-sandbox/kot bot-kot" in log
 
       assert "runsc holds fd 9" in log
+
+      # A fresh overlay over the image, upper and work on a capped tmpfs of its
+      # own, mounted by sandbox-run itself so runsc inherits it.
+      d = "#{dir}/run/bot-sandbox/kot"
+      tmpfs = index_of(log, "mount -t tmpfs -o size=64m,mode=0700,nosuid,nodev tmpfs #{d}/ovl")
+
+      ovl =
+        index_of(log, "mount -t overlay overlay -o lowerdir=#{dir}/opt/root-20261201,upperdir=#{d}/ovl/upper,workdir=#{d}/ovl/work #{d}/rootfs")
+
+      run = Enum.find_index(log, &(&1 =~ " run --bundle "))
+      assert tmpfs && ovl && tmpfs < ovl && ovl < run, inspect(log)
+      assert index_of(log, "flock -x -w 120 9") < tmpfs
+      assert File.stat!(d).mode |> Bitwise.band(0o777) == 0o700
+      assert File.stat!("#{d}/ovl/upper").mode |> Bitwise.band(0o777) == 0o755
       b = json(Path.join(dir, "bundle.json"))
 
       # The per-start overlay sandbox-pre mounted, never the image itself.
@@ -497,7 +511,6 @@ defmodule Druzhok.Ops.DruzhokCtlGvisorTest do
       # The tree must be under /data/opt: the test's own dir fails that, so a
       # well-formed name is checked through its message.
       File.write!(Path.join(dir, "bot-root/kot/hermes-tree"), "/data/opt/hermes-0.23.1-7\n")
-      mounted_rootfs(dir)
       assert {out, 1, _} = gctl(dir, ~w(sandbox-run kot))
       assert out =~ "no hermes in /data/opt/hermes-0.23.1-7"
 
@@ -510,18 +523,18 @@ defmodule Druzhok.Ops.DruzhokCtlGvisorTest do
     test "a host operation holding the lock: the start fails after the wait", %{dir: dir} do
       image(dir)
       gctl(dir, ~w(start kot))
-      mounted_rootfs(dir)
       File.write!(Path.join(dir, "lock_busy"), "")
       assert {out, 1, log} = gctl(dir, ~w(sandbox-run kot))
       assert out =~ "still works on kot's files"
       refute Enum.any?(log, &(&1 =~ " run --bundle"))
     end
 
-    test "no root overlay mounted: sandbox-run refuses and never runs runsc", %{dir: dir} do
+    test "an overlay already mounted there: sandbox-run refuses and never runs runsc", %{dir: dir} do
       image(dir)
       gctl(dir, ~w(start kot))
+      mounted_rootfs(dir)
       assert {out, 1, log} = gctl(dir, ~w(sandbox-run kot))
-      assert out =~ "no root overlay"
+      assert out =~ "already mounted"
       refute Enum.any?(log, &(&1 =~ " run --bundle"))
     end
 
@@ -549,17 +562,8 @@ defmodule Druzhok.Ops.DruzhokCtlGvisorTest do
       assert Enum.map(job["ops"], & &1["path"]) == [["gateway.lock"], ["gateway.pid"], ["gateway_state.json"]]
       assert Enum.all?(job["ops"], &(&1["op"] == "delete"))
       assert File.dir?(Path.join(dir, "sandbox-stage/kot"))
-
-      # A fresh overlay over the image, upper and work on a capped tmpfs of its own.
-      d = "#{dir}/run/bot-sandbox/kot"
-      tmpfs = index_of(log, "mount -t tmpfs -o size=64m,mode=0700,nosuid,nodev tmpfs #{d}/ovl")
-
-      ovl =
-        index_of(log, "mount -t overlay overlay -o lowerdir=#{dir}/opt/root-20261201,upperdir=#{d}/ovl/upper,workdir=#{d}/ovl/work #{d}/rootfs")
-
-      assert tmpfs && ovl && tmpfs < ovl, inspect(log)
-      assert File.stat!(d).mode |> Bitwise.band(0o777) == 0o700
-      assert File.stat!("#{d}/ovl/upper").mode |> Bitwise.band(0o777) == 0o755
+      # Each Exec line has its own mount namespace: sandbox-pre mounts nothing.
+      refute Enum.any?(log, &String.starts_with?(&1, "mount "))
     end
 
     test "pre: the last overlay comes off first; one that will not, refuses the start", %{dir: dir} do
@@ -575,6 +579,8 @@ defmodule Druzhok.Ops.DruzhokCtlGvisorTest do
       refute File.exists?("#{d}/ovl/upper/data")
 
       File.rm!(Path.join(dir, "calls"))
+      File.mkdir_p!("#{d}/rootfs")
+      File.write!(Path.join(dir, "mounts"), "#{d}/rootfs\n")
       File.write!(Path.join(dir, "umount_busy"), "")
       File.write!(Path.join(dir, "umount_stuck"), "")
       assert {out, 1, log} = gctl(dir, ~w(sandbox-pre kot))

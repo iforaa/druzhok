@@ -327,9 +327,11 @@ true'
   if gvisor && [ "$asleep" != 1 ]; then
     # The sandbox's root is the bundle's (sandbox-run), and hermes's environment the bundle's too.
     bundle=/run/bot-sandbox/$name/config.json
-    # Its own per-start overlay (druzhok-ctl rootfs_mount), whose lower layer is the image.
+    # Its own per-start overlay (druzhok-ctl rootfs_mount), whose lower layer is the
+    # image, in runsc's mount namespace (each Exec line of the unit has its own).
     [ "$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["root"]["path"])' "$bundle")" = "/run/bot-sandbox/$name/rootfs" ] &&
-      findmnt -n -o FSTYPE,OPTIONS "/run/bot-sandbox/$name/rootfs" | grep -q "^overlay .*lowerdir=/data/opt/root-$botroot," ||
+      findmnt -N "$(systemctl show -p MainPID --value "hermes@$name.service")" -n -o FSTYPE,OPTIONS "/run/bot-sandbox/$name/rootfs" |
+        grep -q "^overlay .*lowerdir=/data/opt/root-$botroot," ||
       { echo "the sandbox does not run on root-$botroot: restart it"; exit 1; }
     envhits=$(python3 -I -c 'import json, sys; print("\n".join(json.load(open(sys.argv[1]))["process"]["env"]))' "$bundle" | sed "s/$name//g" | grep -i druzhok || true)
     [ -z "$envhits" ] || { echo "hermes's environment names druzhok: $(echo "$envhits" | cut -d= -f1 | tr '\n' ' ')"; exit 1; }

@@ -76,8 +76,8 @@ Always use `/my-commit` for committing changes.
   runsc: held exclusively for the sandbox's life), writes `/run/bot-sandbox/<name>/config.json` (root 0700: secrets) from its own env (systemd's keys
   dropped, PATH = the tree's) with `tini -- <tree>/.venv/bin/hermes gateway run` as PID 1 (`<tree>` = `/var/lib/bot-root/<name>/hermes-tree`,
   update-hermes's, else `/opt/hermes`), hostname `bot`, tmpfs at `/data` `/run` `/var/backups` before the binds. runsc makes every missing
-  mount target on the root's host dir before the sandbox starts, so the root is never the shared image: `sandbox-pre` mounts a per-start
-  overlay at `/run/bot-sandbox/<name>/rootfs` (lower = the image, upper and work on a 64m tmpfs `/run/bot-sandbox/<name>/ovl`), the
+  mount target on the root's host dir before the sandbox starts, so the root is never the shared image: `sandbox-run` mounts a per-start
+  overlay (in its own mount namespace: each Exec line has one, `PrivateMounts=yes`, so it ends with the sandbox) at `/run/bot-sandbox/<name>/rootfs` (lower = the image, upper and work on a 64m tmpfs `/run/bot-sandbox/<name>/ovl`), the
   bundle's root is that (writable), and every cleanup unmounts both before it removes the dir (never across a mount; `build-root --prune`
   keeps an image an overlay is on), only the notify socket file, and `linux.cgroupsPath` = the unit's own cgroup: runsc finds it made,
   keeps everything in it (MemoryMax bounds sentry, gofer and bot) and reports its `memory.max` as the bot's MemTotal. runsc strips the netns's
