@@ -7,7 +7,8 @@
 #   start|stop|restart|destroy <name>
 #   status <name>      → active|activating|restarting|stopping|inactive|failed|unknown
 #   stats <name>       → <mem_bytes>|<cpu_usec>
-#   procs <name>       → number of processes in the unit's cgroup (0 when stopped)
+#   procs <name>       → number of processes in the unit's cgroup (0 when stopped); a
+#                        running sandbox's from `runsc ps`, tini not counted
 #   logs <name> <n>
 #   exec <name> <cmd> [args…]                run as the bot user (stdin is passed on)
 #   purge <name>                             remove a destroyed bot's tenant dir
@@ -50,9 +51,11 @@
 # A bot whose env file also has BOT_RUNTIME="gvisor" runs in its own gVisor
 # sandbox (gVisor phase 3) on that root: the drop-in zz-gvisor.conf (instead of
 # root.conf) makes the unit run runsc through sandbox-run, which writes the OCI
-# bundle from its own environment. Its files are reached from the host only
-# under the host-access lock (host_access): natively while no sandbox runs,
-# through `runsc exec` while one does.
+# bundle from its own environment. Host jobs that open its files as programs
+# (exec, db-copy: SQLite above all) take the host-access lock (host_access) and
+# run natively while no sandbox runs, through `runsc exec` while one does;
+# tenant-fs reads and writes plain files from the host as before (the tenant
+# mount is shared), and must never open a SQLite file.
 #
 # Disk limits are ext4 user quotas on the filesystem that holds $TENANTS
 # (docs/superpowers/specs/2026-11-21-bot-disk-limit-design.md); `quotas_on`
@@ -89,7 +92,7 @@ ROOT_STATE=/var/lib/bot-root
 SOFFICE_SHIM=/usr/local/bin/soffice
 BOT_TOOLS=/usr/local/lib/bot-tools
 BOT_RESOLV=/usr/local/share/bot-net/resolv.conf
-# gVisor (phase 3): the pinned runsc (ops/bootstrap.sh), its container state,
+# gVisor (phase 3): the pinned runsc (ops/install-runsc), its container state,
 # each sandbox's bundle and lock, each bot's stage dir for database copies
 # (outside /data/backup-stage, which every backup run wipes), the root helpers
 # that work as the bot, and the python that writes the bundle's JSON.
@@ -100,6 +103,9 @@ SANDBOX_STAGE=/data/sandbox-stage
 TENANT_FS=/usr/local/lib/druzhok/tenant-fs
 SQLITE_COPY=/usr/local/lib/druzhok/sqlite-copy
 PYTHON=/usr/bin/python3
+# Where db-copy may put a copy: druzhok-backup's stage, update-hermes's
+# snapshots, smoke's scratch dirs. Nothing else, though root runs it.
+DB_COPY_DESTS="/data/backup-stage/ /data/backups/ /data/.smoke-copy."
 # How long sandbox-run waits for the host-access lock, and a host operation
 # for a sandbox to be running or gone (spec "Host access lock").
 SANDBOX_LOCK_WAIT=120
@@ -617,7 +623,7 @@ sandbox_state() {
 root_check() {
   local date=$1 image kind _src dst _opts under p
   [[ "$date" =~ ^[0-9]{8}$ ]] || die "not a date (YYYYMMDD): $date"
-  [ -x "$RUNSC" ] || die "runsc is not installed at $RUNSC (ops/bootstrap.sh)"
+  [ -x "$RUNSC" ] || die "runsc is not installed at $RUNSC (sudo ops/install-runsc)"
   image="$ROOTS_DIR/root-$date"
   if [ -L "$image" ] || [ ! -d "$image" ]; then die "no root image $image (ops/build-root)"; fi
   if [ -L "$image/usr/bin/tini" ] || [ ! -f "$image/usr/bin/tini" ] || [ ! -x "$image/usr/bin/tini" ]; then
@@ -776,26 +782,26 @@ netns_addr() {
   grep -q "^default via $GATEWAY dev eth0" <<<"$out" || ip -n "$name" route add default via "$GATEWAY" dev eth0
 }
 
-# The host-access lock: $SANDBOX_DIR/<name>.lock, held by runsc for its
-# sandbox's whole life (sandbox-run takes it before runsc starts, and runsc
-# inherits it), and by a host operation on the bot's files for the
-# operation's. Sets HOST_MODE: native when this process holds the lock on fd 8
-# (no sandbox runs, and none can start until it ends: do the work as before),
-# sandbox when one runs (go through `runsc exec`). Fails after HOST_LOCK_WAIT
-# seconds of neither. Used for gvisor bots, and for any bot that had a sandbox
-# since boot (its lock file is there): a switch back to native is safe either way.
+# The host-access lock: $SANDBOX_DIR/<name>.lock, held exclusively by runsc
+# for its sandbox's whole life (sandbox-run takes it before runsc starts, and
+# runsc inherits it), and shared by every host operation on the bot's files for
+# the operation's (they never wait for each other; a sandbox waits for all of
+# them). Sets HOST_MODE: native when this process holds it on fd 8 (no sandbox
+# runs, and none can start until it ends: do the work as before), sandbox when
+# one runs (go through `runsc exec`). Fails after HOST_LOCK_WAIT seconds of
+# neither. Every bot, native ones too: a native bot's next start may be its
+# first in a sandbox (a wake after `runtime=gvisor` was saved).
 host_access() {
   local deadline
   HOST_MODE=native
-  if ! is_gvisor && [ ! -e "$SANDBOX_DIR/$name.lock" ]; then return 0; fi
   install -d -m 0700 -o root -g root "$SANDBOX_DIR"
   exec 8>>"$SANDBOX_DIR/$name.lock"
   deadline=$(( SECONDS + HOST_LOCK_WAIT ))
-  if flock -n 8; then host_access_held; return 0; fi
+  if flock -s -n 8; then host_access_held; return 0; fi
   while :; do
     if [ "$(sandbox_state)" = running ]; then exec 8>&-; HOST_MODE=sandbox; return 0; fi
     [ "$SECONDS" -lt "$deadline" ] || { exec 8>&-; return 1; }
-    if flock -w 1 8; then host_access_held; return 0; fi
+    if flock -s -w 1 8; then host_access_held; return 0; fi
   done
 }
 
@@ -835,9 +841,15 @@ sandbox_procs() {
 # after every other drop-in, update-hermes's hermes-new.conf included (which a
 # gvisor bot refuses: its tree is $ROOT_STATE/<name>/hermes-tree). `+` runs
 # the three helpers as root on the host's mount view, outside the base unit's
-# sandbox: runsc is the sandbox. Written instead of root.conf; a bot that
-# leaves gvisor while its unit runs keeps it until the unit stopped, so the
-# stop still runs sandbox-post.
+# sandbox: runsc is the sandbox. `+` drops the privilege settings, but systemd
+# 255 still applies the unit's mounts (TemporaryFileSystem=, Bind*Paths=,
+# RootDirectory= of a root.conf left by a hand-run create...) to a `+`
+# command, and those hide /usr/local/sbin, /run and /var from the helpers: so
+# every mount, namespace and filter setting of the base unit is reset here
+# (druzhok_ctl_gvisor_test.exs checks it against hermes@.service). Nothing in
+# this unit runs natively. Written instead of root.conf; a bot that leaves
+# gvisor while its unit runs keeps it until the unit stopped, so the stop
+# still runs sandbox-post.
 gvisor_conf() {
   printf '%s\n' "[Service]" \
     "ExecStartPre=+/usr/local/sbin/druzhok-ctl sandbox-pre %i" \
@@ -845,7 +857,31 @@ gvisor_conf() {
     "ExecStart=+/usr/local/sbin/druzhok-ctl sandbox-run %i" \
     "ExecStopPost=+/usr/local/sbin/druzhok-ctl sandbox-post %i" \
     "NotifyAccess=all" \
-    "KillMode=mixed"
+    "KillMode=mixed" \
+    "RootDirectory=" \
+    "TemporaryFileSystem=" \
+    "BindPaths=" \
+    "BindReadOnlyPaths=" \
+    "InaccessiblePaths=" \
+    "ReadWritePaths=" \
+    "ProtectSystem=no" \
+    "ProtectHome=no" \
+    "PrivateTmp=no" \
+    "PrivateDevices=no" \
+    "ProtectKernelTunables=no" \
+    "ProtectKernelModules=no" \
+    "ProtectClock=no" \
+    "ProtectHostname=no" \
+    "ProtectControlGroups=no" \
+    "ProtectProc=default" \
+    "PrivateIPC=no" \
+    "NoNewPrivileges=no" \
+    "RestrictSUIDSGID=no" \
+    "RestrictRealtime=no" \
+    "RestrictNamespaces=no" \
+    "LockPersonality=no" \
+    "SystemCallFilter=" \
+    "RestrictAddressFamilies="
 }
 
 gvisor_prereqs() {
@@ -929,9 +965,10 @@ sandbox_run() {
   image="$ROOTS_DIR/root-$date"
   install -d -m 0700 -o root -g root "$SANDBOX_DIR"
   # fd 9 has no close-on-exec: runsc inherits it, so the lock is held from
-  # before the sandbox starts until runsc exits.
+  # before the sandbox starts until runsc exits; exclusive, so no host
+  # operation (shared) is under way while it runs.
   exec 9>>"$SANDBOX_DIR/$name.lock"
-  flock -w "$SANDBOX_LOCK_WAIT" 9 || die "the host still works on $name's files after ${SANDBOX_LOCK_WAIT} s"
+  flock -x -w "$SANDBOX_LOCK_WAIT" 9 || die "the host still works on $name's files after ${SANDBOX_LOCK_WAIT} s"
   tree=$(hermes_tree)
   cg=$(own_cgroup)
   [ -n "$cg" ] && [ "$cg" != / ] || die "sandbox-run: not in a unit's cgroup"
@@ -963,8 +1000,12 @@ sandbox_post() {
 db_copy() {
   local src=$1 dest=$2 stage tmp uid gid _cwd tree rc=0
   [[ "$src" == "$root"/* ]] && [[ "$src" != *"/../"* ]] && [[ "$src" != *"/./"* ]] || die "db-copy: $src is not below $root"
-  [[ "$dest" == /* ]] && [ -d "$(dirname "$dest")" ] && [ ! -L "$(dirname "$dest")" ] &&
+  local ok="" p
+  for p in $DB_COPY_DESTS; do [[ "$dest" == "$p"* ]] && ok=1; done
+  [ -n "$ok" ] && [[ "$dest" != *"/../"* ]] && [[ "$dest" != *"/./"* ]] || die "db-copy: $dest is not a backup destination"
+  [ -d "$(dirname "$dest")" ] && [ ! -L "$(dirname "$dest")" ] &&
     [ "$(stat -c %u "$(dirname "$dest")")" = 0 ] || die "db-copy: $dest is not in a directory root owns"
+  if [ -L "$dest" ] || { [ -e "$dest" ] && [ ! -f "$dest" ]; }; then die "db-copy: $dest is there and not a plain file"; fi
   host_access || die "db-copy: $name is busy (no sandbox running and the lock not free for ${HOST_LOCK_WAIT} s)"
   stage_dir
   stage="$SANDBOX_STAGE/$name"
@@ -972,8 +1013,9 @@ db_copy() {
   find "$stage" -mindepth 1 -maxdepth 1 -name 'copy-*' -mmin +10 -delete 2>/dev/null || true
   tmp="copy-$$-$RANDOM.db"
   read -r uid gid _cwd < <(bot_identity)
+  # Gone, or a link: nothing to copy, whichever side runs it (lstat only).
+  if [ ! -f "$src" ] || [ -L "$src" ]; then exec 8>&-; return 0; fi
   if [ "$HOST_MODE" = native ]; then
-    if [ ! -f "$src" ] || [ -L "$src" ]; then return 0; fi
     env -i PATH=/usr/bin:/bin timeout -k 5 60 "$SQLITE_COPY" "$uid" "$gid" "$src" "$stage/$tmp" || rc=$?
   else
     tree=$(hermes_tree)
@@ -982,7 +1024,7 @@ db_copy() {
   fi
   exec 8>&-
   if [ "$rc" -ne 0 ]; then rm -f -- "$stage/$tmp"; die "db-copy: could not copy $src"; fi
-  rm -rf -- "$dest"
+  rm -f -- "$dest"
   mv -f -- "$stage/$tmp" "$dest"
   if [ -L "$dest" ] || [ ! -f "$dest" ] || [ "$(stat -c %h "$dest")" != 1 ]; then
     rm -rf -- "$dest"
@@ -1144,7 +1186,7 @@ case "$cmd" in
   exec)
     user_exists || die "no such bot: $name"
     [ $# -ge 1 ] || die "exec needs a command"
-    # A gvisor bot: inside its sandbox while one runs, else as below with the
+    # Inside the bot's sandbox while one runs, else as below with the
     # host-access lock held (fd 8, inherited by systemd-run) so none starts.
     host_access || die "$name is busy: its sandbox neither runs nor is gone after ${HOST_LOCK_WAIT} s"
     if [ "$HOST_MODE" = sandbox ]; then

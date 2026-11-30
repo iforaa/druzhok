@@ -522,6 +522,8 @@ defmodule Druzhok.Ops.DruzhokCtlTest do
       |> String.replace("NETNS_DIR=/run/netns", "NETNS_DIR=#{dir}/netns")
       |> String.replace("ROOTS_DIR=/data/opt", "ROOTS_DIR=#{dir}/opt")
       |> String.replace("ROOT_STATE=/var/lib/bot-root", "ROOT_STATE=#{dir}/bot-root")
+      |> String.replace("SANDBOX_DIR=/run/bot-sandbox", "SANDBOX_DIR=#{dir}/run/bot-sandbox")
+      |> String.replace("SANDBOX_STAGE=/data/sandbox-stage", "SANDBOX_STAGE=#{dir}/sandbox-stage")
 
     uids = Keyword.get(opts, :live_uids, "990, 991, 992")
     pairs = Keyword.get(opts, :live_pairs, "990 . 20005")
@@ -534,6 +536,7 @@ defmodule Druzhok.Ops.DruzhokCtlTest do
     install() { mkdir -p "${@: -1}"; }
     pkill() { echo "pkill $*" >> #{calls}; }
     pgrep() { return 1; }
+    flock() { :; }
     userdel() { echo "userdel $*" >> #{calls}; }
     sysctl() { echo "sysctl $*" >> #{calls}; }
     systemctl() {

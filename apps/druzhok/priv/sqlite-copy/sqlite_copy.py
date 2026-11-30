@@ -1,8 +1,9 @@
 #!/usr/bin/python3 -I
-"""sqlite-copy: a consistent copy of one SQLite file, made as the file's owner.
+"""sqlite-copy: a consistent copy of one SQLite file, made as its owner (the bot).
 
-Installed root-owned twice: in the host's helper dir, run by the nightly
-backup as root with an empty environment, and in bot-tools, run as the bot
+Installed root-owned twice: in the host's helper dir, run as root with an
+empty environment (by the host's db-copy command for the backup and the hermes
+update's snapshot, and directly for a dir that is no bot's), and in bot-tools, run as the bot
 itself inside its sandbox with the hermes venv's python (gVisor bots, whose
 files the host must not open while the sandbox runs):
 

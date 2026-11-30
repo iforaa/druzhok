@@ -2,7 +2,8 @@
 # Off-site backups with restic to Beget S3 (bucket 71e89eb48ab5-druzhok-backups).
 #
 #   druzhok-backup nightly        bots' data, druzhok's db, /etc/druzhok, Caddy config
-#   druzhok-backup db             druzhok's db only (hourly)
+#   druzhok-backup db             druzhok's db only (hourly); the whole nightly again
+#                                 while the last nightly missed a database
 #   druzhok-backup set-keys       asks for the S3 access and secret key, saves them
 #   druzhok-backup restore-bot <bot> <dir> [snapshot]
 #                                 puts a bot's files, its databases in place, in <dir>
@@ -24,7 +25,7 @@
 # A bot's own databases go through `druzhok-ctl db-copy`, which takes the
 # bot's host-access lock: for a gvisor bot whose sandbox runs, the same helper
 # runs inside the sandbox (SQLite locks do not reach across its boundary), for
-# any other the copy is made as above. A copy that could not be made fails the
+# any other the same helper runs as the bot's uid. A copy that could not be made fails the
 # run, and the next hourly run does the nightly one again.
 #
 # A successful nightly run touches /var/lib/druzhok-backup/last-ok, which
@@ -100,11 +101,17 @@ fresh_stage() {
   install -d -m 0711 "$STAGE/.w"
 }
 
-# One of a bot's databases, through druzhok-ctl (its lock, its sandbox).
+# One of a bot's databases, through druzhok-ctl (its lock, its sandbox). A dir
+# under $TENANTS that is no bot's (a deleted bot's kept data, a dir set aside
+# by hand) has no sandbox and no lock: copied as its file's owner, as always.
 stage_bot_db() {
   local src=$1 rel=${1#"$TENANTS"/} bot dest
   bot=${rel%%/*}
   dest=$STAGE/tenants/$rel
+  if ! [[ "$bot" =~ ^[a-z0-9][a-z0-9_-]{0,30}$ ]] || [ "$bot" = druzhok ] || ! id -u "bot-$bot" >/dev/null 2>&1; then
+    stage_db "$src" "tenants/$rel"
+    return 0
+  fi
   install -d -m 0700 "$(dirname "$dest")"
   if ! env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin "$CTL" db-copy "$bot" "$src" "$dest"; then
     echo "druzhok-backup: could not copy $src" >&2

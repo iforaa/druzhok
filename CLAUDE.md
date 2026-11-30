@@ -70,15 +70,16 @@ Always use `/my-commit` for committing changes.
   state `/run/runsc`. Needs `root_image` (an image with `tini`, `sudo druzhok-ctl root-check <date>`) and `net_isolated`: `ops/druzhok set`
   refuses `runtime=gvisor`, and a new `root_image` on a gvisor bot, unless root-check passes. `BOT_RUNTIME="gvisor"` in the env file makes
   `druzhok-ctl` write `zz-gvisor.conf` instead of `root.conf` (`+` ExecStartPre `sandbox-pre`, ExecStart `sandbox-run`, ExecStopPost
-  `sandbox-post`); a gvisor bot with `hermes-new.conf` is refused. `sandbox-run` takes `/run/bot-sandbox/<name>.lock` (fd 9, inherited by
-  runsc: held for the sandbox's life), writes `/run/bot-sandbox/<name>/config.json` (root 0700: secrets) from its own env (systemd's keys
+  `sandbox-post`, and a reset of every mount, namespace and filter setting of the base unit: systemd 255 applies mounts to `+` commands too);
+  a gvisor bot with `hermes-new.conf` is refused. `sandbox-run` takes `/run/bot-sandbox/<name>.lock` (fd 9, inherited by
+  runsc: held exclusively for the sandbox's life), writes `/run/bot-sandbox/<name>/config.json` (root 0700: secrets) from its own env (systemd's keys
   dropped, PATH = the tree's) with `tini -- <tree>/.venv/bin/hermes gateway run` as PID 1 (`<tree>` = `/var/lib/bot-root/<name>/hermes-tree`,
   update-hermes's, else `/opt/hermes`), hostname `bot`, the root read-only, tmpfs at `/data` `/run` `/var/backups` before the binds (runsc makes
   a missing target on the root itself), only the notify socket file, and `linux.cgroupsPath` = the unit's own cgroup: runsc finds it made,
   keeps everything in it (MemoryMax bounds sentry, gofer and bot) and reports its `memory.max` as the bot's MemTotal. runsc strips the netns's
-  addresses: `netns-addr` puts them back before and after every sandbox. Host access to a gvisor bot's files takes its lock (`host_access`):
-  free = no sandbox, work natively as before; held and `runsc state` running = through `runsc exec` (the bundle's identity and env); else
-  wait 60 s and fail. So `druzhok-ctl exec` (panel, pairing, smoke), `druzhok-ctl db-copy` (backups, update-hermes's snapshot: the
+  addresses: `netns-addr` puts them back before and after every sandbox. A host job on any bot's files takes that lock shared (`host_access`;
+  native bots too, as any wake may be a first sandbox): got it = no sandbox, work natively as before; refused and `runsc state` running =
+  through `runsc exec` (the bundle's identity and env); else wait 60 s and fail. So `druzhok-ctl exec` (panel, pairing, smoke), `druzhok-ctl db-copy` (backups, update-hermes's snapshot: the
   copy is made inside with `/usr/local/lib/bot-tools/sqlite-copy.py` on the venv's python into `/data/sandbox-stage/<name>`, seen as
   `/var/backups/self`) and `procs` (`runsc ps` minus tini) never open a sandboxed bot's SQLite from the host. tenant-fs is unchanged (the
   tenant mount is `share=shared`). Hermes gets `HERMES_ALLOW_WAL_ON_SANDBOX_FS=1` (fork 0.23.1-7) and `agent.agent_cache.memory_high_mb: 520`

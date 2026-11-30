@@ -89,6 +89,7 @@ defmodule Druzhok.Ops.DruzhokCtlGvisorTest do
       |> String.replace("TENANT_FS=/usr/local/lib/druzhok/tenant-fs", "TENANT_FS=#{dir}/bin/tenant-fs")
       |> String.replace("SQLITE_COPY=/usr/local/lib/druzhok/sqlite-copy", "SQLITE_COPY=#{dir}/bin/sqlite-copy")
       |> String.replace("PYTHON=/usr/bin/python3", "PYTHON=python3")
+      |> String.replace(~s(DB_COPY_DESTS="/data/backup-stage/ /data/backups/ /data/.smoke-copy."), ~s(DB_COPY_DESTS="#{dir}/out/"))
       |> String.replace("HOST_LOCK_WAIT=60", "HOST_LOCK_WAIT=#{Keyword.get(opts, :wait, 2)}")
       |> String.replace("/proc/self/cgroup", "#{dir}/cgroup")
       |> String.replace("env -i PATH=/usr/bin:/bin timeout", "env -i PATH=#{dir}/bin:/usr/bin:/bin timeout")
@@ -111,7 +112,15 @@ defmodule Druzhok.Ops.DruzhokCtlGvisorTest do
     stat() { case "$2" in %u) echo 0 ;; %h) echo 1 ;; *) command stat "$@" ;; esac; }
     flock() {
       echo "flock $*" >> #{calls}
-      [ ! -f #{dir}/lock_busy ] || { [ "$1" = -w ] && sleep 0.2; return 1; }
+      [ -f #{dir}/lock_busy ] || return 0
+      # lock_frees: how many more tries find it busy.
+      if [ -f #{dir}/lock_frees ]; then
+        local n; n=$(cat #{dir}/lock_frees)
+        if [ "$n" -le 0 ]; then rm -f #{dir}/lock_busy; return 0; fi
+        echo $((n - 1)) > #{dir}/lock_frees
+      fi
+      case " $* " in *" -w "*) sleep 0.2 ;; esac
+      return 1
     }
     systemctl() {
       echo "systemctl $*" >> #{calls}
@@ -154,7 +163,9 @@ defmodule Druzhok.Ops.DruzhokCtlGvisorTest do
     case "$1" in
       state) [ -f #{dir}/runsc_state ] || exit 1; printf '{\\n  "id": "%s",\\n  "status": "%s"\\n}\\n' "$2" "$(cat #{dir}/runsc_state)" ;;
       ps) [ -f #{dir}/runsc_ps ] || exit 1; cat #{dir}/runsc_ps ;;
-      exec) cp "$3" #{dir}/exec_process.json; echo "ran in the sandbox" ;;
+      exec) cp "$3" #{dir}/exec_process.json; echo "ran in the sandbox"
+        out=$(grep -o '/var/backups/self/copy-[^"]*' "$3" || true)
+        [ -z "$out" ] || printf 'SQLite format 3' > #{dir}/sandbox-stage/kot/${out##*/} ;;
       run) cp "$3/config.json" #{dir}/bundle.json; [ -e /dev/fd/9 ] && echo "runsc holds fd 9" >> #{calls} ;;
     esac
     exit 0
@@ -173,7 +184,55 @@ defmodule Druzhok.Ops.DruzhokCtlGvisorTest do
   ExecStopPost=+/usr/local/sbin/druzhok-ctl sandbox-post %i
   NotifyAccess=all
   KillMode=mixed
+  RootDirectory=
+  TemporaryFileSystem=
+  BindPaths=
+  BindReadOnlyPaths=
+  InaccessiblePaths=
+  ReadWritePaths=
+  ProtectSystem=no
+  ProtectHome=no
+  PrivateTmp=no
+  PrivateDevices=no
+  ProtectKernelTunables=no
+  ProtectKernelModules=no
+  ProtectClock=no
+  ProtectHostname=no
+  ProtectControlGroups=no
+  ProtectProc=default
+  PrivateIPC=no
+  NoNewPrivileges=no
+  RestrictSUIDSGID=no
+  RestrictRealtime=no
+  RestrictNamespaces=no
+  LockPersonality=no
+  SystemCallFilter=
+  RestrictAddressFamilies=
   """
+
+  # systemd 255 applies a unit's mounts to `+` commands too: the drop-in must
+  # undo every sandbox setting of the base unit, or the helpers cannot even
+  # be found (/usr/local/sbin is a tmpfs there).
+  test "zz-gvisor.conf resets every sandbox setting of hermes@.service" do
+    unit = File.read!(Path.expand("../../../../ops/hermes@.service", __DIR__))
+
+    keys =
+      Regex.scan(~r/^([A-Z][A-Za-z]+)=/m, unit, capture: :all_but_first)
+      |> List.flatten()
+      |> Enum.uniq()
+
+    # How the unit runs, its resources, and two that `+` drops for certain
+    # (CapabilityBoundingSet, SystemCallErrorNumber: no filter is left to use it).
+    run_keys = ~w(Description After Wants Type NotifyAccess WatchdogSec User Group EnvironmentFile
+                  Environment WorkingDirectory ExecStart Restart RestartSec TimeoutStartSec KillMode
+                  MemoryMax MemoryHigh CPUQuota CPUWeight TasksMax WantedBy CapabilityBoundingSet
+                  SystemCallErrorNumber)
+
+    reset = @gvisor_conf |> String.split("\n", trim: true) |> Enum.map(&hd(String.split(&1, "=")))
+    missing = (keys -- run_keys) -- reset
+    assert missing == [], "zz-gvisor.conf leaves these as the base unit sets them: #{inspect(missing)}"
+    assert "RootDirectory" in reset
+  end
 
   describe "the unit" do
     test "a gvisor start writes zz-gvisor.conf, no root.conf, the bot's passwd, one daemon-reload", %{dir: dir} do
@@ -339,7 +398,7 @@ defmodule Druzhok.Ops.DruzhokCtlGvisorTest do
 
     test "writes the bundle from its own env and execs runsc holding the lock", %{dir: dir} do
       assert {out, 0, log} = run_bundle(dir)
-      assert "flock -w 120 9" in log, out
+      assert "flock -x -w 120 9" in log, out
 
       assert "runsc --root=/run/runsc --platform=systrap --network=sandbox --host-uds=open run --bundle #{dir}/run/bot-sandbox/kot bot-kot" in log
 
@@ -528,7 +587,7 @@ defmodule Druzhok.Ops.DruzhokCtlGvisorTest do
       gctl(dir, ~w(start kot))
       File.rm(Path.join(dir, "calls"))
       assert {_, 0, log} = gctl(dir, ~w(exec kot /bin/true))
-      assert "flock -n 8" in log
+      assert "flock -s -n 8" in log
       assert "systemd-run holds fd 8" in log
       refute Enum.any?(log, &(&1 =~ ~r/runsc .* exec/))
     end
@@ -541,9 +600,11 @@ defmodule Druzhok.Ops.DruzhokCtlGvisorTest do
       refute Enum.any?(log, &String.starts_with?(&1, "systemd-run"))
     end
 
-    test "a native bot with no lock file never touches the lock", %{dir: dir} do
+    # Its next start may be its first in a sandbox: the lock is taken, shared.
+    test "a native bot's exec holds the lock shared too", %{dir: dir} do
       assert {_, 0, log} = gctl(dir, ~w(exec kot /bin/true), env: ~s(BOT_NET_ADDR="10.78.0.5"\n))
-      refute Enum.any?(log, &String.starts_with?(&1, "flock"))
+      assert "flock -s -n 8" in log
+      assert "systemd-run holds fd 8" in log
     end
 
     test "procs counts runsc ps without tini while the sandbox runs, the cgroup otherwise", %{dir: dir} do
@@ -580,7 +641,10 @@ defmodule Druzhok.Ops.DruzhokCtlGvisorTest do
       # The stub's exec only records: what lands in the stage dir is the test's.
       File.mkdir_p!(Path.join(dir, "sandbox-stage/kot"))
 
-      {_, _, _} = gctl(dir, ["db-copy", "kot", src, Path.join(dir, "out/state.db")])
+      File.write!(src, "x")
+      assert {out, 0, _} = gctl(dir, ["db-copy", "kot", src, Path.join(dir, "out/state.db")])
+      assert File.read!(Path.join(dir, "out/state.db")) == "SQLite format 3", out
+      assert File.ls!(Path.join(dir, "sandbox-stage/kot")) == []
       p = json(Path.join(dir, "exec_process.json"))
 
       assert [
@@ -594,6 +658,45 @@ defmodule Druzhok.Ops.DruzhokCtlGvisorTest do
              ] = p["args"]
 
       refute Enum.any?(File.read!(Path.join(dir, "calls")) |> String.split("\n"), &String.starts_with?(&1, "sqlite-copy"))
+    end
+
+    test "db-copy puts a copy only in a backup destination, and never over a dir", %{dir: dir} do
+      image(dir)
+      gctl(dir, ~w(start kot))
+      src = Path.join(dir, "tenants/kot/state.db")
+      File.write!(src, "x")
+      File.mkdir_p!(Path.join(dir, "out/sub"))
+      File.mkdir_p!(Path.join(dir, "etc/ssh"))
+
+      assert {out, 1, _} = gctl(dir, ["db-copy", "kot", src, Path.join(dir, "etc/ssh")])
+      assert out =~ "not a backup destination"
+      assert File.dir?(Path.join(dir, "etc/ssh"))
+
+      assert {out, 1, _} = gctl(dir, ["db-copy", "kot", src, Path.join(dir, "out/sub")])
+      assert out =~ "not a plain file"
+      assert File.dir?(Path.join(dir, "out/sub"))
+
+      assert {out, 1, _} = gctl(dir, ["db-copy", "kot", src, Path.join(dir, "out/../etc/x.db")])
+      assert out =~ "not a backup destination"
+    end
+
+    test "a database gone before its turn: nothing copied, no failure, asleep or awake", %{dir: dir} do
+      running_sandbox(dir)
+      File.mkdir_p!(Path.join(dir, "out"))
+      assert {_, 0, _} = gctl(dir, ["db-copy", "kot", Path.join(dir, "tenants/kot/gone.db"), Path.join(dir, "out/g.db")])
+      refute File.exists?(Path.join(dir, "out/g.db"))
+      refute File.exists?(Path.join(dir, "exec_process.json"))
+    end
+
+    test "the lock held by another host job, then free: the job waits and runs natively", %{dir: dir} do
+      image(dir)
+      gctl(dir, ~w(start kot))
+      File.write!(Path.join(dir, "lock_busy"), "")
+      File.write!(Path.join(dir, "lock_frees"), "2")
+      File.rm(Path.join(dir, "calls"))
+      assert {_, 0, log} = gctl(dir, ~w(exec kot /bin/true), wait: 10)
+      assert Enum.count(log, &String.starts_with?(&1, "flock -s -w 1 8")) >= 1
+      assert "systemd-run holds fd 8" in log
     end
 
     test "db-copy refuses a source outside the bot's dir", %{dir: dir} do
