@@ -251,6 +251,18 @@ defmodule Druzhok.MusicTest do
       assert List.last(messages(tg))["text"] =~ "не началась"
     end
 
+    test "a 402 (a free plan pays songs from an empty balance): not started, the owner told why, nothing charged",
+         %{inst: inst, job: job, stub: stub, tg: tg} do
+      AudioStub.set(stub, :submits, [{402, %{"error" => %{"type" => "insufficient_quota", "message" => "account balance is too low for this audio"}}}])
+      Music.pay(inst, job.token)
+      job = Repo.get!(Job, job.id)
+      assert job.status == "failed" and job.error =~ "не хватает денег" and job.gateway_job_id == nil
+      text = List.last(messages(tg))["text"]
+      assert text =~ "не началась" and text =~ "Денег не списано" and text =~ "Кабинете"
+      assert {:ok, %{state: "failed", error: "на балансе" <> _}} = Music.view(inst, job.token)
+      assert length(submits(stub)) == 1
+    end
+
     test "an unknown outcome is never resubmitted", %{inst: inst, job: job, stub: stub, tg: tg} do
       AudioStub.set(stub, :submits, [{502, %{"error" => %{"type" => "upstream_error", "message" => "x"}}}])
       Music.pay(inst, job.token)

@@ -501,7 +501,9 @@ defmodule Druzhok.Music do
 
     why =
       cond do
-        status == 402 or type == "usage_limit_reached" -> "лимит тарифа исчерпан, подробности в «Кабинете»"
+        # A free plan pays songs from the balance only: its 402 is an empty balance.
+        status == 402 -> "на балансе бота не хватает денег, пополнить можно в «Кабинете»"
+        type == "usage_limit_reached" -> "лимит тарифа исчерпан, подробности в «Кабинете»"
         status == 429 -> "слишком много заданий сразу, попробуйте через пару минут"
         status == 422 -> "сервис отказался делать песню по этому описанию"
         true -> "сервис музыки не принял задание"
