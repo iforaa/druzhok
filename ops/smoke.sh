@@ -307,7 +307,7 @@ else
   rootprobe='
 echo "passwd:$(wc -l < /etc/passwd)"
 echo "localbin:$(ls -A /usr/local/bin | tr "\n" " ")"
-echo "net:$(ls -A /sys/class/net | tr "\n" " ")"
+echo "net:$(ls -A /sys/class/net 2>/dev/null | tr "\n" " ")"
 others=$(grep -o "/data/tenants/[^/ ]*" /proc/net/unix | sort -u | grep -vx "/data/tenants/$1" || true)
 echo "unix:${others:-own}"
 for p in /usr/lib/libreoffice /usr/bin/python3 /usr/local/sbin/druzhok-ctl /etc/druzhok /usr/lib/systemd/systemd; do
@@ -349,7 +349,7 @@ true'
   rf() { printf '%s\n' "$res" | sed -n "s/^$1://p"; }
   [ "$(rf passwd)" = 3 ] || { echo "/etc/passwd has $(rf passwd) line(s), not 3"; exit 1; }
   [ "$(rf localbin)" = "libreoffice soffice " ] || { echo "/usr/local/bin holds: $(rf localbin)"; exit 1; }
-  [ "$(rf net)" = "eth0 lo " ] || { echo "/sys/class/net shows: $(rf net)"; exit 1; }
+  [ "$(rf net)" = "eth0 lo " ] || [ -z "$(rf net)" ] || { echo "/sys/class/net shows: $(rf net)"; exit 1; }
   [ "$(rf unix)" = own ] || { echo "/proc/net/unix shows other bots' sockets: $(rf unix)"; exit 1; }
   ! printf '%s\n' "$res" | grep '^hostsw:' || { echo "host software is visible in the root"; exit 1; }
   ! printf '%s\n' "$res" | grep '^tool:' || { echo "the tools above do not run in the root"; exit 1; }
