@@ -48,6 +48,9 @@ defmodule Druzhok.Instance do
     # A private network for each bot (Druzhok.BotNet): what the running bot
     # was started with. The switch itself, net_isolated, is below.
     field(:started_net_isolated, :boolean, default: false)
+    # Its own root image (Druzhok.BotRoot): the date the running bot was
+    # started on, nil = the host's root. The choice itself, root_image, is below.
+    field(:started_root_image, :string)
     field(:woke_at, :utc_datetime)
     field(:start_error, :string)
     field(:start_failed_at, :utc_datetime_usec)
@@ -97,6 +100,9 @@ defmodule Druzhok.Instance do
     field(:disk_checked_at, :utc_datetime)
     # Its own netns at the next start (Druzhok.BotNet; `ops/druzhok set`, stored only).
     field(:net_isolated, :boolean, default: false)
+    # Its own root image at the next start, a date `YYYYMMDD` (Druzhok.BotRoot;
+    # `ops/druzhok set`, stored only); nil = the host's root.
+    field(:root_image, :string)
     # Not stored: what setting `disk_mb` on the host answered in
     # `BotSettings.update/3` (`:ok`, `:no_user`, `:unknown`), for the CLI to say.
     field(:disk_limit_result, :any, virtual: true)
@@ -159,10 +165,13 @@ defmodule Druzhok.Instance do
       :display_name,
       :soul_preset,
       :disk_mb,
-      :net_isolated
+      :net_isolated,
+      :root_image
     ])
     |> validate_required([:name, :model, :workspace, :net_isolated])
     |> validate_number(:disk_mb, greater_than: 0)
+    |> validate_format(:root_image, ~r/\A[0-9]{8}\z/, message: "must be a date YYYYMMDD")
+    |> Druzhok.BotRoot.validate_netns()
     |> validate_inclusion(:memory_provider, @memory_providers)
     |> validate_inclusion(:soul_preset, Druzhok.Runtime.Hermes.Voice.soul_presets())
     |> validate_inclusion(:telegram_mode, Druzhok.Telegram.Webhook.modes())

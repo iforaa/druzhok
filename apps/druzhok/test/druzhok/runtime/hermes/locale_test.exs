@@ -57,8 +57,9 @@ defmodule Druzhok.Runtime.Hermes.LocaleTest do
       assert parse!(Locale.render("ru", "  "))["gateway.start.greeting"] =~ "Я CleoHub."
     end
 
-    test "starts with the marker line" do
-      assert Locale.render("en", "x") =~ ~r/\A# druzhok-owned: /
+    test "starts with the marker line, which names no druzhok" do
+      assert Locale.render("en", "x") =~ ~r/\A# Managed file: /
+      refute Locale.render("ru", "x") =~ ~r/druzhok/i
     end
   end
 
@@ -95,6 +96,18 @@ defmodule Druzhok.Runtime.Hermes.LocaleTest do
       assert :ok = Locale.remove(tmp)
       refute File.exists?(Path.join([tmp, "locales", "ru.yaml"]))
       assert File.read!(Path.join([tmp, "locales", "en.yaml"])) =~ "mine"
+    end
+
+    test "an overlay with the old marker is rewritten by sync and deleted by remove", %{tmp: tmp} do
+      old = "# druzhok-owned: rewritten on every start (Druzhok.Runtime.Hermes.Locale)\nx: \"y\"\n"
+      File.mkdir_p!(Path.join(tmp, "locales"))
+      File.write!(Path.join([tmp, "locales", "ru.yaml"]), old)
+      assert :ok = Locale.remove(tmp)
+      refute File.exists?(Path.join([tmp, "locales", "ru.yaml"]))
+
+      File.write!(Path.join([tmp, "locales", "ru.yaml"]), old)
+      assert :ok = Locale.sync(%{display_name: "x"}, tmp)
+      assert File.read!(Path.join([tmp, "locales", "ru.yaml"])) == Locale.render("ru", "x")
     end
   end
 

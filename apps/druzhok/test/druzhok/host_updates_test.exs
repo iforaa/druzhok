@@ -38,6 +38,24 @@ defmodule Druzhok.HostUpdatesTest do
     assert kinds(Map.put(ok(), :mirror_ok, nil)) == [:mirror_stale]
   end
 
+  test "the newest root image older than 14 days, once there is one" do
+    assert kinds(Map.put(ok(), :root_image, :off)) == []
+    assert kinds(Map.put(ok(), :root_image, {"x", @now - 10 * @day})) == []
+    assert kinds(Map.put(ok(), :root_image, {"x", @now - 15 * @day})) == [:root_image_stale]
+  end
+
+  @tag :tmp_dir
+  test "the newest image is read from the dir names", %{tmp_dir: dir} do
+    assert HostUpdates.newest_root_image(Path.join(dir, "none")) == :off
+    assert HostUpdates.newest_root_image(dir) == :off
+
+    for n <- ~w(root-20261101 root-20261201 root-2026 hermes-0.23.1-6 .root-20261205.build),
+        do: File.mkdir_p!(Path.join(dir, n))
+
+    assert HostUpdates.newest_root_image(dir) ==
+             {"20261201", DateTime.to_unix(~U[2026-12-01 00:00:00Z])}
+  end
+
   test "run/2 does nothing on a host without apt's periodic dir" do
     state = %{paths: %{periodic_dir: "/nonexistent-#{System.unique_integer()}"}, reported: %{}}
     assert HostUpdates.run(state, @now) == state

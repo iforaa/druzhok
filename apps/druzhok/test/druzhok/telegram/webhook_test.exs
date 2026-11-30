@@ -68,6 +68,23 @@ defmodule Druzhok.Telegram.WebhookTest do
              "https://druzhok.example.org/telegram/webhook/kot"
   end
 
+  test "BOT_WEBHOOK_HOST, when set, is the webhook's host; the panel's stays PHX_HOST" do
+    prev = {System.get_env("PHX_HOST"), System.get_env("BOT_WEBHOOK_HOST")}
+    System.put_env("PHX_HOST", "druzhok.example.org")
+    System.put_env("BOT_WEBHOOK_HOST", "hooks.example.org")
+
+    on_exit(fn ->
+      for {k, v} <- Enum.zip(["PHX_HOST", "BOT_WEBHOOK_HOST"], Tuple.to_list(prev)),
+          do: if(v, do: System.put_env(k, v), else: System.delete_env(k))
+    end)
+
+    assert Webhook.public_url(%{name: "kot"}) == "https://hooks.example.org/telegram/webhook/kot"
+    assert Webhook.public_host?()
+
+    System.put_env("BOT_WEBHOOK_HOST", "")
+    assert Webhook.public_url(%{name: "kot"}) == "https://druzhok.example.org/telegram/webhook/kot"
+  end
+
   describe "set_mode/3" do
     test "webhook generates the secret once and keeps it" do
       inst = relay_instance()

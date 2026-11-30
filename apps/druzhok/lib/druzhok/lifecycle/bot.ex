@@ -480,6 +480,7 @@ defmodule Druzhok.Lifecycle.Bot do
       settings_applied_seq: settings,
       # Read from the same row prepare_start/1 built the env from.
       started_net_isolated: Druzhok.BotNet.isolate?(inst),
+      started_root_image: Druzhok.BotRoot.image(inst),
       start_error: nil,
       start_failed_at: nil,
       start_failures: 0

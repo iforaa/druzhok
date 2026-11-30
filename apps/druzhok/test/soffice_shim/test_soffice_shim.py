@@ -134,10 +134,10 @@ class ConvertTest(unittest.TestCase):
         self.src = os.path.join(self.dir, "отчёт.docx")
         with open(self.src, "wb") as f:
             f.write(b"DOCX")
-        os.environ["DRUZHOK_PROXY_URL"] = self.url
+        os.environ["DOCS_CONVERT_URL"] = self.url
 
     def tearDown(self):
-        os.environ.pop("DRUZHOK_PROXY_URL", None)
+        os.environ.pop("DOCS_CONVERT_URL", None)
 
     def run_main(self, argv):
         out, err = io.StringIO(), io.StringIO()
@@ -220,23 +220,30 @@ class ConvertTest(unittest.TestCase):
         self.assertEqual(Stub.requests, [])
 
     def test_no_converter_is_a_plain_error(self):
-        os.environ["DRUZHOK_PROXY_URL"] = "http://127.0.0.1:9"
+        os.environ["DOCS_CONVERT_URL"] = "http://127.0.0.1:9"
         code, _, err = self.run_main(["--convert-to", "pdf", "--outdir", self.dir, self.src])
         self.assertEqual(code, 1)
         self.assertIn("недоступен", err)
 
     def test_runs_with_xlsx_recalcs_stripped_env(self):
         # xlsx_recalc.py passes HOME and PATH only; the URL is here just to reach the stub.
-        env = {"HOME": self.dir, "PATH": "/usr/bin:/bin", "DRUZHOK_PROXY_URL": self.url}
+        env = {"HOME": self.dir, "PATH": "/usr/bin:/bin", "DOCS_CONVERT_URL": self.url}
         proc = subprocess.run([sys.executable, "-I", SHIM, "--headless", "--convert-to", "pdf", "--outdir", self.dir, self.src],
                               env=env, capture_output=True, text=True, timeout=30)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertTrue(os.path.isfile(os.path.join(self.dir, "отчёт.pdf")))
 
     # Bots in their own netns and bots in the host's both reach druzhok on the
-    # bots' gateway (gVisor phase 1); nothing sets DRUZHOK_PROXY_URL for them.
+    # bots' gateway (gVisor phase 1); nothing sets DOCS_CONVERT_URL for them.
     def test_default_url_is_the_proxy_on_the_bots_gateway(self):
         self.assertEqual(shim.DEFAULT_URL, "http://10.77.0.1:4000")
+
+
+    def test_names_no_druzhok_and_runs_on_hermess_python(self):
+        with open(SHIM, encoding="utf-8") as f:
+            text = f.read()
+        self.assertNotIn("druzhok", text.lower())
+        self.assertEqual(text.splitlines()[0], "#!/opt/hermes/.venv/bin/python3 -I")
 
 
 if __name__ == "__main__":

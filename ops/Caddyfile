@@ -31,6 +31,30 @@ druzhok.oldey.dev {
   }
 }
 
+# Telegram webhooks under a brand-free name (gVisor phase 2): a bot can read
+# its own webhook URL back from Telegram, so it must not say druzhok. Only
+# /telegram/webhook/* goes to the app; everything else here is a 404. Set
+# BOT_WEBHOOK_HOST=hooks.oldey.dev in /etc/druzhok/druzhok.env only once this
+# block answers (Druzhok.Telegram.Webhook.public_url/1); bots re-register at
+# their next start. More specific than the wildcard below, which it must stay:
+# no bot site slug may be "hooks" (ruoc-gateway reserves it).
+hooks.oldey.dev {
+  tls {
+    dns cloudflare {env.CLOUDFLARE_API_TOKEN}
+  }
+  @webhook path /telegram/webhook/*
+  handle @webhook {
+    reverse_proxy 127.0.0.1:4000 {
+      # The same edge header as druzhok.oldey.dev: druzhok tells Caddy's
+      # requests from a bot dialling :4000 directly.
+      import /etc/caddy/druzhok-edge.caddy
+    }
+  }
+  handle {
+    respond 404
+  }
+}
+
 # Triera landing (static, site/triera in the repo, rsynced to /data/triera).
 triera.oldey.dev {
   tls {

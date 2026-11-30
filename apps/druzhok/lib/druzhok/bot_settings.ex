@@ -6,7 +6,7 @@ defmodule Druzhok.BotSettings do
   A field that `Runtime.Hermes` reads at start (env, `config.yaml`) restarts
   the bot when it changes, but only a running bot: a restart is a start
   request, and a stopped bot stays stopped. Fields read per request or by
-  druzhok itself apply at once. A stored-only field (`net_isolated`) is
+  druzhok itself apply at once. A stored-only field (`net_isolated`, `root_image`) is
   written and nothing else: it reaches the bot at its next start.
   """
 
@@ -26,8 +26,9 @@ defmodule Druzhok.BotSettings do
 
   # Stored only: the write is all, no restart, no wake, no settings_seq. The
   # bot takes it at its next start, which the operator makes when it is idle
-  # (net_isolated: its own netns, Druzhok.BotNet).
-  @stored ~w(net_isolated)a
+  # (net_isolated: its own netns, Druzhok.BotNet; root_image: its own root
+  # image, Druzhok.BotRoot, which needs net_isolated).
+  @stored ~w(net_isolated root_image)a
 
   @secret ~w(telegram_token tenant_key ruoc_api_key telegram_webhook_secret)a
 
@@ -48,6 +49,7 @@ defmodule Druzhok.BotSettings do
         ruoc_account_id: inst.ruoc_account_id,
         started_at: inst.started_at,
         started_net_isolated: inst.started_net_isolated,
+        started_root_image: inst.started_root_image,
         start_error: inst.start_error
       ]
 

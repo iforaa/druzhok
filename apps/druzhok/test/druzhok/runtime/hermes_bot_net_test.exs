@@ -73,6 +73,19 @@ defmodule Druzhok.Runtime.HermesBotNetTest do
       refute Map.has_key?(env(inst), "BOT_NET_ADDR")
     end
 
+    test "a root image goes to BOT_ROOT only for an isolated bot; without the netns the start fails" do
+      root = Map.merge(@instance, %{net_isolated: true, root_image: "20261201"})
+      assert env(root)["BOT_ROOT"] == "20261201"
+      assert Druzhok.BotRoot.image(root) == "20261201"
+
+      refute Map.has_key?(env(Map.put(@instance, :net_isolated, true)), "BOT_ROOT")
+      refute Map.has_key?(env(Map.put(root, :root_image, nil)), "BOT_ROOT")
+
+      assert_raise RuntimeError, ~r/needs net_isolated/, fn ->
+        env(Map.put(root, :net_isolated, false))
+      end
+    end
+
     test "new bots' config.yaml names the gateway" do
       yaml = Hermes.build_config_yaml(@instance)
       refute yaml =~ "127.0.0.1:4000"

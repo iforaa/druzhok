@@ -1,12 +1,14 @@
-#!/usr/bin/python3
-"""soffice / libreoffice for Druzhok bots: the shared converter behind druzhok.
+#!/opt/hermes/.venv/bin/python3 -I
+"""soffice / libreoffice for bots: the shared document converter.
 
 Installed as /usr/local/bin/soffice (and the libreoffice symlink), ahead of
-/usr/bin on a bot's PATH. Bots run no LibreOffice of their own: each file is
-sent to druzhok's POST /v2/docs/convert (on the bots' gateway 10.77.0.1:4000,
-or DRUZHOK_PROXY_URL), which runs one soffice per job in a sandbox and sends
-the result back. No key: druzhok knows the bot by the uid owning the socket,
-or, for a bot in its own netns, by its address.
+/usr/bin on a bot's PATH; a bot on its own root image has it bound at both
+names. Its python is hermes's (an image has no system python, and /opt/hermes
+resolves on the host too). Bots run no LibreOffice of their own: each file is
+sent to the platform's POST /v2/docs/convert (on the bots' gateway
+10.77.0.1:4000, or DOCS_CONVERT_URL), which runs one soffice per job in a
+sandbox and sends the result back. No key: the platform knows the bot by the
+uid owning the socket, or, for a bot in its own netns, by its address.
 
 Takes what the bundled microsoft-office skill (docx/xlsx/powerpoint before
 hermes 0.23) runs:
@@ -15,8 +17,8 @@ hermes 0.23) runs:
             --convert-to <ext>[:<filter>] [--outdir <dir>] <file>...
 
 and writes <outdir, else the current dir>/<file's name>.<ext>, printing
-"convert <in> -> <out>" like LibreOffice. On an error it prints druzhok's
-Russian message and exits 1. Python 3 standard library only; needs no
+"convert <in> -> <out>" like LibreOffice. On an error it prints the
+converter's Russian message and exits 1. Python 3 standard library only; needs no
 environment (xlsx_recalc.py runs it with HOME and PATH alone).
 """
 
@@ -85,7 +87,7 @@ def parse(argv):
 
 
 def multipart(fields, filename, data):
-    boundary = "----druzhok" + uuid.uuid4().hex
+    boundary = "----soffice" + uuid.uuid4().hex
     parts = []
     for key, value in fields.items():
         parts.append(
@@ -162,10 +164,10 @@ def main(argv=None):
         print(f"soffice: {e}", file=sys.stderr)
         return 1
     if "info" in opts:
-        print("LibreOffice (общий конвертер Druzhok): soffice --headless --convert-to <формат> [--outdir <папка>] <файл>")
+        print("LibreOffice (общий конвертер документов): soffice --headless --convert-to <формат> [--outdir <папка>] <файл>")
         return 0
 
-    url = os.environ.get("DRUZHOK_PROXY_URL") or DEFAULT_URL
+    url = os.environ.get("DOCS_CONVERT_URL") or DEFAULT_URL
     failed = False
     for path in opts["files"]:
         try:

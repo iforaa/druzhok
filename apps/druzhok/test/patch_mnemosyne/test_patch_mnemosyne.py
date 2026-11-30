@@ -60,7 +60,7 @@ class PatchMnemosyneTest(unittest.TestCase):
     def test_upstream_gets_the_new_block_once(self):
         self.write(UPSTREAM)
         self.assertEqual(self.run_script(), "patched")
-        self.assertEqual(self.read().count(patch.MARK), 1)
+        self.assertEqual(patch.marks(self.read()), 1)
         self.assertIn(patch.NEW, self.read())
         self.assertEqual(self.run_script(verify=True), "patched")
 
@@ -68,9 +68,27 @@ class PatchMnemosyneTest(unittest.TestCase):
         self.write(UPSTREAM.replace(patch.OLD, patch.PREV))
         self.assertEqual(self.run_script(), "patched (was loopback only)")
         text = self.read()
-        self.assertEqual(text.count(patch.MARK), 1)
+        self.assertEqual(patch.marks(text), 1)
         self.assertNotIn(patch.PREV, text)
         self.assertEqual(text, UPSTREAM.replace(patch.OLD, patch.NEW))
+
+    def test_the_named_wording_is_upgraded_in_place_and_verifies_either_way(self):
+        self.write(UPSTREAM.replace(patch.OLD, patch.NAMED))
+        # A tree rolled back to a release patched with the old wording still verifies.
+        self.assertEqual(self.run_script(verify=True), "patched")
+        self.assertEqual(self.run_script(), "patched (was the old wording)")
+        text = self.read()
+        self.assertEqual(text, UPSTREAM.replace(patch.OLD, patch.NEW))
+        self.assertNotIn("druzhok", text.lower())
+        self.assertEqual(self.run_script(verify=True), "patched")
+        self.assertEqual(self.run_script(), "already patched")
+
+    def test_the_named_wording_twice_is_refused(self):
+        self.write(UPSTREAM.replace(patch.OLD, patch.NAMED.replace(patch.OLD, patch.NEW)))
+        with self.assertRaises(SystemExit):
+            self.run_script()
+        with self.assertRaises(SystemExit):
+            self.run_script(verify=True)
 
     def test_a_rerun_changes_nothing(self):
         self.write(UPSTREAM)

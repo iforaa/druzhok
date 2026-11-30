@@ -261,6 +261,27 @@ defmodule Druzhok.BotSettingsTest do
       end
     end
 
+    test "root_image is stored only, needs net_isolated, and must be a date" do
+      inst = relay_instance(%{active: true})
+
+      assert {:error, %Ecto.Changeset{errors: [root_image: _]}} =
+               BotSettings.update(inst.name, %{"root_image" => "20261201"})
+
+      assert {:ok, row, false} =
+               BotSettings.update(inst.name, %{"net_isolated" => "true", "root_image" => "20261201"})
+
+      assert row.root_image == "20261201"
+      assert reload(inst).start_seq == inst.start_seq
+      refute reload(inst).started_root_image
+
+      assert {:error, %Ecto.Changeset{}} = BotSettings.update(inst.name, %{"root_image" => "2026-12-01"})
+      # Leaving the netns while on a root is refused too.
+      assert {:error, %Ecto.Changeset{}} = BotSettings.update(inst.name, %{"net_isolated" => "false"})
+      assert {:ok, _, false} = BotSettings.update(inst.name, %{"root_image" => ""})
+      assert reload(inst).root_image == nil
+      assert {:ok, _, false} = BotSettings.update(inst.name, %{"net_isolated" => "false"})
+    end
+
     test "net_isolated cannot be blanked" do
       inst = relay_instance(%{active: true})
       assert {:error, %Ecto.Changeset{}} = BotSettings.update(inst.name, %{"net_isolated" => ""})

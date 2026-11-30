@@ -22,7 +22,10 @@ defmodule Druzhok.Runtime.Hermes.Locale do
   alias Druzhok.TenantFiles
 
   @langs ~w(ru en)
-  @marker "# druzhok-owned: rewritten on every start (Druzhok.Runtime.Hermes.Locale)"
+  # The first line of every overlay. It must not name druzhok (a bot reads its
+  # own locales, gVisor phase 2); `remove/1` also knows the old one.
+  @marker "# Managed file: rewritten on every start"
+  @old_marker "# druzhok-owned: rewritten on every start (Druzhok.Runtime.Hermes.Locale)"
   @limit 262_144
 
   @sources Map.new(@langs, fn lang ->
@@ -90,7 +93,7 @@ defmodule Druzhok.Runtime.Hermes.Locale do
       segments = ["locales", lang <> ".yaml"]
 
       with {:ok, %{text: text}} <- TenantFiles.read_text(data_root, segments, @limit),
-           true <- String.starts_with?(text, @marker <> "\n") do
+           true <- String.starts_with?(text, [@marker <> "\n", @old_marker <> "\n"]) do
         TenantFiles.delete(data_root, segments)
       else
         _ -> :kept
