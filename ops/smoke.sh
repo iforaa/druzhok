@@ -327,7 +327,9 @@ true'
   if gvisor && [ "$asleep" != 1 ]; then
     # The sandbox's root is the bundle's (sandbox-run), and hermes's environment the bundle's too.
     bundle=/run/bot-sandbox/$name/config.json
-    [ "$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["root"]["path"])' "$bundle")" = "/data/opt/root-$botroot" ] ||
+    # Its own per-start overlay (druzhok-ctl rootfs_mount), whose lower layer is the image.
+    [ "$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["root"]["path"])' "$bundle")" = "/run/bot-sandbox/$name/rootfs" ] &&
+      findmnt -n -o FSTYPE,OPTIONS "/run/bot-sandbox/$name/rootfs" | grep -q "^overlay .*lowerdir=/data/opt/root-$botroot," ||
       { echo "the sandbox does not run on root-$botroot: restart it"; exit 1; }
     envhits=$(python3 -I -c 'import json, sys; print("\n".join(json.load(open(sys.argv[1]))["process"]["env"]))' "$bundle" | sed "s/$name//g" | grep -i druzhok || true)
     [ -z "$envhits" ] || { echo "hermes's environment names druzhok: $(echo "$envhits" | cut -d= -f1 | tr '\n' ' ')"; exit 1; }
@@ -399,6 +401,15 @@ true'
   # shared image may be newer than this sandbox's bundle.
   newer=$(find "/data/opt/root-$botroot" -xdev -newer "/run/bot-sandbox/$name/config.json" -print -quit 2>/dev/null || true)
   [ -z "$newer" ] || { echo "the start wrote into the shared image: $newer"; exit 1; }
+  # What runsc made there before the overlay (2026-12-01, root-20261201): a
+  # sandbox's mount points, which name bots. build-root leaves /data empty.
+  left=""
+  img=/data/opt/root-$botroot
+  [ -z "$(find "$img/data" -mindepth 1 -print -quit 2>/dev/null || true)" ] || left="$img/data/*"
+  for p in run/systemd var/backups/self; do
+    if [ -e "$img/$p" ] || [ -L "$img/$p" ]; then left="$left $img/$p"; fi
+  done
+  [ -z "$left" ] || { echo "mount points left in the shared image (remove them, or build a new image): $left"; exit 1; }
   echo "gVisor $(gf kernel), host bot, memory $(gf mem) <= $max, tini over hermes, image untouched"
 fi
 

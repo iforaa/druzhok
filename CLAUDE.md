@@ -75,8 +75,11 @@ Always use `/my-commit` for committing changes.
   refuses any key a loader, shell or interpreter acts on at startup (`LD_*`, `BASH_*`, `PATH`, `PYTHON*`, …) and the script pins its own PATH. `sandbox-run` takes `/run/bot-sandbox/<name>.lock` (fd 9, inherited by
   runsc: held exclusively for the sandbox's life), writes `/run/bot-sandbox/<name>/config.json` (root 0700: secrets) from its own env (systemd's keys
   dropped, PATH = the tree's) with `tini -- <tree>/.venv/bin/hermes gateway run` as PID 1 (`<tree>` = `/var/lib/bot-root/<name>/hermes-tree`,
-  update-hermes's, else `/opt/hermes`), hostname `bot`, the root read-only, tmpfs at `/data` `/run` `/var/backups` before the binds (runsc makes
-  a missing target on the root itself), only the notify socket file, and `linux.cgroupsPath` = the unit's own cgroup: runsc finds it made,
+  update-hermes's, else `/opt/hermes`), hostname `bot`, tmpfs at `/data` `/run` `/var/backups` before the binds. runsc makes every missing
+  mount target on the root's host dir before the sandbox starts, so the root is never the shared image: `sandbox-pre` mounts a per-start
+  overlay at `/run/bot-sandbox/<name>/rootfs` (lower = the image, upper and work on a 64m tmpfs `/run/bot-sandbox/<name>/ovl`), the
+  bundle's root is that (writable), and every cleanup unmounts both before it removes the dir (never across a mount; `build-root --prune`
+  keeps an image an overlay is on), only the notify socket file, and `linux.cgroupsPath` = the unit's own cgroup: runsc finds it made,
   keeps everything in it (MemoryMax bounds sentry, gofer and bot) and reports its `memory.max` as the bot's MemTotal. runsc strips the netns's
   addresses: `netns-addr` puts them back before and after every sandbox. A host job on any bot's files takes that lock shared (`host_access`;
   native bots too, as any wake may be a first sandbox): got it = no sandbox, work natively as before; refused and `runsc state` running =
