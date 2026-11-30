@@ -122,6 +122,17 @@ config :druzhok,
       (if System.get_env("DRUZHOK_HOST") == "systemd",
          do: "/usr/local/lib/bot-tools/panel-save.py"),
   operator_telegram_id: env_or_nil.("OPERATOR_TELEGRAM_ID"),
+  # New bots get their own netns, the newest root image and gVisor
+  # (Druzhok.NewBotIsolation); unset keeps them native (dev, test). With it
+  # set and no usable image, creation is refused, never native.
+  # Any other value stops the boot: a typo must not create native bots.
+  new_bot_isolation:
+    (case env_or_nil.("NEW_BOT_ISOLATION") do
+       nil -> false
+       "native" -> false
+       "gvisor" -> true
+       other -> raise "NEW_BOT_ISOLATION must be gvisor or native, not #{inspect(other)}"
+     end),
   host:
     (if System.get_env("DRUZHOK_HOST") == "systemd",
        do: Druzhok.Host.Systemd,

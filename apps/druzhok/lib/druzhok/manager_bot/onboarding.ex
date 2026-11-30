@@ -239,6 +239,7 @@ defmodule Druzhok.ManagerBot.Onboarding do
   def create_race_message, do: "Код успели использовать. Попросите новый и создайте бота заново."
   def name_taken_message, do: "Бот с похожим именем уже есть. Создайте бота с другим username."
   def ruoc_quota_message, do: "Сейчас создаётся слишком много ботов, попробуйте позже"
+  def unavailable_message, do: "Создание ботов временно недоступно, попробуйте позже."
   def after_create_message(panel? \\ false)
 
   def after_create_message(true),
