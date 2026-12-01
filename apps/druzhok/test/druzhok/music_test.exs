@@ -203,8 +203,8 @@ defmodule Druzhok.MusicTest do
       end
     end
 
-    test "10 submitted songs a UTC day", %{inst: inst} do
-      for i <- 1..10 do
+    test "the daily cap of submitted songs a UTC day", %{inst: inst} do
+      for i <- 1..Music.per_day() do
         Repo.insert!(%Job{instance_id: inst.id, status: "done", token: "d#{i}-#{System.unique_integer()}", request: %{},
           quoted_kopecks: 1, model: "m", submitted_at: DateTime.utc_now()})
       end
@@ -268,7 +268,7 @@ defmodule Druzhok.MusicTest do
     end
 
     test "the daily cap holds at pay too", %{inst: inst, job: job} do
-      for i <- 1..10 do
+      for i <- 1..Music.per_day() do
         Repo.insert!(%Job{instance_id: inst.id, status: "done", token: "p#{i}-#{System.unique_integer()}", request: %{},
           quoted_kopecks: 1, model: "m", submitted_at: DateTime.utc_now()})
       end
