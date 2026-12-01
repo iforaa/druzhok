@@ -104,6 +104,9 @@ export default function Music({ token, onClose }: { token: string; onClose: () =
         {stateText[job.state]}
         {job.state === "failed" && job.error ? `: ${job.error}` : null}
       </p>
+      {job.state === "awaiting_owner" && job.error ? (
+        <p className="note-error">Не оплачено: {job.error}. Пополните баланс и нажмите «Оплатить» ещё раз.</p>
+      ) : null}
       {error ? <p className="note-error">{error}</p> : null}
 
       {job.state === "awaiting_owner" ? (
