@@ -251,16 +251,38 @@ defmodule Druzhok.MusicTest do
       assert List.last(messages(tg))["text"] =~ "не началась"
     end
 
-    test "a 402 (a free plan pays songs from an empty balance): not started, the owner told why, nothing charged",
+    test "a 402 (empty balance): nothing charged, the order goes back to the owner and pays after a top-up",
          %{inst: inst, job: job, stub: stub, tg: tg} do
       AudioStub.set(stub, :submits, [{402, %{"error" => %{"type" => "insufficient_quota", "message" => "account balance is too low for this audio"}}}])
       Music.pay(inst, job.token)
-      job = Repo.get!(Job, job.id)
-      assert job.status == "failed" and job.error =~ "не хватает денег" and job.gateway_job_id == nil
+      row = Repo.get!(Job, job.id)
+      assert row.status == "awaiting_owner" and row.error =~ "не хватает денег" and row.gateway_job_id == nil
+      assert row.submitted_at == nil
       text = List.last(messages(tg))["text"]
-      assert text =~ "не началась" and text =~ "Денег не списано" and text =~ "Кабинете"
-      assert {:ok, %{state: "failed", error: "на балансе" <> _}} = Music.view(inst, job.token)
-      assert length(submits(stub)) == 1
+      assert text =~ "не оплачена" and text =~ "Денег не списано" and text =~ "«Оплатить»" and text =~ "мин"
+      assert {:ok, %{state: "awaiting_owner", error: "на балансе" <> _}} = Music.view(inst, job.token)
+
+      # The owner tops up and taps «Оплатить» again on the same token.
+      AudioStub.set(stub, :submits, [])
+      assert {:ok, %{state: "pending", error: nil}} = Music.pay(inst, job.token)
+      assert Repo.get!(Job, job.id).gateway_job_id == "job-1"
+      assert length(submits(stub)) == 2
+    end
+
+    test "a plan's usage limit also goes back to the owner", %{inst: inst, job: job, stub: stub} do
+      AudioStub.set(stub, :submits, [{429, %{"error" => %{"type" => "usage_limit_reached", "message" => "x"}}}])
+      Music.pay(inst, job.token)
+      assert %{status: "awaiting_owner", error: "лимит тарифа" <> _} = Repo.get!(Job, job.id)
+    end
+
+    test "a 402 does not outlive the request: it still expires after 30 min", %{inst: inst, job: job, stub: stub} do
+      AudioStub.set(stub, :submits, [{402, %{"error" => %{"type" => "insufficient_quota", "message" => "x"}}}])
+      Music.pay(inst, job.token)
+      old = DateTime.add(DateTime.utc_now(), -31 * 60, :second)
+      Repo.update_all(from(j in Job, where: j.id == ^job.id), set: [inserted_at: old])
+      assert {:error, 409, _, "уже неактуально"} = Music.pay(inst, job.token)
+      assert Repo.get!(Job, job.id).status == "expired"
+      assert {:ok, _, _} = ask(inst)
     end
 
     test "an unknown outcome is never resubmitted", %{inst: inst, job: job, stub: stub, tg: tg} do

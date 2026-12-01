@@ -11,7 +11,7 @@ defmodule Druzhok.Music do
   could forge a callback, never the owner's signed init data.
 
   `pay/2` flips the row to `submitting` in one conditional update (a token
-  pays once) and submits in the background with `max_kopecks` = the quoted
+  pays once; a refusal for money gives the row back to the owner) and submits in the background with `max_kopecks` = the quoted
   price. `Druzhok.Music.Poller` follows the job to the end and delivers the
   file to the owner with the bot's token. Nothing is ever submitted twice: a
   submit whose outcome is unknown fails the row as «возможно списано».
@@ -336,7 +336,7 @@ defmodule Druzhok.Music do
                     j.id == ^job.id and j.instance_id == ^inst.id and j.status == "awaiting_owner" and
                       j.inserted_at > ^cutoff
                 ),
-                set: [status: "submitting", submitted_at: now(), updated_at: now()]
+                set: [status: "submitting", submitted_at: now(), error: nil, updated_at: now()]
               )
 
             if n != 1, do: Repo.rollback(:not_awaiting)
@@ -509,7 +509,31 @@ defmodule Druzhok.Music do
         true -> "сервис музыки не принял задание"
       end
 
-    fail(job, inst, why, :not_started)
+    money? = status == 402 or type == "usage_limit_reached"
+
+    if money? and back_to_owner(job, why),
+      do: tell(inst, "Песня «#{job.caption}» не оплачена: #{why}. Денег не списано. " <>
+        "Заказ ждёт ещё #{minutes_left(job)} мин: пополните баланс и нажмите «Оплатить» в том же сообщении ещё раз."),
+      else: fail(job, inst, why, :not_started)
+  end
+
+  # A refusal for money (empty balance, plan limit) was answered before the job
+  # was kept, so nothing ran and nothing is charged: the row goes back to the
+  # owner, and the same «Оплатить» works after a top-up until the request
+  # expires. `submitted_at` is cleared so it does not count toward the daily cap.
+  defp back_to_owner(job, why) do
+    {n, _} =
+      Repo.update_all(
+        from(j in Job, where: j.id == ^job.id and j.status == "submitting" and is_nil(j.gateway_job_id)),
+        set: [status: "awaiting_owner", submitted_at: nil, error: why, updated_at: now()]
+      )
+
+    n == 1
+  end
+
+  defp minutes_left(job) do
+    left = DateTime.diff(DateTime.add(job.inserted_at, @awaiting_ttl_s, :second), now(), :second)
+    max(div(left + 59, 60), 1)
   end
 
   # --- the poller's pass -----------------------------------------------------
