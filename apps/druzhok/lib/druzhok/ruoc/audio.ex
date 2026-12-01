@@ -3,7 +3,8 @@ defmodule Druzhok.Ruoc.Audio do
   ruoc-gateway's audio jobs under a bot's own key (spec `docs/superpowers/specs/2026-11-30-voice-music-design.md`, gateway
   contract): `POST /v1/audio/quote` for the price, `POST /v1/audio` with
   `max_kopecks` to start one, `GET /v1/videos/{id}` for its status and
-  `GET /v1/videos/{id}/content/0` for the file. An audio job is a video job at
+  `GET /v1/videos/{id}/content/0` for the file, `POST /v1/audio/references`
+  for a song's reference recording (free, kept 1 h). An audio job is a video job at
   the gateway: the same reservation, the same 90 min lifetime.
 
   Every call answers what the gateway said, unchanged in meaning; deciding
@@ -14,6 +15,9 @@ defmodule Druzhok.Ruoc.Audio do
 
   # The gateway gives a provider 60 s to accept a submit.
   @submit_timeout 75_000
+  # A submit with a reference: the gateway's Mureka upload (40 s) comes first.
+  @reference_submit_timeout 150_000
+  @reference_upload_timeout 45_000
   @read_timeout 30_000
   # A song can be tens of megabytes.
   @download_timeout 180_000
@@ -48,7 +52,8 @@ defmodule Druzhok.Ruoc.Audio do
   """
   def submit(key, request, max_kopecks, opts \\ []) do
     body = request |> Map.put("max_kopecks", max_kopecks) |> Jason.encode!()
-    timeout = Keyword.get(opts, :receive_timeout, @submit_timeout)
+    default = if Map.has_key?(request, "reference_id"), do: @reference_submit_timeout, else: @submit_timeout
+    timeout = Keyword.get(opts, :receive_timeout, default)
 
     case Client.post("/v1/audio", key, body, receive_timeout: timeout) do
       {:ok, 200, headers, resp} ->
@@ -60,6 +65,30 @@ defmodule Druzhok.Ruoc.Audio do
 
       {:ok, status, headers, resp} ->
         {:status, status, headers, resp}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  @doc """
+  Uploads a reference recording (mp3, at most 10 MB): `{:ok, "aref_…"}`,
+  `{:status, status, headers, body}` (413 `reference_too_large`, 400
+  `reference_format`, 429) or `{:error, reason}`. Free: nothing is charged
+  whatever the outcome.
+  """
+  def upload_reference(key, mp3, opts \\ []) do
+    timeout = Keyword.get(opts, :receive_timeout, @reference_upload_timeout)
+
+    case Client.post_raw("/v1/audio/references", key, "audio/mpeg", mp3, receive_timeout: timeout) do
+      {:ok, status, headers, body} when status in [200, 201] ->
+        case Jason.decode(body) do
+          {:ok, %{"id" => "aref_" <> _ = id}} -> {:ok, id}
+          _ -> {:status, 502, headers, body}
+        end
+
+      {:ok, status, headers, body} ->
+        {:status, status, headers, body}
 
       {:error, reason} ->
         {:error, reason}

@@ -70,7 +70,7 @@ export default function Music({ token, onClose }: { token: string; onClose: () =
 
   return (
     <>
-      <h1 className="screen-title">Песня</h1>
+      <h1 className="screen-title">{job.reference ? "Песня по вашей записи" : "Песня"}</h1>
       <section className="card">
         <dl className="pairs">
           <div>
@@ -81,6 +81,12 @@ export default function Music({ token, onClose }: { token: string; onClose: () =
             <div>
               <dt>Слова</dt>
               <dd className="song__lyrics">{job.lyrics}</dd>
+            </div>
+          ) : null}
+          {job.reference ? (
+            <div>
+              <dt>Основа</dt>
+              <dd>Ваша запись: на неё ответило сообщение с кнопкой «Оплатить»</dd>
             </div>
           ) : null}
           <div>

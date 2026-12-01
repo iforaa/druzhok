@@ -1,4 +1,5 @@
-druzhok ALL=(root) NOPASSWD: /usr/local/sbin/druzhok-ctl, /usr/local/lib/druzhok/tenant-fs, /usr/local/lib/druzhok/docs-convert
+druzhok ALL=(root) NOPASSWD: /usr/local/sbin/druzhok-ctl, /usr/local/lib/druzhok/tenant-fs, /usr/local/lib/druzhok/docs-convert, /usr/local/lib/druzhok/audio-convert
 Defaults!/usr/local/sbin/druzhok-ctl !requiretty
 Defaults!/usr/local/lib/druzhok/tenant-fs !requiretty
 Defaults!/usr/local/lib/druzhok/docs-convert !requiretty
+Defaults!/usr/local/lib/druzhok/audio-convert !requiretty

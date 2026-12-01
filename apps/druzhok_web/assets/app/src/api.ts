@@ -261,6 +261,8 @@ export interface MusicJob {
   duration: number | null
   model: string
   model_name: string
+  /** Made from the owner's recording (the «Оплатить» message replies to it). */
+  reference: boolean
   price: string
   error: string | null
   expires_at: string | null

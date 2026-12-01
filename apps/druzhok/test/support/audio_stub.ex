@@ -3,18 +3,19 @@ defmodule Druzhok.AudioStub do
   ruoc's audio jobs on a `Druzhok.RuocStub`'s Bypass: `POST /v1/audio/quote`
   (7 kopecks per call unless set), `POST /v1/audio` (ids `job-1`, `job-2`…),
   `GET /v1/videos/:id` (completed unless set) and its `content/0`
-  (`"AUDIO:<id>"`, `audio/mpeg`).
+  (`"AUDIO:<id>"`, `audio/mpeg`), `POST /v1/audio/references` (201, ids
+  `aref_1`, `aref_2`…; recorded as `%{"raw" => body, "content_type" => …}`).
 
   `set/3` changes what comes next: `:quotes` and `:submits` are queues of
   `{status, body}` answers used before the defaults, `:status` a map of job id
   to a status (or a list of statuses, one per read, the last repeated; `{:http, code}`
-  makes the read fail).
+  makes the read fail). `:references` is a queue like `:submits`.
   """
 
   alias Druzhok.RuocStub
 
   def start(%{bypass: bypass} = stub) do
-    {:ok, state} = Agent.start(fn -> %{n: 0, quotes: [], submits: [], status: %{}, content: %{}} end)
+    {:ok, state} = Agent.start(fn -> %{n: 0, refs: 0, quotes: [], submits: [], references: [], status: %{}, content: %{}} end)
     ExUnit.Callbacks.on_exit(fn -> if Process.alive?(state), do: Agent.stop(state) end)
 
     Bypass.stub(bypass, "POST", "/v1/audio/quote", fn conn ->
@@ -23,6 +24,24 @@ defmodule Druzhok.AudioStub do
       case pop(state, :quotes) do
         nil -> RuocStub.reply(conn, 200, %{"kopecks" => 7})
         {status, body} -> RuocStub.reply(conn, status, body)
+      end
+    end)
+
+    Bypass.stub(bypass, "POST", "/v1/audio/references", fn conn ->
+      {:ok, raw, conn} = Plug.Conn.read_body(conn, length: 20_000_000)
+      [type] = Plug.Conn.get_req_header(conn, "content-type")
+
+      Agent.update(stub.calls, &[
+        %{route: "POST /v1/audio/references", params: %{"raw" => raw, "content_type" => type}, headers: conn.req_headers,
+          path: conn.request_path, query: conn.query_string} | &1])
+
+      case pop(state, :references) do
+        nil ->
+          n = Agent.get_and_update(state, &{&1.refs + 1, %{&1 | refs: &1.refs + 1}})
+          RuocStub.reply(conn, 201, %{"id" => "aref_#{n}", "expires_at" => "2026-12-01T20:00:00Z"})
+
+        {status, body} ->
+          RuocStub.reply(conn, status, body)
       end
     end)
 

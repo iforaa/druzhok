@@ -5,7 +5,7 @@ defmodule Druzhok.MusicTest do
 
   import Ecto.Query
   alias Druzhok.{AudioStub, Instance, Music, Repo, RuocStub, Settings}
-  alias Druzhok.Music.Job
+  alias Druzhok.Music.{Job, Recordings}
 
   @token "123:abc"
   @owner 456
@@ -17,6 +17,9 @@ defmodule Druzhok.MusicTest do
     for {k, v} <- [public_host: "panel.test", music_submit: :sync],
         do: Application.put_env(:druzhok, k, v)
 
+    # The recording converter's --inner part, without ffmpeg.
+    Application.put_env(:druzhok, :audio_convert, script: Path.expand("../support/fake_audio_convert.sh", __DIR__))
+
     n = System.unique_integer([:positive])
 
     inst =
@@ -27,11 +30,13 @@ defmodule Druzhok.MusicTest do
         telegram_token: @token,
         owner_telegram_id: @owner,
         ruoc_api_key: "ruoc_key_music#{n}",
+        telegram_mode: "webhook",
         active: false
       })
 
     on_exit(fn ->
-      for k <- [:public_host, :music_submit, :music_max_bytes], do: Application.delete_env(:druzhok, k)
+      for k <- [:public_host, :music_submit, :music_max_bytes, :audio_convert], do: Application.delete_env(:druzhok, k)
+      Recordings.clear(inst.id)
       Settings.set("music_default_model", "")
       Repo.delete_all(from(j in Job, where: j.instance_id == ^inst.id))
       Repo.delete_all(from(i in Instance, where: i.id == ^inst.id))
@@ -40,17 +45,20 @@ defmodule Druzhok.MusicTest do
     %{stub: stub, tg: telegram, inst: inst}
   end
 
-  # Telegram on Bypass: every call recorded as {method, raw body}.
+  # Telegram on Bypass: every call recorded as {method, raw body}. getFile names
+  # `voice/<file_id>.oga`; the download serves `files`' bytes for that file id.
   defp telegram_stub do
     bypass = Bypass.open()
     {:ok, calls} = Agent.start(fn -> [] end)
     {:ok, fail} = Agent.start(fn -> MapSet.new() end)
+    {:ok, files} = Agent.start(fn -> %{} end)
     prev = Application.get_env(:druzhok, :telegram_api_base)
     Application.put_env(:druzhok, :telegram_api_base, "http://localhost:#{bypass.port}")
 
     on_exit(fn ->
       Agent.stop(calls)
       Agent.stop(fail)
+      Agent.stop(files)
       if prev, do: Application.put_env(:druzhok, :telegram_api_base, prev), else: Application.delete_env(:druzhok, :telegram_api_base)
     end)
 
@@ -66,12 +74,32 @@ defmodule Druzhok.MusicTest do
         Agent.get(fail, &MapSet.member?(&1, method <> ":500")) ->
           Plug.Conn.resp(conn, 502, ~s({"ok":false,"error_code":502,"description":"Bad Gateway"}))
 
+        method == "getFile" and Agent.get(fail, &MapSet.member?(&1, "getFile:html")) ->
+          Plug.Conn.resp(conn, 200, "<html>oops</html>")
+
+        method == "getFile" ->
+          id = Jason.decode!(raw)["file_id"]
+          size = Agent.get(files, &Map.get(&1, {:size, id}))
+          result = %{"file_id" => id, "file_path" => "voice/#{id}.oga"}
+          result = if size, do: Map.put(result, "file_size", size), else: result
+          Plug.Conn.resp(conn, 200, Jason.encode!(%{"ok" => true, "result" => result}))
+
         true ->
           Plug.Conn.resp(conn, 200, ~s({"ok":true,"result":{"message_id":1}}))
       end
     end)
 
-    %{calls: calls, fail: fail}
+    Bypass.stub(bypass, "GET", "/file/:bot/voice/:name", fn conn ->
+      id = conn.path_info |> List.last() |> String.replace_suffix(".oga", "")
+      Agent.update(calls, &[{"download", id} | &1])
+
+      case Agent.get(files, &Map.get(&1, id, "OGG:#{id}")) do
+        {:http, code} -> Plug.Conn.resp(conn, code, "")
+        bytes -> Plug.Conn.resp(conn, 200, bytes)
+      end
+    end)
+
+    %{calls: calls, fail: fail, files: files}
   end
 
   defp tg_calls(%{calls: calls}, method),
@@ -86,19 +114,32 @@ defmodule Druzhok.MusicTest do
   defp submits(stub), do: RuocStub.calls(stub, "POST /v1/audio") |> Enum.map(& &1.params)
 
   describe "cleohub_music_models" do
-    test "lists the music models, ruoc's first marked best, with price texts", %{inst: inst} do
-      {:ok, text, %{models: [first, second]}} = Music.models_tool(inst)
+    test "lists only the models that take a recording (Mureka), the first marked best", %{inst: inst} do
+      {:ok, text, %{models: [first]}} = Music.models_tool(inst)
       assert first.id == "ruoc-mureka" and first.best and first.lyrics and first.seconds == nil
-      assert second.id == "ruoc-stable-audio" and not second.best and second.seconds == %{min: 5, max: 300}
       assert first.price == "15 ₽ за трек"
-      assert second.price == "0,10 ₽ за секунду (30 с — 3 ₽)"
       assert text =~ "лучшая"
+      refute text =~ "ruoc-stable-audio"
     end
 
-    test "Settings' music_default_model goes first", %{inst: inst} do
+    test "Settings' music_default_model goes first, and a model without a reference is never it", %{inst: inst, stub: stub} do
+      second = %{"id" => "ruoc-mureka-9.5", "name" => "Mureka 9.5", "operation" => "music", "format" => "mp3",
+        "kopecks_per_track" => 2700, "max_lyrics_chars" => 5000, "reference" => true}
+
+      Bypass.stub(stub.bypass, "GET", "/v1/audio/models", fn conn ->
+        RuocStub.reply(conn, 200, %{"models" => RuocStub.audio_models() ++ [second]})
+      end)
+
+      Druzhok.Ruoc.reset_audio_cache()
+      on_exit(&Druzhok.Ruoc.reset_audio_cache/0)
+
+      Settings.set("music_default_model", "ruoc-mureka-9.5")
+      {:ok, _text, %{models: [first, _]}} = Music.models_tool(inst)
+      assert first.id == "ruoc-mureka-9.5" and first.best
+
       Settings.set("music_default_model", "ruoc-stable-audio")
       {:ok, _text, %{models: [first, _]}} = Music.models_tool(inst)
-      assert first.id == "ruoc-stable-audio" and first.best
+      assert first.id == "ruoc-mureka"
     end
   end
 
@@ -124,21 +165,22 @@ defmodule Druzhok.MusicTest do
       assert submits(stub) == []
     end
 
-    test "a timed model gets its default length; wav and flac at most 4 min", %{inst: inst, stub: stub} do
-      assert {:ok, _, _} = ask(inst, %{"model" => "ruoc-stable-audio"})
-      assert only_job(inst).request["duration"] == 30
-      Repo.delete_all(from(j in Job, where: j.instance_id == ^inst.id))
-
-      assert {:error, msg} = ask(inst, %{"model" => "ruoc-stable-audio", "duration" => 300})
+    test "normalize: a timed model gets its default length; wav and flac at most 4 min; lyrics only where it sings" do
+      timed = Enum.find(RuocStub.audio_models(), &(&1["id"] == "ruoc-stable-audio"))
+      assert {:ok, %{"duration" => 30}} = Music.normalize(timed, "x", %{})
+      assert {:error, msg} = Music.normalize(timed, "x", %{"duration" => 300})
       assert msg =~ "от 5 до 240"
-      assert {:ok, _, _} = ask(inst, %{"model" => "ruoc-stable-audio", "duration" => 240})
-      assert [_, %{"duration" => 240}] = RuocStub.calls(stub, "POST /v1/audio/quote") |> Enum.map(& &1.params)
+      assert {:ok, %{"duration" => 240}} = Music.normalize(timed, "x", %{"duration" => 240})
+      assert {:error, msg} = Music.normalize(timed, "x", %{"lyrics" => "ла"})
+      assert msg =~ "без слов"
     end
 
-    test "refuses lyrics on an instrumental model, an unknown model, an empty description", %{inst: inst} do
-      assert {:error, msg} = ask(inst, %{"model" => "ruoc-stable-audio", "lyrics" => "ла"})
-      assert msg =~ "без слов"
+    test "refuses a model without a reference, an unknown model, an empty or too long description", %{inst: inst} do
+      assert {:error, msg} = ask(inst, %{"model" => "ruoc-stable-audio"})
+      assert msg =~ "Нет модели"
       assert {:error, _} = ask(inst, %{"model" => "nope"})
+      assert {:error, msg} = ask(inst, %{"description" => String.duplicate("а", 1001)})
+      assert msg =~ "1000"
       assert {:error, _} = ask(inst, %{"description" => "  "})
       assert Repo.all(from(j in Job, where: j.instance_id == ^inst.id)) == []
     end
@@ -313,13 +355,24 @@ defmodule Druzhok.MusicTest do
       assert length(submits(stub)) == 1
     end
 
-    test "a submitting row with no gateway id after 5 min is failed as unknown", %{inst: inst, job: job, tg: tg} do
-      recent = DateTime.add(DateTime.utc_now(), -3 * 60, :second)
-      Repo.update_all(from(j in Job, where: j.id == ^job.id), set: [status: "submitting", submitted_at: recent])
+    test "a submitting row never marked sent: after 8 min failed as not started (a restart mid-preparation)",
+         %{inst: inst, job: job, tg: tg} do
+      old = DateTime.add(DateTime.utc_now(), -9 * 60, :second)
+      Repo.update_all(from(j in Job, where: j.id == ^job.id), set: [status: "submitting", submitted_at: old])
+      Music.sweep()
+      assert %{status: "failed", error: "заказ не ушёл" <> _} = Repo.get!(Job, job.id)
+      text = List.last(messages(tg))["text"]
+      assert text =~ "Денег не списано" and not (text =~ "возможно")
+    end
+
+    test "a sent submitting row with no gateway id after 8 min is failed as unknown", %{inst: inst, job: job, tg: tg} do
+      # A reference's preparation and the 150 s submit fit well inside.
+      recent = DateTime.add(DateTime.utc_now(), -7 * 60, :second)
+      Repo.update_all(from(j in Job, where: j.id == ^job.id), set: [status: "submitting", submitted_at: recent, sent_at: recent])
       Music.sweep()
       assert Repo.get!(Job, job.id).status == "submitting"
 
-      old = DateTime.add(DateTime.utc_now(), -6 * 60, :second)
+      old = DateTime.add(DateTime.utc_now(), -9 * 60, :second)
       Repo.update_all(from(j in Job, where: j.id == ^job.id), set: [status: "submitting", submitted_at: old])
       Music.sweep()
       assert Repo.get!(Job, job.id).status == "failed"
@@ -463,6 +516,175 @@ defmodule Druzhok.MusicTest do
       start_supervised!(Druzhok.Music.Poller)
       wait_until(fn -> Repo.get!(Job, job.id).status == "done" end)
       assert [_] = tg_calls(tg, "sendAudio")
+    end
+  end
+
+  describe "a song from the owner's recording" do
+    # The owner's private voice notes, as the webhook keeps them.
+    defp record(inst, message_id, file_id) do
+      Recordings.note(inst, %{
+        "update_id" => message_id,
+        "message" => %{"message_id" => message_id, "from" => %{"id" => @owner}, "chat" => %{"id" => @owner, "type" => "private"},
+          "voice" => %{"file_id" => file_id, "duration" => 8}}
+      })
+    end
+
+    defp ask_ref(inst, n \\ 1, args \\ %{}), do: ask(inst, Map.merge(%{"reference" => n, "lyrics" => "мяу мяу"}, args))
+
+    defp references(stub), do: RuocStub.calls(stub, "POST /v1/audio/references") |> Enum.map(& &1.params)
+
+    test "the request keeps the recording, quotes without it and replies to it", %{inst: inst, stub: stub, tg: tg} do
+      record(inst, 10, "hum")
+      record(inst, 11, "ask")
+
+      assert {:ok, text, %{reference: true}} = ask_ref(inst, 2)
+      assert text =~ "по записи"
+
+      job = only_job(inst)
+      assert job.reference_file_id == "hum" and job.reference_message_id == 10
+      refute Map.has_key?(job.request, "reference_id")
+      assert [q] = RuocStub.calls(stub, "POST /v1/audio/quote") |> Enum.map(& &1.params)
+      refute Map.has_key?(q, "reference_id")
+
+      assert [%{"text" => msg, "reply_parameters" => reply}] = messages(tg)
+      assert msg == "Песня по этой записи: весёлая песня про кота, Mureka, 0,07 ₽"
+      assert reply == %{"message_id" => 10, "allow_sending_without_reply" => true}
+      assert {:ok, %{reference: true}} = Music.view(inst, job.token)
+      assert references(stub) == []
+    end
+
+    test "refused: no recording, no lyrics, a polling bot, a bad number", %{inst: inst} do
+      assert {:error, "Пришлите голосовое или аудиофайл с мелодией и попросите снова."} = ask_ref(inst)
+
+      record(inst, 10, "hum")
+      assert {:error, msg} = ask_ref(inst, 2)
+      assert msg =~ "Записей владельца сейчас 1"
+      assert {:error, "Для песни по записи нужен текст песни (lyrics)."} = ask(inst, %{"reference" => 1})
+      assert {:error, _} = ask_ref(inst, 4)
+      assert {:error, _} = ask_ref(inst, "1")
+      assert {:error, "Песня по записи у этого бота недоступна."} = ask_ref(%{inst | telegram_mode: "polling"})
+      assert Repo.all(from(j in Job, where: j.instance_id == ^inst.id)) == []
+    end
+
+    test "pay downloads, converts, uploads, then submits JSON with reference_id", %{inst: inst, stub: stub, tg: tg} do
+      record(inst, 10, "hum")
+      {:ok, _, _} = ask_ref(inst)
+      job = only_job(inst)
+
+      assert {:ok, %{state: "pending"}} = Music.pay(inst, job.token)
+      assert [%{"raw" => "MP3:OGG:hum", "content_type" => "audio/mpeg"}] = references(stub)
+
+      assert [%{"reference_id" => "aref_1", "lyrics" => "мяу мяу", "max_kopecks" => 7, "model" => "ruoc-mureka"}] =
+               submits(stub)
+
+      assert tg_calls(tg, "getFile") |> Enum.map(&Jason.decode!/1) == [%{"file_id" => "hum"}]
+      assert tg_calls(tg, "download") == ["hum"]
+      assert Repo.get!(Job, job.id).gateway_job_id == "job-1"
+    end
+
+    test "each step before the submit fails the row as not started, nothing submitted",
+         %{inst: inst, stub: stub, tg: tg} do
+      cases = [
+        {"getFile refused", fn -> Agent.update(tg.fail, &MapSet.put(&1, "getFile")) end, "Telegram не отдал файл"},
+        {"over 20 MB", fn -> Agent.update(tg.files, &Map.put(&1, {:size, "hum"}, 21 * 1024 * 1024)) end, "файл больше 20 МБ"},
+        {"download fails", fn -> Agent.update(tg.files, &Map.put(&1, "hum", {:http, 404})) end, "Telegram не отдал файл"},
+        {"unreadable", fn -> Agent.update(tg.files, &Map.put(&1, "hum", "BAD!")) end, "запись не удалось прочитать"},
+        {"conversion timed out", fn -> Agent.update(tg.files, &Map.put(&1, "hum", "SLOW")) end, "запись обрабатывалась слишком долго"},
+        {"no converter", fn -> Agent.update(tg.files, &Map.put(&1, "hum", "GONE")) end, "обработка записей сейчас недоступна"},
+        {"gateway: format", fn -> AudioStub.set(stub, :references, [{400, %{"error" => %{"type" => "reference_format", "message" => "x"}}}]) end,
+         "запись не удалось прочитать"},
+        {"gateway: too large", fn -> AudioStub.set(stub, :references, [{413, %{"error" => %{"type" => "reference_too_large", "message" => "x"}}}]) end,
+         "запись не удалось прочитать"},
+        {"gateway: busy", fn -> AudioStub.set(stub, :references, [{429, %{"error" => %{"type" => "rate_limited", "message" => "x"}}}]) end,
+         "слишком много записей"}
+      ]
+
+      for {name, arrange, why} <- cases do
+        Agent.update(tg.fail, fn _ -> MapSet.new() end)
+        Agent.update(tg.files, fn _ -> %{} end)
+        Recordings.clear(inst.id)
+        record(inst, 10, "hum")
+        {:ok, _, _} = ask_ref(inst)
+        job = only_job(inst)
+        arrange.()
+
+        Music.pay(inst, job.token)
+        row = Repo.get!(Job, job.id)
+        assert row.status == "failed", name
+        assert row.error == "не удалось подготовить запись: " <> why or String.starts_with?(row.error, "не удалось подготовить запись: " <> why), name
+        text = List.last(messages(tg))["text"]
+        assert text =~ "не началась" and text =~ "Денег не списано", name
+        assert submits(stub) == [], name
+        Repo.delete_all(from(j in Job, where: j.instance_id == ^inst.id))
+      end
+    end
+
+    test "a recording over 20 MB is refused at request time", %{inst: inst} do
+      Recordings.note(inst, %{
+        "update_id" => 1,
+        "message" => %{"message_id" => 10, "from" => %{"id" => @owner}, "chat" => %{"id" => @owner, "type" => "private"},
+          "audio" => %{"file_id" => "big", "file_size" => 25 * 1024 * 1024}}
+      })
+
+      assert {:error, msg} = ask_ref(inst)
+      assert msg =~ "больше 20 МБ"
+    end
+
+    test "a crash while preparing fails the row as not started, never «возможно списано»", %{inst: inst, stub: stub, tg: tg} do
+      record(inst, 10, "hum")
+      {:ok, _, _} = ask_ref(inst)
+      job = only_job(inst)
+      # A getFile 200 that is not JSON makes the Telegram client raise.
+      Agent.update(tg.fail, &MapSet.put(&1, "getFile:html"))
+
+      Music.pay(inst, job.token)
+      assert %{status: "failed", error: "не удалось подготовить запись: сбой при обработке"} = Repo.get!(Job, job.id)
+      assert List.last(messages(tg))["text"] =~ "Денег не списано"
+      assert submits(stub) == []
+    end
+
+    test "a row the stale sweep ended while its recording was prepared is never sent", %{inst: inst, stub: stub} do
+      record(inst, 10, "hum")
+      {:ok, _, _} = ask_ref(inst)
+      job = only_job(inst)
+
+      Bypass.stub(stub.bypass, "POST", "/v1/audio/references", fn conn ->
+        Repo.update_all(from(j in Job, where: j.id == ^job.id), set: [status: "failed", error: "x"])
+        RuocStub.reply(conn, 201, %{"id" => "aref_9", "expires_at" => "2026-12-01T20:00:00Z"})
+      end)
+
+      Music.pay(inst, job.token)
+      assert submits(stub) == []
+      assert %{status: "failed", sent_at: nil} = Repo.get!(Job, job.id)
+    end
+
+    test "Mureka refusing the recording: not started, worded for the recording", %{inst: inst, stub: stub, tg: tg} do
+      record(inst, 10, "hum")
+      {:ok, _, _} = ask_ref(inst)
+      job = only_job(inst)
+      AudioStub.set(stub, :submits, [{422, %{"error" => %{"type" => "reference_refused", "message" => "x"}}}])
+
+      Music.pay(inst, job.token)
+      assert %{status: "failed", error: "сервис не принял запись (нужна запись не короче 30 секунд)"} = Repo.get!(Job, job.id)
+      assert List.last(messages(tg))["text"] =~ "Денег не списано"
+    end
+
+    test "a 402 with a recording goes back to the owner; the second pay prepares it again",
+         %{inst: inst, stub: stub, tg: tg} do
+      record(inst, 10, "hum")
+      {:ok, _, _} = ask_ref(inst)
+      job = only_job(inst)
+      AudioStub.set(stub, :submits, [{402, %{"error" => %{"type" => "insufficient_quota", "message" => "x"}}}])
+
+      Music.pay(inst, job.token)
+      assert %{status: "awaiting_owner", reference_file_id: "hum", reference_message_id: 10} = Repo.get!(Job, job.id)
+
+      # The recording may have left the in-memory list meanwhile: the row has what it needs.
+      Recordings.clear(inst.id)
+      assert {:ok, %{state: "pending"}} = Music.pay(inst, job.token)
+      assert [%{"reference_id" => "aref_1"}, %{"reference_id" => "aref_2"}] = submits(stub)
+      assert length(references(stub)) == 2
+      assert tg_calls(tg, "download") == ["hum", "hum"]
     end
   end
 

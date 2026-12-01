@@ -132,7 +132,7 @@ defmodule Druzhok.RuocStub do
     ]
   end
 
-  @doc "`GET /v1/audio/models`: three speech models, then two music models."
+  @doc "`GET /v1/audio/models`: three speech models, then two music models (only Mureka takes a reference)."
   def audio_models do
     [
       %{
@@ -182,7 +182,8 @@ defmodule Druzhok.RuocStub do
         "operation" => "music",
         "format" => "mp3",
         "kopecks_per_track" => 1500,
-        "max_lyrics_chars" => 3000
+        "max_lyrics_chars" => 3000,
+        "reference" => true
       },
       %{
         "id" => "ruoc-stable-audio",

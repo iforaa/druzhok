@@ -206,6 +206,14 @@ id -u cleo-docs >/dev/null 2>&1 || useradd --system --no-create-home --home-dir 
 install -d -m 0711 -o root -g root /var/lib/cleo-docs
 install -d -m 0771 -o root -g druzhok /var/lib/cleo-docs/jobs
 install -m 0755 -o root -g root "$OPS/docs-convert" /usr/local/lib/druzhok/docs-convert
+
+step "recording converter (songs from the owner's recording)"
+# One ffmpeg per recording (installed above), as cleo-audio, in docs-convert's
+# sandbox (Druzhok.Music.Convert). The jobs dir is druzhok's, as for documents.
+id -u cleo-audio >/dev/null 2>&1 || useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin cleo-audio
+install -d -m 0711 -o root -g root /var/lib/cleo-audio
+install -d -m 0771 -o root -g druzhok /var/lib/cleo-audio/jobs
+install -m 0755 -o root -g root "$OPS/audio-convert" /usr/local/lib/druzhok/audio-convert
 # Druzhok's file work in tenant dirs, done as the bot (Druzhok.TenantFiles).
 install -m 0755 -o root -g root "$OPS/../apps/druzhok/priv/tenant-fs/tenant_fs.py" /usr/local/lib/druzhok/tenant-fs
 # The backup's database copies, made as each file's owner (ops/druzhok-backup).

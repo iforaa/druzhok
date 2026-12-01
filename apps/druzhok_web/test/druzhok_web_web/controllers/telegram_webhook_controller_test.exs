@@ -77,6 +77,21 @@ defmodule DruzhokWebWeb.TelegramWebhookControllerTest do
     assert Inbox.pending_count(bot.id) == 1
   end
 
+  test "the owner's private voice is kept for a song «по записи»; others' are not", %{conn: conn, bot: bot} do
+    Repo.update!(Instance.changeset(bot, %{owner_telegram_id: 7}))
+    on_exit(fn -> Druzhok.Music.Recordings.clear(bot.id) end)
+
+    voice = fn update_id, message_id, from ->
+      %{"update_id" => update_id,
+        "message" => %{"message_id" => message_id, "from" => %{"id" => from}, "chat" => %{"id" => from, "type" => "private"},
+          "voice" => %{"file_id" => "f#{message_id}", "duration" => 12}}}
+    end
+
+    assert response(push(conn, bot.name, voice.(601, 10, 7), "sekret"), 200) == ""
+    assert response(push(build_conn(), bot.name, voice.(602, 11, 8), "sekret"), 200) == ""
+    assert [%{message_id: 10, file_id: "f10", kind: "voice"}] = Druzhok.Music.Recordings.list(bot.id)
+  end
+
   test "a body without an update_id is a 400", %{conn: conn, bot: bot} do
     assert response(push(conn, bot.name, %{"message" => %{}}, "sekret"), 400)
     assert Inbox.pending_count(bot.id) == 0

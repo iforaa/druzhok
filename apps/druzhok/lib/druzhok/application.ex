@@ -30,6 +30,10 @@ defmodule Druzhok.Application do
           Druzhok.Speech.Jobs,
           # A song's submit after the owner's «Оплатить» (Druzhok.Music.pay/2).
           {Task.Supervisor, name: Druzhok.Music.TaskSup},
+          # The owners' last recordings, for a song «по записи» (the webhook keeps them).
+          Druzhok.Music.Recordings,
+          # At most 2 recording conversions at a time (Druzhok.Music.Convert).
+          Druzhok.Music.Convert.Slots,
           # Warm ruoc's model catalogue: a bot start reads it from the cache
           # without waiting (Runtime.Hermes sync_image_input_mode).
           {Task, &Druzhok.Ruoc.models/0}
@@ -46,7 +50,7 @@ defmodule Druzhok.Application do
   defp manager_bot do
     if Application.get_env(:druzhok, :manager_bot, true) do
       # Songs (Druzhok.Music): one poller, or a one-off BEAM would deliver twice.
-      [Druzhok.ManagerBot, check_scripts(), sweep_docs_jobs()] ++ music_poller() ++ backfill()
+      [Druzhok.ManagerBot, check_scripts(), sweep_docs_jobs(), sweep_audio_jobs()] ++ music_poller() ++ backfill()
     else
       []
     end
@@ -60,6 +64,11 @@ defmodule Druzhok.Application do
   # BEAM would delete the dir of a job the service is converting.
   defp sweep_docs_jobs do
     Supervisor.child_spec({Task, &Druzhok.Docs.sweep/0}, id: :docs_sweep)
+  end
+
+  # The same for a song's recording conversions (Druzhok.Music.Convert).
+  defp sweep_audio_jobs do
+    Supervisor.child_spec({Task, &Druzhok.Music.Convert.sweep/0}, id: :audio_sweep)
   end
 
   # A stale save script or tenant-fs helper on the box is said loudly at boot.

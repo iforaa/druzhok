@@ -144,6 +144,12 @@ if System.get_env("DRUZHOK_HOST") == "systemd" do
   config :druzhok, :docs,
     runner: Druzhok.Docs.Runner.Systemd,
     jobs_root: "/var/lib/cleo-docs/jobs"
+
+  # A song's reference recording: ffmpeg in the same sandbox, as cleo-audio
+  # (ops/audio-convert). Dev runs the script's --inner part locally.
+  config :druzhok, :audio_convert,
+    runner: Druzhok.Music.Convert.Runner.Systemd,
+    jobs_root: "/var/lib/cleo-audio/jobs"
 end
 
 # Dev: point at a local hermes venv. Tests keep the fake from config/test.exs.

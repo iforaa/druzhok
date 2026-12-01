@@ -170,6 +170,18 @@ cmp -s "$ops/docs-convert" /usr/local/lib/druzhok/docs-convert || { echo "/usr/l
 [ "$(stat -c %U /usr/local/lib/druzhok/docs-convert)" = root ] || { echo "the docs-convert wrapper is not root's"; exit 1; }
 [ -x /usr/lib/libreoffice/program/soffice ] || { echo "LibreOffice missing: apt-get install libreoffice-core-nogui libreoffice-writer-nogui libreoffice-calc-nogui libreoffice-impress-nogui"; exit 1; }
 id -u cleo-docs >/dev/null 2>&1 || { echo "no cleo-docs user"; exit 1; }
+# A song's recording (Druzhok.Music.Convert): a 3 s voice note must come back as a 32 s mp3.
+cmp -s "$ops/audio-convert" /usr/local/lib/druzhok/audio-convert || { echo "/usr/local/lib/druzhok/audio-convert is missing or stale"; exit 1; }
+[ "$(stat -c %U /usr/local/lib/druzhok/audio-convert)" = root ] || { echo "the audio-convert wrapper is not root's"; exit 1; }
+id -u cleo-audio >/dev/null 2>&1 || { echo "no cleo-audio user"; exit 1; }
+audio_job=/var/lib/cleo-audio/jobs/smoke$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
+install -d -m 0700 "$audio_job" "$audio_job/in" "$audio_job/out"
+ffmpeg -nostdin -loglevel error -f lavfi -i "sine=frequency=440:duration=3" -c:a libopus -f ogg "$audio_job/in/input"
+audio_out=$(/usr/local/lib/druzhok/audio-convert "$audio_job") || { rm -rf "$audio_job"; echo "audio-convert failed"; exit 1; }
+audio_len=$(ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 "$audio_out")
+rm -rf "$audio_job"
+awk -v d="$audio_len" 'BEGIN { exit !(d >= 30 && d <= 33) }' || { echo "audio-convert gave $audio_len s"; exit 1; }
+echo "audio-convert ok ($audio_len s)"
 # In the bot's workspace, not /tmp: druzhok-ctl exec has its own private /tmp,
 # which this script (root, outside it) cannot see. Made by the bot, removed by
 # this script whatever happens.
