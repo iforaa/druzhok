@@ -355,10 +355,20 @@ defmodule Druzhok.MusicTest do
       assert length(submits(stub)) == 1
     end
 
-    test "a submitting row with no gateway id after 8 min is failed as unknown", %{inst: inst, job: job, tg: tg} do
+    test "a submitting row never marked sent: after 8 min failed as not started (a restart mid-preparation)",
+         %{inst: inst, job: job, tg: tg} do
+      old = DateTime.add(DateTime.utc_now(), -9 * 60, :second)
+      Repo.update_all(from(j in Job, where: j.id == ^job.id), set: [status: "submitting", submitted_at: old])
+      Music.sweep()
+      assert %{status: "failed", error: "заказ не ушёл" <> _} = Repo.get!(Job, job.id)
+      text = List.last(messages(tg))["text"]
+      assert text =~ "Денег не списано" and not (text =~ "возможно")
+    end
+
+    test "a sent submitting row with no gateway id after 8 min is failed as unknown", %{inst: inst, job: job, tg: tg} do
       # A reference's preparation and the 150 s submit fit well inside.
       recent = DateTime.add(DateTime.utc_now(), -7 * 60, :second)
-      Repo.update_all(from(j in Job, where: j.id == ^job.id), set: [status: "submitting", submitted_at: recent])
+      Repo.update_all(from(j in Job, where: j.id == ^job.id), set: [status: "submitting", submitted_at: recent, sent_at: recent])
       Music.sweep()
       assert Repo.get!(Job, job.id).status == "submitting"
 
@@ -631,6 +641,21 @@ defmodule Druzhok.MusicTest do
       assert %{status: "failed", error: "не удалось подготовить запись: сбой при обработке"} = Repo.get!(Job, job.id)
       assert List.last(messages(tg))["text"] =~ "Денег не списано"
       assert submits(stub) == []
+    end
+
+    test "a row the stale sweep ended while its recording was prepared is never sent", %{inst: inst, stub: stub} do
+      record(inst, 10, "hum")
+      {:ok, _, _} = ask_ref(inst)
+      job = only_job(inst)
+
+      Bypass.stub(stub.bypass, "POST", "/v1/audio/references", fn conn ->
+        Repo.update_all(from(j in Job, where: j.id == ^job.id), set: [status: "failed", error: "x"])
+        RuocStub.reply(conn, 201, %{"id" => "aref_9", "expires_at" => "2026-12-01T20:00:00Z"})
+      end)
+
+      Music.pay(inst, job.token)
+      assert submits(stub) == []
+      assert %{status: "failed", sent_at: nil} = Repo.get!(Job, job.id)
     end
 
     test "Mureka refusing the recording: not started, worded for the recording", %{inst: inst, stub: stub, tg: tg} do

@@ -41,8 +41,10 @@ defmodule Druzhok.Music do
   @max_description 1000
   @caption_chars 60
   @awaiting_ttl_s 30 * 60
-  # Well past a submit's worst case: a reference's download, conversion and
-  # upload (at most 2.5 min), then 150 s for the submit, plus the pool wait.
+  # Well past a submit's worst case: a reference's getFile (35 s), download
+  # (30 s), slot wait (60 s), conversion (90 s, +30 s stop) and upload (45 s),
+  # about 5 min, then 150 s for the submit, plus the pool wait. A row never
+  # sent (`sent_at` nil) is failed as not started instead (a restart mid-way).
   @submit_stale_s 8 * 60
   @pending_cap_s 100 * 60
   @per_day 10
@@ -392,7 +394,7 @@ defmodule Druzhok.Music do
                     j.id == ^job.id and j.instance_id == ^inst.id and j.status == "awaiting_owner" and
                       j.inserted_at > ^cutoff
                 ),
-                set: [status: "submitting", submitted_at: now(), error: nil, updated_at: now()]
+                set: [status: "submitting", submitted_at: now(), sent_at: nil, error: nil, updated_at: now()]
               )
 
             if n != 1, do: Repo.rollback(:not_awaiting)
@@ -489,12 +491,12 @@ defmodule Druzhok.Music do
             # Prepared again at every submit (a second «Оплатить» after a 402 too):
             # the gateway keeps a reference 1 h, and nothing of it is stored here.
             case Reference.prepare(inst, job.reference_file_id) do
-              {:ok, ref} -> Audio.submit(inst.ruoc_api_key, Map.put(job.request, "reference_id", ref), job.quoted_kopecks)
+              {:ok, ref} -> send_paid(inst, job, Map.put(job.request, "reference_id", ref))
               {:error, why} -> {:not_prepared, why}
             end
 
           true ->
-            Audio.submit(inst.ruoc_api_key, job.request, job.quoted_kopecks)
+            send_paid(inst, job, job.request)
         end
 
       case outcome do
@@ -532,6 +534,10 @@ defmodule Druzhok.Music do
         {:not_prepared, why} ->
           fail(job, inst, "не удалось подготовить запись: " <> why, :not_started)
 
+        # The stale sweep ended the row while the recording was prepared: nothing sent.
+        :no_longer_submitting ->
+          Logger.warning("[music] #{inst.name} job #{id}: row ended before the submit, not sent")
+
         {:error, reason} ->
           if Audio.sent?(reason) do
             Logger.error("[music] #{inst.name} job #{id}: submit outcome unknown: #{inspect(reason) |> String.slice(0, 200)}")
@@ -545,6 +551,20 @@ defmodule Druzhok.Music do
     end
   rescue
     e -> Logger.error("[music] job #{id}: submit crashed: #{Exception.message(e)}")
+  end
+
+  # The paid submit, once the row is marked sent (only while it is still
+  # submitting and unsent: a row the stale sweep ended is never sent).
+  defp send_paid(inst, job, request) do
+    {n, _} =
+      Repo.update_all(
+        from(j in Job, where: j.id == ^job.id and j.status == "submitting" and is_nil(j.gateway_job_id) and is_nil(j.sent_at)),
+        set: [sent_at: now(), updated_at: now()]
+      )
+
+    if n == 1,
+      do: Audio.submit(inst.ruoc_api_key, request, job.quoted_kopecks),
+      else: :no_longer_submitting
   end
 
   # The row was failed as «возможно списано» while its submit was still out.
@@ -600,7 +620,7 @@ defmodule Druzhok.Music do
     {n, _} =
       Repo.update_all(
         from(j in Job, where: j.id == ^job.id and j.status == "submitting" and is_nil(j.gateway_job_id)),
-        set: [status: "awaiting_owner", submitted_at: nil, error: why, updated_at: now()]
+        set: [status: "awaiting_owner", submitted_at: nil, sent_at: nil, error: why, updated_at: now()]
       )
 
     n == 1
@@ -649,6 +669,8 @@ defmodule Druzhok.Music do
     |> Enum.each(fn job ->
       case Repo.get(Instance, job.instance_id) do
         nil -> :ok
+        # Never sent: druzhok restarted while the recording was prepared.
+        inst when is_nil(job.sent_at) -> fail(job, inst, "заказ не ушёл в сервис (сбой у нас), попросите бота ещё раз", :not_started, unsent: true)
         inst -> fail(job, inst, @unknown, :unknown, still_submitting: true)
       end
     end)
@@ -773,9 +795,16 @@ defmodule Druzhok.Music do
   # sweep must never end a row its slow submit just moved to pending).
   defp mark(job, status, error, opts \\ []) do
     q =
-      if opts[:still_submitting],
-        do: from(j in Job, where: j.id == ^job.id and j.status == "submitting" and is_nil(j.gateway_job_id)),
-        else: from(j in Job, where: j.id == ^job.id and j.status in ^Job.unfinished())
+      cond do
+        opts[:unsent] ->
+          from(j in Job, where: j.id == ^job.id and j.status == "submitting" and is_nil(j.gateway_job_id) and is_nil(j.sent_at))
+
+        opts[:still_submitting] ->
+          from(j in Job, where: j.id == ^job.id and j.status == "submitting" and is_nil(j.gateway_job_id))
+
+        true ->
+          from(j in Job, where: j.id == ^job.id and j.status in ^Job.unfinished())
+      end
 
     {n, _} = Repo.update_all(q, set: [status: status, error: error, finished_at: now(), updated_at: now()])
 

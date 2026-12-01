@@ -218,7 +218,8 @@ Only models whose catalogue entry has `reference: true` (Mureka) are listed and 
 required, webhook bots only): the webhook keeps the owner's last 3 private voice/audio/audio-document messages per bot
 (`Druzhok.Music.Recordings`, ETS, by `message_id`, 2 h, lost on restart); the row keeps `reference_file_id`/`reference_message_id`, the
 «Оплатить» message replies to the recording, and every submit (a second «Оплатить» after a 402 too) prepares it again before the paid
-JSON submit with `reference_id` (receive 150 s; stale `submitting` after 8 min): `getFile` + download (≤ 20 MB, 30 s), then
+JSON submit with `reference_id` (receive 150 s; `sent_at` is set just before any paid submit, so a row stale after 8 min without it
+was never sent and fails «не началась», with it «возможно списано»): `getFile` + download (≤ 20 MB, 30 s), then
 `sudo -n /usr/local/lib/druzhok/audio-convert <job>` (`ops/audio-convert`: docs-convert's whole sandbox as `cleo-audio`, MemoryMax 256M,
 60 s, LimitFSIZE 30M; jobs in `/var/lib/cleo-audio/jobs`; format from the magic, mp3 mono 44.1 kHz, first 60 s, looped to 32 s under 31 s),
 then `POST /v1/audio/references` (free). A failure there fails the row «не удалось подготовить запись: …», nothing charged.

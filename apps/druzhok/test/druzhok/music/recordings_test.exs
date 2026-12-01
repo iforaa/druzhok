@@ -65,10 +65,10 @@ defmodule Druzhok.Music.RecordingsTest do
     Recordings.note(inst, update(1, voice(1)))
     Application.put_env(:druzhok, :music_recording_ttl_s, 0)
     assert Recordings.get(inst.id, 1) == nil
-    Recordings.note(inst, update(1, voice(1)))
+    # A redelivery carrying other media: were it taken, the file id would change.
+    Recordings.note(inst, update(1, voice(9)))
     Application.delete_env(:druzhok, :music_recording_ttl_s)
-    assert [%{message_id: 1}] = Recordings.list(inst.id)
-    assert length(Recordings.list(inst.id)) == 1
+    assert [%{message_id: 1, file_id: "v1"}] = Recordings.list(inst.id)
   end
 
   test "bots are kept apart", %{inst: inst} do

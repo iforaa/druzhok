@@ -34,6 +34,8 @@ defmodule Druzhok.Music.Job do
     field(:reference_message_id, :integer)
     field(:gateway_job_id, :string)
     field(:submitted_at, :utc_datetime_usec)
+    # Set just before the paid submit goes out; nil while a reference is prepared.
+    field(:sent_at, :utc_datetime_usec)
     field(:error, :string)
     field(:finished_at, :utc_datetime_usec)
     timestamps(type: :utc_datetime_usec)

@@ -8,9 +8,10 @@
 # and an empty out/. It is handed to cleo-audio, and ffmpeg runs in a transient
 # unit with docs-convert's whole sandbox (no network, nothing writable but the
 # job dir, gone when the job ends, in system-hermes.slice); only MemoryMax,
-# RuntimeMaxSec and LimitFSIZE differ. Inside, this same script runs with
-# --inner: the input's format is chosen from its first bytes (ogg, mp3, mp4,
-# wav, flac; anything else is refused), ffmpeg reads only files, and the result
+# RuntimeMaxSec and LimitFSIZE differ, plus a tmpfs over the jobs root with
+# only this job bound in. Inside, this same script runs with
+# --inner: the input's format is chosen from its first bytes (ogg, ADTS aac,
+# mp3, mp4, wav, flac; anything else is refused), ffmpeg reads only files, and the result
 # is mp3 mono 44.1 kHz 128 kbit/s, the first 60 s; under 31 s it is looped to
 # 32 s (Mureka refuses a reference shorter than 30 s).
 #
