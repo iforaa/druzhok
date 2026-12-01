@@ -11,8 +11,8 @@ defmodule Druzhok.Music do
   could forge a callback, never the owner's signed init data.
 
   `pay/2` flips the row to `submitting` in one conditional update (a token
-  pays once; a refusal for money gives the row back to the owner) and submits in the background with `max_kopecks` = the quoted
-  price. `Druzhok.Music.Poller` follows the job to the end and delivers the
+  pays once; a refusal for money gives the row back to the owner) and
+  submits in the background with `max_kopecks` = the quoted price. `Druzhok.Music.Poller` follows the job to the end and delivers the
   file to the owner with the bot's token. Nothing is ever submitted twice: a
   submit whose outcome is unknown fails the row as «возможно списано».
 
@@ -136,6 +136,7 @@ defmodule Druzhok.Music do
 
   defp no_unfinished(inst) do
     expire_stale(inst.id)
+    drop_refused(inst.id)
 
     if Repo.exists?(from(j in Job, where: j.instance_id == ^inst.id and j.status in ^Job.unfinished())),
       do: {:error, "Предыдущая песня ещё ждёт подтверждения владельца или делается. Новую можно заказать после неё."},
@@ -511,7 +512,7 @@ defmodule Druzhok.Music do
 
     money? = status == 402 or type == "usage_limit_reached"
 
-    if money? and back_to_owner(job, why),
+    if money? and seconds_left(job) > 0 and back_to_owner(job, why),
       do: tell(inst, "Песня «#{job.caption}» не оплачена: #{why}. Денег не списано. " <>
         "Заказ ждёт ещё #{minutes_left(job)} мин: пополните баланс и нажмите «Оплатить» в том же сообщении ещё раз."),
       else: fail(job, inst, why, :not_started)
@@ -531,10 +532,9 @@ defmodule Druzhok.Music do
     n == 1
   end
 
-  defp minutes_left(job) do
-    left = DateTime.diff(DateTime.add(job.inserted_at, @awaiting_ttl_s, :second), now(), :second)
-    max(div(left + 59, 60), 1)
-  end
+  defp seconds_left(job), do: DateTime.diff(DateTime.add(job.inserted_at, @awaiting_ttl_s, :second), now(), :second)
+
+  defp minutes_left(job), do: max(div(seconds_left(job) + 59, 60), 1)
 
   # --- the poller's pass -----------------------------------------------------
 
@@ -550,6 +550,13 @@ defmodule Druzhok.Music do
     |> Repo.all()
     |> Task.async_stream(&follow/1, max_concurrency: 4, timeout: 600_000, on_timeout: :kill_task)
     |> Stream.run()
+  end
+
+  # A song refused for money waits for the owner's second «Оплатить»; a new
+  # request from the bot replaces it instead of being refused by the lock.
+  defp drop_refused(instance_id) do
+    from(j in Job, where: j.instance_id == ^instance_id and j.status == "awaiting_owner" and not is_nil(j.error))
+    |> Repo.update_all(set: [status: "expired", finished_at: now(), updated_at: now()])
   end
 
   # `instance_id` nil: every bot's.

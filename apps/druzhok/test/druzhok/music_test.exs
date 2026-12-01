@@ -285,6 +285,24 @@ defmodule Druzhok.MusicTest do
       assert {:ok, _, _} = ask(inst)
     end
 
+    test "a new request from the bot replaces a song refused for money", %{inst: inst, job: job, stub: stub} do
+      AudioStub.set(stub, :submits, [{402, %{"error" => %{"type" => "insufficient_quota", "message" => "x"}}}])
+      Music.pay(inst, job.token)
+      assert Repo.get!(Job, job.id).status == "awaiting_owner"
+      assert {:ok, _, _} = ask(inst)
+      assert Repo.get!(Job, job.id).status == "expired"
+      assert {:error, 409, _, _} = Music.pay(inst, job.token)
+    end
+
+    test "a 402 after the request's 30 min fails it instead of offering a retry", %{inst: inst, job: job, stub: stub, tg: tg} do
+      old = DateTime.add(DateTime.utc_now(), -31 * 60, :second)
+      Repo.update_all(from(j in Job, where: j.id == ^job.id), set: [status: "submitting", submitted_at: DateTime.utc_now(), inserted_at: old])
+      AudioStub.set(stub, :submits, [{402, %{"error" => %{"type" => "insufficient_quota", "message" => "x"}}}])
+      Music.submit(job.id)
+      assert Repo.get!(Job, job.id).status == "failed"
+      assert List.last(messages(tg))["text"] =~ "не началась"
+    end
+
     test "an unknown outcome is never resubmitted", %{inst: inst, job: job, stub: stub, tg: tg} do
       AudioStub.set(stub, :submits, [{502, %{"error" => %{"type" => "upstream_error", "message" => "x"}}}])
       Music.pay(inst, job.token)
