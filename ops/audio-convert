@@ -1,0 +1,187 @@
+#!/usr/bin/env bash
+# audio-convert <job dir>: the owner's recording made into a Mureka reference
+# for druzhok (Druzhok.Music.Convert.Runner.Systemd), installed root-owned at
+# /usr/local/lib/druzhok/audio-convert and run through sudo (ops/sudoers-druzhok).
+#
+# The job dir is druzhok's: /var/lib/cleo-audio/jobs/<random>/ with one file
+# in/input (a file, not a pipe: an M4A whose index comes last needs seeking)
+# and an empty out/. It is handed to cleo-audio, and ffmpeg runs in a transient
+# unit with docs-convert's whole sandbox (no network, nothing writable but the
+# job dir, gone when the job ends, in system-hermes.slice); only MemoryMax,
+# RuntimeMaxSec and LimitFSIZE differ. Inside, this same script runs with
+# --inner: the input's format is chosen from its first bytes (ogg, mp3, mp4,
+# wav, flac; anything else is refused), ffmpeg reads only files, and the result
+# is mp3 mono 44.1 kHz 128 kbit/s, the first 60 s; under 31 s it is looped to
+# 32 s (Mureka refuses a reference shorter than 30 s).
+#
+# Prints the output path (out/reference.mp3) and exits 0; exits 3 when the
+# recording could not be read or converted, 4 when it ran out of time, 5 when
+# ffmpeg is not installed or the unit could not run it, 2 on bad arguments.
+# Druzhok deletes the job dir afterwards, whatever happened: the dir is handed
+# back to it (the user sudo ran this for) once nothing of the unit runs any more.
+#
+# audio-convert --stop <job dir>: stop that job's unit and hand the dir back.
+set -euo pipefail
+
+FFMPEG=/usr/bin/ffmpeg
+FFPROBE=/usr/bin/ffprobe
+USER_NAME=cleo-audio
+SELF=/usr/local/lib/druzhok/audio-convert
+# ffmpeg's own limit inside the unit; RuntimeMaxSec is the backstop.
+TIMEOUT_S=50
+
+die() { echo "audio-convert: $1" >&2; exit "${2:-2}"; }
+
+# --- inside the unit (or, in dev, as the developer) ---------------------------
+
+inner() {
+  local job=$1
+  [ "$(id -u)" -ne 0 ] || die "--inner never runs as root"
+  # Dev only (Runner.Local, never root): the developer's own ffmpeg.
+  FFMPEG=${AUDIO_CONVERT_FFMPEG:-$FFMPEG}
+  FFPROBE=${AUDIO_CONVERT_FFPROBE:-$FFPROBE}
+  [ -x "$FFMPEG" ] && [ -x "$FFPROBE" ] || die "ffmpeg is not installed ($FFMPEG)" 5
+
+  local in="$job/in/input" clip="$job/out/clip.mp3" out="$job/out/reference.mp3"
+  [ -f "$in" ] && [ ! -L "$in" ] || die "no input" 3
+
+  local magic fmt
+  magic=$(head -c 12 -- "$in" | od -An -tx1 | tr -d ' \n')
+  case "$magic" in
+    4f676753*) fmt=ogg;;                       # OggS (Telegram voice: opus)
+    fff[0189]*) fmt=aac;;                      # ADTS AAC (with or without CRC)
+    494433*|ff[ef]*) fmt=mp3;;                 # ID3, MPEG frame sync
+    ????????66747970*) fmt=mp4;;               # ....ftyp (m4a)
+    52494646????????57415645*) fmt=wav;;       # RIFF....WAVE
+    664c6143*) fmt=flac;;                      # fLaC
+    *) die "not a recording ffmpeg is allowed to read" 3;;
+  esac
+
+  # -protocol_whitelist file: no playlist or concat reaching anything else.
+  "$FFMPEG" -nostdin -hide_banner -loglevel error -protocol_whitelist file \
+    -f "$fmt" -i "$in" -map 0:a:0 -vn -sn -dn -t 60 \
+    -ac 1 -ar 44100 -c:a libmp3lame -b:a 128k -map_metadata -1 -f mp3 "$clip" \
+    || die "ffmpeg could not convert the recording" 3
+
+  local dur
+  dur=$("$FFPROBE" -v error -protocol_whitelist file -f mp3 -show_entries format=duration \
+    -of default=noprint_wrappers=1:nokey=1 "$clip") || die "ffprobe failed" 3
+  [[ "$dur" =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "no duration" 3
+  awk -v d="$dur" 'BEGIN { exit !(d >= 0.5) }' || die "recording too short to use" 3
+
+  if awk -v d="$dur" 'BEGIN { exit !(d < 31) }'; then
+    "$FFMPEG" -nostdin -hide_banner -loglevel error -protocol_whitelist file \
+      -stream_loop -1 -f mp3 -i "$clip" -t 32 \
+      -ac 1 -ar 44100 -c:a libmp3lame -b:a 128k -map_metadata -1 -f mp3 "$out" \
+      || die "ffmpeg could not loop the recording" 3
+    rm -f -- "$clip"
+  else
+    mv -- "$clip" "$out"
+  fi
+
+  echo "$out"
+}
+
+if [ "${1:-}" = --inner ]; then
+  [ $# -eq 2 ] || die "usage: audio-convert --inner <job dir>"
+  inner "$2"
+  exit 0
+fi
+
+# --- the root wrapper -----------------------------------------------------------
+
+[ "$(id -u)" -eq 0 ] || die "must run as root"
+
+# Give the job dir back to the user sudo ran this for. -h and -P: a link is
+# chowned itself, never followed, whatever was put in the dir meanwhile.
+hand_back() {
+  local uid=${SUDO_UID:-}
+  [[ "$uid" =~ ^[1-9][0-9]*$ ]] || return 0
+  [ -d "$1" ] && [ ! -L "$1" ] || return 0
+  chown -h -R -P "$uid" -- "$1" 2>/dev/null || true
+}
+
+job_re='^/var/lib/cleo-audio/jobs/([A-Za-z0-9_-]{16,})$'
+
+if [ "${1:-}" = --stop ]; then
+  [ $# -eq 2 ] || die "usage: audio-convert --stop <job dir>"
+  [[ "$2" =~ $job_re ]] || die "bad job dir"
+  systemctl stop "cleo-audio-${BASH_REMATCH[1]}.service" 2>/dev/null || true
+  hand_back "$2"
+  exit 0
+fi
+
+[ $# -eq 1 ] || die "usage: audio-convert <job dir>"
+job=$1
+
+[[ "$job" =~ $job_re ]] || die "bad job dir"
+id=${BASH_REMATCH[1]}
+[ -d "$job" ] && [ ! -L "$job" ] || die "no job dir"
+[ -x "$FFMPEG" ] && [ -x "$FFPROBE" ] || die "ffmpeg is not installed ($FFMPEG)" 5
+[ "$(readlink -f "$0")" = "$SELF" ] || die "must run as $SELF" 5
+
+# Exactly one plain input file, named by druzhok; nothing else in the dir.
+[ -d "$job/in" ] && [ ! -L "$job/in" ] || die "no input dir"
+[ -d "$job/out" ] && [ ! -L "$job/out" ] || die "no output dir"
+mapfile -t inputs < <(find "$job/in" -mindepth 1 -maxdepth 1)
+[ "${#inputs[@]}" -eq 1 ] && [ "${inputs[0]}" = "$job/in/input" ] || die "need exactly in/input"
+[ -f "$job/in/input" ] && [ ! -L "$job/in/input" ] || die "input is not a plain file"
+[ -z "$(find "$job" -mindepth 1 -type l -print -quit)" ] || die "links in the job dir"
+[ -z "$(find "$job/out" -mindepth 1 -print -quit)" ] || die "output dir not empty"
+
+chown -h -R -P "$USER_NAME:$USER_NAME" -- "$job"
+chmod 0700 "$job"
+# systemd-run --wait returns when the unit is gone, so by any exit from here
+# on nothing runs as cleo-audio in the dir.
+trap 'hand_back "$job"' EXIT
+
+status=0
+started=$SECONDS
+# The same property set as docs-convert; MemoryMax, RuntimeMaxSec and LimitFSIZE differ.
+# One more: the jobs root is an empty tmpfs inside the unit with only this job
+# bound in, so a job never sees another (all run as the one cleo-audio uid).
+systemd-run --quiet --wait --collect --service-type=exec --unit="cleo-audio-$id" \
+  --slice=system-hermes.slice \
+  --uid="$USER_NAME" --gid="$USER_NAME" \
+  -p WorkingDirectory="$job" \
+  -E HOME="$job" -E TMPDIR=/tmp -E LANG=C.UTF-8 \
+  -p PrivateNetwork=yes \
+  -p ProtectSystem=strict -p ProtectHome=yes -p PrivateTmp=yes -p PrivateDevices=yes \
+  -p NoNewPrivileges=yes \
+  -p TemporaryFileSystem=/var/lib/cleo-audio/jobs:ro -p BindPaths="$job" \
+  -p ReadWritePaths="$job" \
+  -p InaccessiblePaths=-/data -p InaccessiblePaths=-/etc/druzhok \
+  -p ProtectKernelTunables=yes -p ProtectKernelModules=yes -p ProtectKernelLogs=yes \
+  -p ProtectControlGroups=yes -p ProtectClock=yes -p ProtectHostname=yes \
+  -p ProtectProc=invisible -p PrivateIPC=yes \
+  -p RestrictSUIDSGID=yes -p RestrictRealtime=yes -p RestrictNamespaces=yes -p LockPersonality=yes \
+  -p CapabilityBoundingSet= \
+  -p SystemCallFilter=@system-service -p SystemCallErrorNumber=EPERM \
+  -p RestrictAddressFamilies="AF_UNIX AF_INET AF_INET6" \
+  -p UMask=0077 \
+  -p MemoryMax=256M -p MemorySwapMax=0 -p OOMScoreAdjust=1000 \
+  -p CPUWeight=20 -p Nice=10 -p TasksMax=64 \
+  -p RuntimeMaxSec=60 -p TimeoutStopSec=5 \
+  -p LimitFSIZE=30M -p LimitCORE=0 \
+  -- /usr/bin/timeout -k 5 "$TIMEOUT_S" "$SELF" --inner "$job" \
+  || status=$?
+
+# timeout(1) exits 124, or 137 when ffmpeg ignored SIGTERM and was killed,
+# 126/127 when it cannot run the script; the inner script exits 5 without
+# ffmpeg. Any other failure counts as the conversion failing.
+# systemd itself ending the unit at RuntimeMaxSec (or by a signal) makes
+# systemd-run exit 1 or 255: a timeout too when it came near the limit.
+if [ "$status" -ne 0 ] && [ $((SECONDS - started)) -ge 55 ]; then exit 4; fi
+case "$status" in
+  124|137) exit 4;;
+  5|126|127) echo "audio-convert: ffmpeg could not be run (exit $status)" >&2; exit 5;;
+esac
+[ "$status" -eq 0 ] || echo "audio-convert: conversion exited $status" >&2
+[ "$status" -eq 0 ] || exit 3
+
+# Nothing of the unit runs any more: what is here now stays. Only the one
+# expected plain file counts.
+out="$job/out/reference.mp3"
+[ ! -L "$job/out" ] && [ -d "$job/out" ] || exit 3
+[ ! -L "$out" ] && [ -f "$out" ] && [ -s "$out" ] || exit 3
+echo "$out"

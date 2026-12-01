@@ -168,6 +168,39 @@ defmodule Druzhok.Telegram.API do
     call(token, "getManagedBotToken", %{user_id: bot_user_id})
   end
 
+  def get_file(token, file_id), do: call(token, "getFile", %{file_id: file_id})
+
+  @doc """
+  Downloads a file `getFile` named (`file_path`): `{:ok, bytes}`, or
+  `{:error, :too_large}` past `max_bytes` (the download stops there),
+  `{:error, {:http, status}}` or `{:error, reason}`. The whole download gets
+  `timeout_ms`.
+  """
+  def download_file(token, file_path, max_bytes, timeout_ms) do
+    url = "#{base_url()}/file/bot#{token}/#{file_path}"
+
+    acc = {nil, [], 0}
+
+    fun = fn
+      {:status, status}, {_, body, n} -> {:cont, {status, body, n}}
+      {:headers, _}, acc -> {:cont, acc}
+      {:data, data}, {status, body, n} ->
+        n = n + byte_size(data)
+        if n > max_bytes, do: {:halt, {:too_large, [], n}}, else: {:cont, {status, [body | data], n}}
+
+      _trailers, acc -> {:cont, acc}
+    end
+
+    case Finch.build(:get, url)
+         |> Finch.stream_while(Druzhok.Finch, acc, fun, receive_timeout: timeout_ms, request_timeout: timeout_ms) do
+      {:ok, {:too_large, _, _}} -> {:error, :too_large}
+      {:ok, {200, body, _}} -> {:ok, IO.iodata_to_binary(body)}
+      {:ok, {status, _, _}} -> {:error, {:http, status}}
+      {:error, reason, _acc} -> {:error, reason}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
   # Overridable so tests can point the client at a local stub.
   defp base_url,
     do: Application.get_env(:druzhok, :telegram_api_base) || "https://api.telegram.org"

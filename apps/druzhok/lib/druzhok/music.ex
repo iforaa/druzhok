@@ -18,6 +18,14 @@ defmodule Druzhok.Music do
 
   Druzhok holds no price: the quote is the gateway's, every price text is
   computed from its catalogue.
+
+  Only models whose catalogue entry has `reference: true` (Mureka) are offered
+  and accepted. A song «по записи» (`reference` 1–3) takes one of the owner's
+  last recordings (`Druzhok.Music.Recordings`, webhook bots only): the row
+  keeps its Telegram file id, the «Оплатить» message replies to it, and every
+  submit prepares it again (`Druzhok.Music.Reference`: download, sandboxed
+  conversion, the gateway's free upload) before the paid JSON submit with
+  `reference_id`. The price is the same with or without one.
   """
 
   require Logger
@@ -25,15 +33,17 @@ defmodule Druzhok.Music do
   import Ecto.Query
 
   alias Druzhok.{Instance, Panel, Repo, Ruoc, Settings}
-  alias Druzhok.Music.Job
+  alias Druzhok.Music.{Job, Recordings, Reference}
   alias Druzhok.Ruoc.Audio
   alias Druzhok.Telegram.API
 
-  @max_description 2000
+  # Mureka takes 1024.
+  @max_description 1000
   @caption_chars 60
   @awaiting_ttl_s 30 * 60
-  # Well past a submit's worst case (75 s per read, plus the pool wait).
-  @submit_stale_s 5 * 60
+  # Well past a submit's worst case: a reference's download, conversion and
+  # upload (at most 2.5 min), then 150 s for the submit, plus the pool wait.
+  @submit_stale_s 8 * 60
   @pending_cap_s 100 * 60
   @per_day 10
   # wav and flac run about 10 MB a minute: past 4 min Telegram's 50 MB is near.
@@ -41,6 +51,7 @@ defmodule Druzhok.Music do
   @telegram_max_bytes 50 * 1024 * 1024
 
   @unknown "неизвестно, возможно списано"
+  @no_recording "Пришлите голосовое или аудиофайл с мелодией и попросите снова."
 
   def per_day, do: @per_day
 
@@ -50,7 +61,7 @@ defmodule Druzhok.Music do
   def models_tool(%Instance{} = inst) do
     case Ruoc.audio_models() do
       {:ok, models} ->
-        case ordered(Ruoc.music_models(models)) do
+        case ordered(offered(models)) do
           [] ->
             {:ok, "Сейчас нет моделей для музыки.", %{models: []}}
 
@@ -101,19 +112,54 @@ defmodule Druzhok.Music do
   def request_tool(%Instance{} = inst, args) do
     with :ok <- can_send?(inst),
          {:ok, description} <- description(args["description"]),
+         {:ok, recording} <- recording(inst, args["reference"]),
          :ok <- no_unfinished(inst),
          :ok <- under_daily_cap(inst),
          {:ok, entry} <- pick_model(args["model"]),
          {:ok, request} <- normalize(entry, description, args),
+         :ok <- lyrics_for(recording, request),
          {:ok, kopecks} <- price(inst, request),
-         {:ok, job} <- insert(inst, entry, request, kopecks, description),
+         {:ok, job} <- insert(inst, entry, request, kopecks, description, recording),
          :ok <- ask_owner(inst, job, entry) do
+      by = if recording, do: " по записи владельца", else: ""
+
       {:ok,
-       "Отправила владельцу на подтверждение: «#{job.caption}», #{entry["name"] || entry["id"]}, " <>
+       "Отправила владельцу на подтверждение: «#{job.caption}»#{by}, #{entry["name"] || entry["id"]}, " <>
          "#{Audio.rub(kopecks)}. Песня начнётся, когда владелец нажмёт «Оплатить» в панели, " <>
-         "и придёт ему отдельным сообщением.", %{sent_to_owner: true, price_kopecks: kopecks, model: entry["id"]}}
+         "и придёт ему отдельным сообщением.",
+       %{sent_to_owner: true, price_kopecks: kopecks, model: entry["id"], reference: recording != nil}}
     end
   end
+
+  # The owner's recording a song «по записи» is made from: `{:ok, nil}` without one.
+  defp recording(_inst, nil), do: {:ok, nil}
+
+  defp recording(inst, n) when is_float(n) and n == trunc(n), do: recording(inst, trunc(n))
+
+  defp recording(inst, n) when n in 1..3 do
+    if Druzhok.Telegram.Webhook.webhook?(inst) do
+      case Recordings.get(inst.id, n) do
+        nil ->
+          case length(Recordings.list(inst.id)) do
+            0 -> {:error, @no_recording}
+            have -> {:error, "Записей владельца сейчас #{have}: укажите reference от 1 до #{have}. " <> @no_recording}
+          end
+
+        rec ->
+          if is_integer(rec.size) and rec.size > Reference.max_bytes(),
+            do: {:error, "Эта запись больше 20 МБ: Telegram не отдаёт боту такие файлы. Пришлите запись покороче."},
+            else: {:ok, rec}
+      end
+    else
+      {:error, "Песня по записи у этого бота недоступна."}
+    end
+  end
+
+  defp recording(_inst, _n), do: {:error, "reference — номер записи: 1, 2 или 3."}
+
+  defp lyrics_for(nil, _request), do: :ok
+  defp lyrics_for(_rec, %{"lyrics" => l}) when is_binary(l) and l != "", do: :ok
+  defp lyrics_for(_rec, _request), do: {:error, "Для песни по записи нужен текст песни (lyrics)."}
 
   defp can_send?(%Instance{telegram_token: t, ruoc_api_key: k, owner_telegram_id: o} = inst)
        when is_binary(t) and is_binary(k) and is_integer(o) do
@@ -163,7 +209,7 @@ defmodule Druzhok.Music do
   defp pick_model(asked) do
     case Ruoc.audio_models() do
       {:ok, models} ->
-        list = Ruoc.music_models(models)
+        list = offered(models)
 
         cond do
           list == [] ->
@@ -256,8 +302,10 @@ defmodule Druzhok.Music do
     end
   end
 
-  defp insert(inst, entry, request, kopecks, description) do
+  defp insert(inst, entry, request, kopecks, description, recording) do
     job = %Job{
+      reference_file_id: recording && recording.file_id,
+      reference_message_id: recording && recording.message_id,
       instance_id: inst.id,
       status: "awaiting_owner",
       token: :crypto.strong_rand_bytes(32) |> Base.url_encode64(padding: false),
@@ -283,10 +331,17 @@ defmodule Druzhok.Music do
 
   defp ask_owner(inst, job, entry) do
     url = Panel.url(inst, [{"music", job.token}])
-    text = "Песня: #{job.caption}, #{entry["name"] || entry["id"]}, #{Audio.rub(job.quoted_kopecks)}"
+    by = if job.reference_message_id, do: " по этой записи", else: ""
+    text = "Песня#{by}: #{job.caption}, #{entry["name"] || entry["id"]}, #{Audio.rub(job.quoted_kopecks)}"
     markup = %{inline_keyboard: [[%{text: "Оплатить", web_app: %{url: url}}]]}
 
-    case API.send_message(inst.telegram_token, inst.owner_telegram_id, text, %{reply_markup: markup}) do
+    # A reply to the recording, so the owner sees which one; sent anyway if it was deleted.
+    reply =
+      if job.reference_message_id,
+        do: %{reply_parameters: %{message_id: job.reference_message_id, allow_sending_without_reply: true}},
+        else: %{}
+
+    case API.send_message(inst.telegram_token, inst.owner_telegram_id, text, Map.put(reply, :reply_markup, markup)) do
       {:ok, _} ->
         :ok
 
@@ -398,6 +453,7 @@ defmodule Druzhok.Music do
       duration: job.request["duration"],
       model: job.model,
       model_name: (entry && entry["name"]) || job.model,
+      reference: job.reference_file_id != nil,
       price_kopecks: job.quoted_kopecks,
       price: Audio.rub(job.quoted_kopecks),
       error: job.error,
@@ -425,9 +481,21 @@ defmodule Druzhok.Music do
     with %Job{status: "submitting", gateway_job_id: nil} = job <- Repo.get(Job, id),
          %Instance{} = inst <- Repo.get(Instance, job.instance_id) do
       outcome =
-        if is_binary(inst.ruoc_api_key),
-          do: Audio.submit(inst.ruoc_api_key, job.request, job.quoted_kopecks),
-          else: {:error, :no_key_not_sent}
+        cond do
+          not is_binary(inst.ruoc_api_key) ->
+            {:error, :no_key_not_sent}
+
+          is_binary(job.reference_file_id) ->
+            # Prepared again at every submit (a second «Оплатить» after a 402 too):
+            # the gateway keeps a reference 1 h, and nothing of it is stored here.
+            case Reference.prepare(inst, job.reference_file_id) do
+              {:ok, ref} -> Audio.submit(inst.ruoc_api_key, Map.put(job.request, "reference_id", ref), job.quoted_kopecks)
+              {:error, why} -> {:not_prepared, why}
+            end
+
+          true ->
+            Audio.submit(inst.ruoc_api_key, job.request, job.quoted_kopecks)
+        end
 
       case outcome do
         {:ok, gateway_id, _headers} ->
@@ -460,6 +528,9 @@ defmodule Druzhok.Music do
 
         {:error, :no_key_not_sent} ->
           fail(job, inst, "бот не настроен", :not_started)
+
+        {:not_prepared, why} ->
+          fail(job, inst, "не удалось подготовить запись: " <> why, :not_started)
 
         {:error, reason} ->
           if Audio.sent?(reason) do
@@ -502,6 +573,9 @@ defmodule Druzhok.Music do
 
     why =
       cond do
+        # Mureka refused the recording after the job was funded: released, nothing charged.
+        type == "reference_refused" -> "сервис не принял запись (нужна запись не короче 30 секунд)"
+        type in ["reference_format", "reference_too_large"] -> "запись не удалось прочитать"
         # A free plan pays songs from the balance only: its 402 is an empty balance.
         status == 402 -> "на балансе бота не хватает денег, пополнить можно в «Кабинете»"
         type == "usage_limit_reached" -> "лимит тарифа исчерпан, подробности в «Кабинете»"
@@ -751,6 +825,9 @@ defmodule Druzhok.Music do
   end
 
   def price_text(_), do: "цена по запросу"
+
+  # The models offered to bots: those that take the owner's recording (Mureka).
+  defp offered(models), do: models |> Ruoc.music_models() |> Enum.filter(&(&1["reference"] == true))
 
   defp present?(v), do: is_binary(v) and v != ""
 

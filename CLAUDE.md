@@ -211,9 +211,19 @@ Music: CleoHub tools `cleohub_music_models` and `cleohub_make_music` (not in gro
 model, N ₽» with a `web_app` button «Оплатить» to `/app/?bot=<id>&music=<token>`. Only the panel decides (`GET /app/api/music/:token`, `POST …/pay` and
 `…/cancel`, `PanelAuth` + init data under 10 min, the row must be this bot's): pay is one conditional update to `submitting`, then one background submit with
 `max_kopecks` = the quote, never repeated (409 → failed «цена изменилась»; a status other than 502 `upstream_error` → failed, nothing charged; that 502, a
-transport error after sending, or `submitting` without a job id after 5 min (spec said 2; a slow submit can run past it, and one that comes back later is followed after all) → failed «возможно списано» with `music-<id>` for support). `Druzhok.Music.Poller`
+transport error after sending, or `submitting` without a job id after 8 min (5 before references; a slow submit can run past it, and one that comes back later is followed after all) → failed «возможно списано» with `music-<id>` for support). `Druzhok.Music.Poller`
 (druzhok.service only, every 15 s, resumes at boot) expires `awaiting_owner` after 30 min, follows `pending` jobs up to 100 min and delivers to the owner:
 mp3/m4a `sendAudio`, wav/flac `sendDocument`, over 50 MB a plain message.
+Only models whose catalogue entry has `reference: true` (Mureka) are listed and accepted. A song «по записи» (`reference` 1–3, lyrics
+required, webhook bots only): the webhook keeps the owner's last 3 private voice/audio/audio-document messages per bot
+(`Druzhok.Music.Recordings`, ETS, by `message_id`, 2 h, lost on restart); the row keeps `reference_file_id`/`reference_message_id`, the
+«Оплатить» message replies to the recording, and every submit (a second «Оплатить» after a 402 too) prepares it again before the paid
+JSON submit with `reference_id` (receive 150 s; stale `submitting` after 8 min): `getFile` + download (≤ 20 MB, 30 s), then
+`sudo -n /usr/local/lib/druzhok/audio-convert <job>` (`ops/audio-convert`: docs-convert's whole sandbox as `cleo-audio`, MemoryMax 256M,
+60 s, LimitFSIZE 30M; jobs in `/var/lib/cleo-audio/jobs`; format from the magic, mp3 mono 44.1 kHz, first 60 s, looped to 32 s under 31 s),
+then `POST /v1/audio/references` (free). A failure there fails the row «не удалось подготовить запись: …», nothing charged.
+At most 2 conversions at a time (`Convert.Slots`, 60 s wait, `MemAvailable` ≥ 400 MB, else «занята»). **Deploy after the gateway's
+catalogue has `reference: true`** on the Murekas: before that bots see no music model at all.
 
 Sites (`Druzhok.Sites`, CleoHub release spec PR G): ruoc-gateway stores and serves `<slug>.oldey.dev`; hermes's `site_publish` and `site_delete` call
 `/v2/sites/:site` and are on only with env `HERMES_SITES_ENABLED=1`, written when `website_hosting_enabled` is on. Clients use the `url` the API returns and never
@@ -332,6 +342,7 @@ sudo ops/druzhok-migrate               # as druzhok; DATABASE_PATH comes from dr
 sudo install -D -m 0644 -o root -g root apps/druzhok/priv/panel-save/save.py /usr/local/lib/bot-tools/panel-save.py   # every deploy
 sudo install -d -m 0755 -o root -g root /var/lib/bot-root                                                         # once (root images)
 sudo install -m 0755 -o root -g root ops/docs-convert /usr/local/lib/druzhok/docs-convert                       # every deploy
+sudo install -m 0755 -o root -g root ops/audio-convert /usr/local/lib/druzhok/audio-convert                     # every deploy
 sudo install -m 0755 -o root -g root apps/druzhok/priv/tenant-fs/tenant_fs.py /usr/local/lib/druzhok/tenant-fs   # every deploy
 sudo install -m 0755 -o root -g root apps/druzhok/priv/sqlite-copy/sqlite_copy.py /usr/local/lib/druzhok/sqlite-copy   # every deploy, before druzhok-backup
 sudo install -m 0644 -o root -g root apps/druzhok/priv/sqlite-copy/sqlite_copy.py /usr/local/lib/bot-tools/sqlite-copy.py   # every deploy (gvisor bots' db-copy)
@@ -346,6 +357,10 @@ sudo install -m 0755 -o root -g root ops/soffice-shim /usr/local/bin/soffice && 
 #     libreoffice-impress-nogui fonts-liberation fonts-crosextra-carlito fonts-crosextra-caladea
 #   sudo useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin cleo-docs
 #   sudo install -d -m 0711 -o root -g root /var/lib/cleo-docs && sudo install -d -m 0771 -o root -g druzhok /var/lib/cleo-docs/jobs
+#   sudo install -m 0440 ops/sudoers-druzhok /etc/sudoers.d/druzhok && sudo visudo -cf /etc/sudoers.d/druzhok
+# once, before the first deploy with songs from a recording (bootstrap.sh does the same on a new box; ffmpeg is already there):
+#   sudo useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin cleo-audio
+#   sudo install -d -m 0711 -o root -g root /var/lib/cleo-audio && sudo install -d -m 0771 -o root -g druzhok /var/lib/cleo-audio/jobs
 #   sudo install -m 0440 ops/sudoers-druzhok /etc/sudoers.d/druzhok && sudo visudo -cf /etc/sudoers.d/druzhok
 # once, BEFORE the restart below, on a box whose druzhok.service still has AmbientCapabilities (cleo-demo lost them
 # 2026-11-16). The new code cannot read a tenant file until sudoers allows tenant-fs:

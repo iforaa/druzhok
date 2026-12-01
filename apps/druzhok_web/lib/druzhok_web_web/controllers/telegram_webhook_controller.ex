@@ -8,7 +8,8 @@ defmodule DruzhokWebWeb.TelegramWebhookController do
   after the row is committed, so an update is either queued here or still
   held (and retried) by Telegram. The exception is what `Druzhok.GroupChats`
   refuses: an unapproved group or one past its rate limits gets the 200 with
-  nothing stored.
+  nothing stored. An owner's private voice or audio that was queued is also
+  kept for a song «по записи» (`Druzhok.Music.Recordings`).
   """
 
   use DruzhokWebWeb, :controller
@@ -72,6 +73,7 @@ defmodule DruzhokWebWeb.TelegramWebhookController do
       :ok ->
         Relay.notify(instance.id)
         retry_cabinet_button(instance, update)
+        Druzhok.Music.Recordings.note(instance, update)
         send_resp(conn, 200, "")
 
       # Switched to polling since the lookup above: Telegram keeps the

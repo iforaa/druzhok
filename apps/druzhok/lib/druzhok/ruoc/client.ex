@@ -13,6 +13,14 @@ defmodule Druzhok.Ruoc.Client do
     |> run(opts)
   end
 
+  @doc "POST a raw body of `content_type`, as `post/4`."
+  def post_raw(path, api_key, content_type, body, opts \\ []) do
+    headers = [{"authorization", "Bearer #{api_key}"}, {"content-type", content_type}]
+
+    Finch.build(:post, Druzhok.Ruoc.url() <> path, headers, body)
+    |> run(opts)
+  end
+
   @doc "PUT JSON, as `post/4`."
   def put(path, api_key, body, opts \\ []) do
     headers =

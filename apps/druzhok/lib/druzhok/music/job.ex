@@ -10,7 +10,9 @@ defmodule Druzhok.Music.Job do
   `awaiting_owner`, `submitting` and `pending` are unfinished: at most one per
   bot (a partial unique index), which is the bot's lock. `request` is the
   normalized body sent to the gateway; `quoted_kopecks` the price the owner
-  confirms, sent as `max_kopecks`.
+  confirms, sent as `max_kopecks`. `reference_file_id`: a song from the owner's
+  recording (`Druzhok.Music.Recordings`); the file is fetched, converted and
+  uploaded again at each submit, never stored.
   """
 
   use Ecto.Schema
@@ -28,6 +30,8 @@ defmodule Druzhok.Music.Job do
     field(:model, :string)
     field(:format, :string)
     field(:caption, :string)
+    field(:reference_file_id, :string)
+    field(:reference_message_id, :integer)
     field(:gateway_job_id, :string)
     field(:submitted_at, :utc_datetime_usec)
     field(:error, :string)
