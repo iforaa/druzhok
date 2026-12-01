@@ -47,7 +47,7 @@ defmodule Druzhok.Music do
   # sent (`sent_at` nil) is failed as not started instead (a restart mid-way).
   @submit_stale_s 8 * 60
   @pending_cap_s 100 * 60
-  @per_day 10
+  @per_day 50
   # wav and flac run about 10 MB a minute: past 4 min Telegram's 50 MB is near.
   @lossless_cap_s 240
   @telegram_max_bytes 50 * 1024 * 1024
