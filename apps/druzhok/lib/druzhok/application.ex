@@ -30,6 +30,8 @@ defmodule Druzhok.Application do
           Druzhok.Speech.Jobs,
           # A song's submit after the owner's «Оплатить» (Druzhok.Music.pay/2).
           {Task.Supervisor, name: Druzhok.Music.TaskSup},
+          # Long polls of GET /hooks/events waiting for a bot's song note (Druzhok.Music.Notes).
+          {Registry, keys: :duplicate, name: Druzhok.Music.NoteWaiters},
           # The owners' last recordings, for a song «по записи» (the webhook keeps them).
           Druzhok.Music.Recordings,
           # At most 2 recording conversions at a time (Druzhok.Music.Convert).

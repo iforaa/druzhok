@@ -952,11 +952,28 @@ defmodule Druzhok.Runtime.Hermes do
   # FIRECRAWL_API_KEY (env_vars/1) pointing at druzhok's /v2/search (perplexity),
   # so enabling the plugin is all that's needed. Idempotent; covers existing bots
   # (here) and new bots (build_config_yaml/1 seeds the same block).
+  #
+  # `host-events` (the fork's plugin, spec `docs/superpowers/specs/2026-12-02-music-pay-flow-design.md`): tells druzhok when a turn
+  # ended (`POST /hooks/turn-complete`) and long-polls the bot's song notes
+  # (`GET /hooks/events`), injecting each as a turn, which hermes allows only
+  # with `plugins.entries.host-events.allow_gateway_injection: true`. A hermes
+  # without the plugin ignores the name in `enabled` (nothing matches it).
   @web_search_plugin "web/firecrawl"
+  @host_events_plugin "host-events"
+  @enabled_plugins [@host_events_plugin, @web_search_plugin]
+
   defp sync_plugins_enabled(content) do
+    content = Enum.reduce(@enabled_plugins, content, &enable_plugin(&2, &1))
+
+    put_block(content, "plugins", [
+      {"entries", {:merge, [{@host_events_plugin, {:merge, [{"allow_gateway_injection", "true"}]}}]}}
+    ])
+  end
+
+  defp enable_plugin(content, plugin) do
     cond do
       # Already enabled — no-op.
-      Regex.match?(~r/^[ \t]*-[ \t]*#{Regex.escape(@web_search_plugin)}[ \t]*$/m, content) ->
+      Regex.match?(~r/^[ \t]*-[ \t]*#{Regex.escape(plugin)}[ \t]*$/m, content) ->
         content
 
       # `plugins:` block with an empty inline list: `enabled: []` -> expand to a list.
@@ -965,7 +982,7 @@ defmodule Druzhok.Runtime.Hermes do
         Regex.replace(
           ~r/^([ \t]+)enabled:[ \t]*\[\][ \t]*$/m,
           content,
-          "\\1enabled:\n\\1- #{@web_search_plugin}",
+          "\\1enabled:\n\\1- #{plugin}",
           global: false
         )
 
@@ -975,13 +992,13 @@ defmodule Druzhok.Runtime.Hermes do
         Regex.replace(
           ~r/^([ \t]+)enabled:[ \t]*\n/m,
           content,
-          "\\1enabled:\n\\1- #{@web_search_plugin}\n",
+          "\\1enabled:\n\\1- #{plugin}\n",
           global: false
         )
 
       # No `plugins:` block at all -> append one.
       true ->
-        content <> "\nplugins:\n  enabled:\n  - #{@web_search_plugin}\n"
+        content <> "\nplugins:\n  enabled:\n  - #{plugin}\n"
     end
   end
 
@@ -1423,6 +1440,10 @@ defmodule Druzhok.Runtime.Hermes do
     plugins:
       enabled:
       - web/firecrawl
+      - host-events
+      entries:
+        host-events:
+          allow_gateway_injection: true
 
     group_sessions_per_user: true
 

@@ -4,11 +4,14 @@ defmodule Druzhok.Music do
 
   The bot asks (`cleohub_make_music`): the request is normalized against
   ruoc's music models, priced (`/v1/audio/quote`), stored as an
-  `awaiting_owner` row (`Druzhok.Music.Job`, the bot's one-at-a-time lock) and
-  the owner gets a private message with a «Оплатить» button that opens the bot
-  panel. Only the owner's tap in the panel (`pay/2`, behind the panel's
-  Telegram init-data check) starts it: the bot holds its webhook secret, so it
-  could forge a callback, never the owner's signed init data.
+  `awaiting_owner` row (`Druzhok.Music.Job`, the bot's one-at-a-time lock).
+  The tool sends nothing: the owner's private message with a «Оплатить» button
+  that opens the bot panel goes after the bot's reply, so it sits below it
+  (`turn_complete/2`, from the bot's `POST /hooks/turn-complete`), or from the
+  poller's fallback 20 s after the request (`send_due/0`), whichever claims the
+  row first (`send_pay_message/1`). Only the owner's tap in the panel (`pay/2`,
+  behind the panel's Telegram init-data check) starts it: the bot holds its
+  webhook secret, so it could forge a callback, never the owner's signed init data.
 
   `pay/2` flips the row to `submitting` in one conditional update (a token
   pays once; a refusal for money gives the row back to the owner) and
@@ -18,6 +21,10 @@ defmodule Druzhok.Music do
 
   Druzhok holds no price: the quote is the gateway's, every price text is
   computed from its catalogue.
+
+  The bot hears what became of the song (`Druzhok.Music.Notes`): paid when the
+  gateway takes the job, refused for money, delivered, failed (with what was
+  charged), or its pay message never reached the owner.
 
   Only models whose catalogue entry has `reference: true` (Mureka) are offered
   and accepted. A song «по записи» (`reference` 1–3) takes one of the owner's
@@ -33,7 +40,7 @@ defmodule Druzhok.Music do
   import Ecto.Query
 
   alias Druzhok.{Instance, Panel, Repo, Ruoc, Settings}
-  alias Druzhok.Music.{Job, Recordings, Reference}
+  alias Druzhok.Music.{Job, Notes, Recordings, Reference}
   alias Druzhok.Ruoc.Audio
   alias Druzhok.Telegram.API
 
@@ -41,6 +48,8 @@ defmodule Druzhok.Music do
   @max_description 1000
   @caption_chars 60
   @awaiting_ttl_s 30 * 60
+  # The pay message's fallback when no turn-complete came: this long after the request.
+  @pay_fallback_s 20
   # Well past a submit's worst case: a reference's getFile (35 s), download
   # (30 s), slot wait (60 s), conversion (90 s, +30 s stop) and upload (45 s),
   # about 5 min, then 150 s for the submit, plus the pool wait. A row never
@@ -108,8 +117,9 @@ defmodule Druzhok.Music do
   end
 
   @doc """
-  `cleohub_make_music`: prices the song, stores it awaiting the owner and
-  sends them the «Оплатить» button. Answers at once.
+  `cleohub_make_music`: prices the song and stores it awaiting the owner.
+  Answers at once and sends nothing: the «Оплатить» message goes after the
+  bot's reply (`turn_complete/2`) or from the 20 s fallback (`send_due/0`).
   """
   def request_tool(%Instance{} = inst, args) do
     with :ok <- can_send?(inst),
@@ -121,15 +131,14 @@ defmodule Druzhok.Music do
          {:ok, request} <- normalize(entry, description, args),
          :ok <- lyrics_for(recording, request),
          {:ok, kopecks} <- price(inst, request),
-         {:ok, job} <- insert(inst, entry, request, kopecks, description, recording),
-         :ok <- ask_owner(inst, job, entry) do
+         {:ok, job} <- insert(inst, entry, request, kopecks, description, recording) do
       by = if recording, do: " по записи владельца", else: ""
 
       {:ok,
-       "Отправила владельцу на подтверждение: «#{job.caption}»#{by}, #{entry["name"] || entry["id"]}, " <>
-         "#{Audio.rub(kopecks)}. Песня начнётся, когда владелец нажмёт «Оплатить» в панели, " <>
-         "и придёт ему отдельным сообщением.",
-       %{sent_to_owner: true, price_kopecks: kopecks, model: entry["id"], reference: recording != nil}}
+       "Заказ принят: «#{job.caption}»#{by}, #{entry["name"] || entry["id"]}, #{Audio.rub(kopecks)}. " <>
+         "Кнопка «Оплатить» придёт владельцу сразу после твоего ответа. " <>
+         "Не повторяй текст песни: он есть в панели. Ответь коротко.",
+       %{pay_message_after_reply: true, price_kopecks: kopecks, model: entry["id"], reference: recording != nil}}
     end
   end
 
@@ -331,10 +340,86 @@ defmodule Druzhok.Music do
       else: description
   end
 
-  defp ask_owner(inst, job, entry) do
+  # --- the pay message ---------------------------------------------------------
+
+  @doc """
+  The bot's turn in chat `chat_id` (a string on the wire) has completed: when
+  that is its owner's private chat, every song of this bot still waiting for
+  its pay message gets it now, below the bot's reply. Any other chat does nothing.
+  """
+  def turn_complete(%Instance{owner_telegram_id: owner} = inst, chat_id) when is_integer(owner) do
+    if owner_chat?(chat_id, owner) do
+      from(j in Job, where: j.instance_id == ^inst.id and j.status == "awaiting_owner" and is_nil(j.pay_sent_at), order_by: j.id)
+      |> Repo.all()
+      |> Enum.each(&send_pay_message/1)
+    end
+
+    :ok
+  end
+
+  def turn_complete(_inst, _chat_id), do: :ok
+
+  defp owner_chat?(chat_id, owner) when is_binary(chat_id) do
+    case Integer.parse(String.trim(chat_id)) do
+      {^owner, ""} -> true
+      _ -> false
+    end
+  end
+
+  defp owner_chat?(_chat_id, _owner), do: false
+
+  @doc """
+  The fallback: every song whose pay message no turn-complete sent within
+  20 s of the request (an old hermes, a turn still running) gets it now.
+  """
+  def send_due do
+    cutoff = DateTime.add(now(), -@pay_fallback_s, :second)
+
+    from(j in Job, where: j.status == "awaiting_owner" and is_nil(j.pay_sent_at) and j.inserted_at <= ^cutoff, order_by: j.id)
+    |> Repo.all()
+    |> Enum.each(&send_pay_message/1)
+  end
+
+  @doc """
+  Claims the row's pay message (one conditional update, so the turn-complete
+  and the fallback never both send) and sends it. `:sent`, `:taken` (already
+  claimed, or no longer awaiting the owner) or `:failed` (the row is
+  cancelled and the bot hears `not_sent`). A crash between the claim and the
+  send leaves the row unsent; it expires at 30 min.
+  """
+  def send_pay_message(%Job{id: id}) do
+    {n, _} =
+      Repo.update_all(
+        from(j in Job, where: j.id == ^id and is_nil(j.pay_sent_at) and j.status == "awaiting_owner"),
+        set: [pay_sent_at: now()]
+      )
+
+    with 1 <- n,
+         %Job{} = job <- Repo.get(Job, id),
+         %Instance{} = inst <- Repo.get(Instance, job.instance_id) do
+      case ask_owner(inst, job) do
+        :ok -> :sent
+        {:error, _} -> :failed
+      end
+    else
+      _ -> :taken
+    end
+  rescue
+    e ->
+      Logger.error("[music] job #{id}: pay message crashed: #{Exception.message(e)}")
+      :failed
+  end
+
+  defp ask_owner(inst, job) do
+    entry =
+      case Ruoc.audio_models() do
+        {:ok, models} -> Enum.find(models, &(&1["id"] == job.model)) || %{}
+        {:error, _} -> %{}
+      end
+
     url = Panel.url(inst, [{"music", job.token}])
     by = if job.reference_message_id, do: " по этой записи", else: ""
-    text = "Песня#{by}: #{job.caption}, #{entry["name"] || entry["id"]}, #{Audio.rub(job.quoted_kopecks)}"
+    text = "Песня#{by}: #{job.caption}, #{entry["name"] || job.model}, #{Audio.rub(job.quoted_kopecks)}"
     markup = %{inline_keyboard: [[%{text: "Оплатить", web_app: %{url: url}}]]}
 
     # A reply to the recording, so the owner sees which one; sent anyway if it was deleted.
@@ -343,17 +428,25 @@ defmodule Druzhok.Music do
         do: %{reply_parameters: %{message_id: job.reference_message_id, allow_sending_without_reply: true}},
         else: %{}
 
-    case API.send_message(inst.telegram_token, inst.owner_telegram_id, text, Map.put(reply, :reply_markup, markup)) do
+    result =
+      if is_binary(url) and is_binary(inst.telegram_token) and is_integer(inst.owner_telegram_id),
+        do: API.send_message(inst.telegram_token, inst.owner_telegram_id, text, Map.put(reply, :reply_markup, markup)),
+        else: {:error, :no_owner_or_panel}
+
+    case result do
       {:ok, _} ->
         :ok
 
       {:error, why} ->
         Logger.warning("[music] #{inst.name} job #{job.id}: owner not asked: #{inspect(why) |> String.slice(0, 200)}")
-        Repo.update_all(from(j in Job, where: j.id == ^job.id and j.status == "awaiting_owner"),
-          set: [status: "cancelled", error: "владелец не получил сообщение", finished_at: now()]
-        )
 
-        {:error, "Не получилось написать владельцу. Попробуйте позже."}
+        {n, _} =
+          Repo.update_all(from(j in Job, where: j.id == ^job.id and j.status == "awaiting_owner"),
+            set: [status: "cancelled", error: "владелец не получил сообщение", finished_at: now(), updated_at: now()]
+          )
+
+        if n == 1, do: Notes.write(job, "not_sent")
+        {:error, :not_sent}
     end
   end
 
@@ -466,10 +559,15 @@ defmodule Druzhok.Music do
 
   # --- the submit --------------------------------------------------------------
 
-  defp start_submit(id) do
+  defp start_submit(id), do: in_background(fn -> submit(id) end)
+
+  @doc false
+  # Work a request must not wait for (a submit, a pay message after a
+  # turn-complete); in the caller with `music_submit: :sync` (tests).
+  def in_background(fun) do
     case Application.get_env(:druzhok, :music_submit, :async) do
-      :sync -> submit(id)
-      _ -> Task.Supervisor.start_child(Druzhok.Music.TaskSup, fn -> submit(id) end)
+      :sync -> fun.()
+      _ -> Task.Supervisor.start_child(Druzhok.Music.TaskSup, fun)
     end
   end
 
@@ -509,6 +607,9 @@ defmodule Druzhok.Music do
           # A row failed as «возможно списано» meanwhile (a submit slower than the
           # stale cutoff) is followed after all: the song is paid for.
           late = if n == 1, do: 0, else: revive(id, gateway_id)
+
+          # Money moves only now that the gateway took the job (never at «Оплатить»).
+          if n == 1 or late == 1, do: Notes.write(job, "paid")
 
           cond do
             n == 1 -> Logger.info("[music] #{inst.name} job #{id}: submitted as #{gateway_id}")
@@ -606,10 +707,14 @@ defmodule Druzhok.Music do
 
     money? = status == 402 or type == "usage_limit_reached"
 
-    if money? and seconds_left(job) > 0 and back_to_owner(job, why),
-      do: tell(inst, "Песня «#{job.caption}» не оплачена: #{why}. Денег не списано. " <>
-        "Заказ ждёт ещё #{minutes_left(job)} мин: пополните баланс и нажмите «Оплатить» в том же сообщении ещё раз."),
-      else: fail(job, inst, why, :not_started)
+    if money? and seconds_left(job) > 0 and back_to_owner(job, why) do
+      Notes.write(job, "refused", %{why: why, charge: :none})
+
+      tell(inst, "Песня «#{job.caption}» не оплачена: #{why}. Денег не списано. " <>
+        "Заказ ждёт ещё #{minutes_left(job)} мин: пополните баланс и нажмите «Оплатить» в том же сообщении ещё раз.")
+    else
+      fail(job, inst, why, :not_started)
+    end
   end
 
   # A refusal for money (empty balance, plan limit) was answered before the job
@@ -696,7 +801,7 @@ defmodule Druzhok.Music do
         end
 
       _ ->
-        if overdue?(job), do: mark(job, "failed", "бот не настроен"), else: :ok
+        if overdue?(job), do: mark(job, "failed", "бот не настроен", charge: :unknown), else: :ok
     end
   rescue
     e -> Logger.error("[music] job #{job.id}: follow crashed: #{Exception.message(e)}")
@@ -723,7 +828,7 @@ defmodule Druzhok.Music do
 
   defp too_big(job, inst) do
     tell(inst, "Песня «#{job.caption}» готова, но файл больше 50 МБ: Telegram не принимает такие от ботов. Номер для поддержки: music-#{job.id}.")
-    mark(job, "failed", "файл больше 50 МБ")
+    mark(job, "failed", "файл больше 50 МБ", charge: :charged)
   end
 
   defp upload(job, inst, bytes, type) do
@@ -739,7 +844,7 @@ defmodule Druzhok.Music do
     case result do
       {:ok, _} ->
         Logger.info("[music] #{inst.name} job #{job.id}: delivered (#{byte_size(bytes)} bytes)")
-        mark(job, "done", nil)
+        if mark(job, "done", nil), do: Notes.write(job, "delivered")
 
       {:error, why} ->
         Logger.warning("[music] #{inst.name} job #{job.id}: Telegram refused the file: #{inspect(why) |> String.slice(0, 200)}")
@@ -749,7 +854,7 @@ defmodule Druzhok.Music do
           :ok
         else
           tell(inst, "Песня «#{job.caption}» готова, но Telegram не принял файл. Номер для поддержки: music-#{job.id}.")
-          mark(job, "failed", "Telegram не принял файл")
+          mark(job, "failed", "Telegram не принял файл", charge: :charged)
         end
     end
   end
@@ -775,7 +880,14 @@ defmodule Druzhok.Music do
   # gateway's job failed: it charges nothing for that), `:charged` (it completed:
   # paid, but not delivered).
   defp fail(job, inst, why, kind, opts \\ []) do
-    if mark(job, "failed", why, opts) do
+    charge =
+      case kind do
+        :unknown -> :unknown
+        :charged -> :charged
+        _ -> :none
+      end
+
+    if mark(job, "failed", why, Keyword.put(opts, :charge, charge)) do
       text =
         case kind do
           :not_started -> "Песня «#{job.caption}» не началась: #{why}. Денег не списано."
@@ -793,6 +905,8 @@ defmodule Druzhok.Music do
   # Ends an unfinished row once: false when something else already ended it.
   # `still_submitting: true`: only while no submit has come back (the stale
   # sweep must never end a row its slow submit just moved to pending).
+  # Ending it as failed leaves the bot a `failed` note with `charge:` (`:none`,
+  # the default; `:unknown`; `:charged`).
   defp mark(job, status, error, opts \\ []) do
     q =
       cond do
@@ -807,6 +921,8 @@ defmodule Druzhok.Music do
       end
 
     {n, _} = Repo.update_all(q, set: [status: status, error: error, finished_at: now(), updated_at: now()])
+
+    if n == 1 and status == "failed", do: Notes.write(job, "failed", %{why: error, charge: opts[:charge] || :none})
 
     n == 1
   end

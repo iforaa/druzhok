@@ -58,6 +58,16 @@ defmodule DruzhokWebWeb.Router do
     delete "/cleohub", CleohubMcpController, :not_allowed
   end
 
+  # The bot's `host-events` plugin, under its tenant key (HooksController):
+  # its turns ending, and its song notes as a long poll.
+  scope "/hooks", DruzhokWebWeb do
+    pipe_through :llm_api
+
+    post "/turn-complete", HooksController, :turn_complete
+    get "/events", HooksController, :events
+    post "/events/ack", HooksController, :ack
+  end
+
   # What ruoc-gateway calls back into, under one shared secret: the page fetcher
   # it routes POST /v1/fetch to (localhost in practice; see
   # docs/superpowers/specs/2026-09-05-web-fetch-service-design.md), and the

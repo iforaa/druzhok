@@ -207,13 +207,22 @@ Voice and music (`Druzhok.Speech`, `Druzhok.Music`, spec `docs/superpowers/specs
 `ops/druzhok set <bot> tts_model=… tts_voice=…` works too, checked against the catalogue). The page's CSP has `media-src https://dl.oldey.dev` for samples.
 Music: CleoHub tools `cleohub_music_models` and `cleohub_make_music` (not in groups). A call normalizes the request (model → Settings
 `music_default_model`, else ruoc's first; a timed model's `default_seconds`; wav/flac ≤ 240 s), quotes it, stores a `music_jobs` row
-`awaiting_owner` (one unfinished row per bot, a partial unique index: the lock; 10 submitted a UTC day) and sends the owner, with the bot's token, «Песня: …,
-model, N ₽» with a `web_app` button «Оплатить» to `/app/?bot=<id>&music=<token>`. Only the panel decides (`GET /app/api/music/:token`, `POST …/pay` and
-`…/cancel`, `PanelAuth` + init data under 10 min, the row must be this bot's): pay is one conditional update to `submitting`, then one background submit with
+`awaiting_owner` (one unfinished row per bot, a partial unique index: the lock; 50 submitted a UTC day) and sends nothing: the owner's «Песня: …,
+model, N ₽» with a `web_app` button «Оплатить» to `/app/?bot=<id>&music=<token>` (bot's token) goes below the bot's reply, when its `host-events` plugin
+posts `POST /hooks/turn-complete {"chat_id"}` for the owner's chat, or from `Music.Poller`'s own 5 s tick 20 s after the request, whichever claims
+`pay_sent_at` first (`Music.send_pay_message/1`; a refused send cancels the row). Only the panel decides (`GET /app/api/music/:token`, `POST …/pay` and
+`…/cancel`, `PanelAuth` + init data under 10 min, the row must be this bot's); after a successful pay the panel shows a check and closes in 1.5 s.
+Pay is one conditional update to `submitting`, then one background submit with
 `max_kopecks` = the quote, never repeated (409 → failed «цена изменилась»; a status other than 502 `upstream_error` → failed, nothing charged; that 502, a
 transport error after sending, or `submitting` without a job id after 8 min (5 before references; a slow submit can run past it, and one that comes back later is followed after all) → failed «возможно списано» with `music-<id>` for support). `Druzhok.Music.Poller`
 (druzhok.service only, every 15 s, resumes at boot) expires `awaiting_owner` after 30 min, follows `pending` jobs up to 100 min and delivers to the owner:
 mp3/m4a `sendAudio`, wav/flac `sendDocument`, over 50 MB a plain message.
+The bot hears what became of the song (`Druzhok.Music.Notes`, spec `docs/superpowers/specs/2026-12-02-music-pay-flow-design.md`): one note on the row (`note_kind` paid when the gateway takes the job,
+refused for money, delivered, failed with what was charged, not_sent; a newer one replaces it and bumps `note_seq`), long-polled by the plugin with
+`GET /hooks/events?wait=25` (held until a note is written; `retry_after: 30` while the relay is paused; offered again 60 s after an offer until
+acked, for 2 h) and acked with `POST /hooks/events/ack {"ids": ["<job>:<seq>"]}` (this bot's rows, seq ≤ `note_seq`) once the injected turn
+completed. The `/hooks/*` routes take the tenant key, never enter `Druzhok.Inflight`, write no usage row and wake no bot; Telegram ids are strings
+on the wire. `sync_config` keeps `plugins.enabled` with `host-events` and `plugins.entries.host-events.allow_gateway_injection: true`.
 Only models whose catalogue entry has `reference: true` (Mureka) are listed and accepted. A song «по записи» (`reference` 1–3, lyrics
 required, webhook bots only): the webhook keeps the owner's last 3 private voice/audio/audio-document messages per bot
 (`Druzhok.Music.Recordings`, ETS, by `message_id`, 2 h, lost on restart); the row keeps `reference_file_id`/`reference_message_id`, the

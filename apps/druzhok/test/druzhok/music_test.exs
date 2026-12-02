@@ -5,7 +5,7 @@ defmodule Druzhok.MusicTest do
 
   import Ecto.Query
   alias Druzhok.{AudioStub, Instance, Music, Repo, RuocStub, Settings}
-  alias Druzhok.Music.{Job, Recordings}
+  alias Druzhok.Music.{Job, Notes, Recordings}
 
   @token "123:abc"
   @owner 456
@@ -144,10 +144,13 @@ defmodule Druzhok.MusicTest do
   end
 
   describe "cleohub_make_music" do
-    test "quotes, stores the request awaiting the owner and sends them the panel button",
+    test "quotes and stores the request awaiting the owner; the panel button goes only after the bot's reply",
          %{inst: inst, stub: stub, tg: tg} do
-      assert {:ok, text, %{price_kopecks: 7}} = ask(inst, %{"lyrics" => "мяу"})
-      assert text =~ "Отправила владельцу"
+      assert {:ok, text, %{price_kopecks: 7, pay_message_after_reply: true}} = ask(inst, %{"lyrics" => "мяу"})
+      assert text =~ "сразу после твоего ответа" and text =~ "Не повторяй текст песни"
+      assert messages(tg) == []
+      assert only_job(inst).pay_sent_at == nil
+      :ok = Music.turn_complete(inst, to_string(@owner))
 
       assert [%{"model" => "ruoc-mureka", "text" => "весёлая песня про кота", "lyrics" => "мяу"} = q] =
                RuocStub.calls(stub, "POST /v1/audio/quote") |> Enum.map(& &1.params)
@@ -156,7 +159,7 @@ defmodule Druzhok.MusicTest do
 
       job = only_job(inst)
       assert job.status == "awaiting_owner" and job.quoted_kopecks == 7 and job.format == "mp3"
-      assert byte_size(job.token) >= 40
+      assert byte_size(job.token) >= 40 and job.pay_sent_at
 
       assert [%{"chat_id" => @owner, "text" => msg, "reply_markup" => markup}] = messages(tg)
       assert msg == "Песня: весёлая песня про кота, Mureka, 0,07 ₽"
@@ -539,6 +542,7 @@ defmodule Druzhok.MusicTest do
 
       assert {:ok, text, %{reference: true}} = ask_ref(inst, 2)
       assert text =~ "по записи"
+      Music.turn_complete(inst, to_string(@owner))
 
       job = only_job(inst)
       assert job.reference_file_id == "hum" and job.reference_message_id == 10
@@ -685,6 +689,343 @@ defmodule Druzhok.MusicTest do
       assert [%{"reference_id" => "aref_1"}, %{"reference_id" => "aref_2"}] = submits(stub)
       assert length(references(stub)) == 2
       assert tg_calls(tg, "download") == ["hum", "hum"]
+    end
+  end
+
+  describe "the pay message after the bot's reply" do
+    setup %{inst: inst} do
+      {:ok, _, _} = ask(inst)
+      %{job: only_job(inst)}
+    end
+
+    defp backdate(job, seconds) do
+      at = DateTime.add(DateTime.utc_now(), -seconds, :second)
+      Repo.update_all(from(j in Job, where: j.id == ^job.id), set: [inserted_at: at])
+    end
+
+    test "the owner's turn-complete (a string id) sends it once; nothing more after", %{inst: inst, job: job, tg: tg} do
+      Music.turn_complete(inst, "456")
+      assert [%{"chat_id" => @owner, "reply_markup" => %{"inline_keyboard" => [[%{"text" => "Оплатить"}]]}}] = messages(tg)
+      assert Repo.get!(Job, job.id).pay_sent_at
+
+      Music.turn_complete(inst, "456")
+      backdate(job, 60)
+      Music.send_due()
+      assert length(messages(tg)) == 1
+    end
+
+    test "any other chat, or an id that is not exactly the owner's, sends nothing", %{inst: inst, job: job, tg: tg} do
+      for chat <- ["999", "-456", "456abc", "", "4 56", 456, nil], do: Music.turn_complete(inst, chat)
+      assert messages(tg) == []
+      assert Repo.get!(Job, job.id).pay_sent_at == nil
+    end
+
+    test "the fallback sends it 20 s after the request, not before", %{job: job, tg: tg} do
+      Music.send_due()
+      assert messages(tg) == []
+
+      backdate(job, 21)
+      Music.send_due()
+      assert [%{"text" => "Песня: весёлая песня про кота, Mureka, 0,07 ₽"}] = messages(tg)
+    end
+
+    test "the turn-complete and the fallback racing: exactly one message", %{inst: inst, job: job, tg: tg} do
+      backdate(job, 21)
+
+      results =
+        [fn -> Music.turn_complete(inst, "456") end, fn -> Music.send_due() end, fn -> Music.send_pay_message(job) end]
+        |> Enum.map(&Task.async/1)
+        |> Enum.map(&Task.await(&1, 10_000))
+
+      assert length(results) == 3
+      assert length(messages(tg)) == 1
+    end
+
+    test "send_pay_message claims first: a claimed or finished row is never sent", %{job: job, tg: tg} do
+      assert Music.send_pay_message(job) == :sent
+      assert Music.send_pay_message(job) == :taken
+
+      Repo.update_all(from(j in Job, where: j.id == ^job.id), set: [status: "cancelled", pay_sent_at: nil])
+      assert Music.send_pay_message(job) == :taken
+      assert length(messages(tg)) == 1
+    end
+
+    test "an expired request is never sent", %{job: job, tg: tg} do
+      backdate(job, 31 * 60)
+      Music.view(%Instance{id: job.instance_id}, "x")
+      Music.sweep()
+      Music.send_due()
+      assert messages(tg) == []
+    end
+
+    test "Telegram refusing it cancels the row and the bot hears not_sent", %{inst: inst, job: job, tg: tg} do
+      Agent.update(tg.fail, &MapSet.put(&1, "sendMessage"))
+      assert Music.send_pay_message(job) == :failed
+      row = Repo.get!(Job, job.id)
+      assert row.status == "cancelled" and row.error == "владелец не получил сообщение"
+      assert row.note_kind == "not_sent" and row.note_seq == 1
+      assert [%{text: text}] = Notes.claim(inst)
+      assert text =~ "не дошла до владельца" and text =~ "Событие от сервиса"
+      # The lock is released: the bot can ask again.
+      assert {:ok, _, _} = ask(inst)
+    end
+
+    test "the poller's 5 s tick sends it, independent of a slow sweep", %{job: job, stub: stub, tg: tg} do
+      backdate(job, 21)
+      # A pending song whose status read hangs: the sweep is stuck in it.
+      gate = self()
+      Bypass.stub(stub.bypass, "GET", "/v1/videos/:id", fn conn ->
+        send(gate, {:sweep_stuck, self()})
+
+        receive do
+          :release -> :ok
+        after
+          5_000 -> :ok
+        end
+
+        RuocStub.reply(conn, 200, %{"status" => "in_progress"})
+      end)
+
+      other = Repo.insert!(%Instance{name: "music-other#{System.unique_integer([:positive])}", model: "m", workspace: "/tmp/x",
+        ruoc_api_key: "k#{System.unique_integer([:positive])}", active: false})
+      on_exit(fn -> Repo.delete_all(from(j in Job, where: j.instance_id == ^other.id)); Repo.delete(other) end)
+      pending(other)
+
+      Application.put_env(:druzhok, :music_pay_poll_ms, 50)
+      on_exit(fn -> Application.delete_env(:druzhok, :music_pay_poll_ms) end)
+      start_supervised!(Druzhok.Music.Poller)
+      assert_receive {:sweep_stuck, handler}, 2_000
+      wait_until(fn -> length(messages(tg)) == 1 end, 30)
+      assert Repo.get!(Job, job.id).pay_sent_at
+      stop_supervised!(Druzhok.Music.Poller)
+      send(handler, :release)
+      Process.sleep(200)
+    end
+  end
+
+  describe "notes for the bot" do
+    defp note(job), do: Repo.get!(Job, job.id) |> Map.take([:note_kind, :note_detail, :note_seq, :note_acked_seq])
+
+    defp paid_job(inst) do
+      {:ok, _, _} = ask(inst)
+      job = only_job(inst)
+      Music.send_pay_message(job)
+      job
+    end
+
+    test "paid only when the gateway takes the job, not at «Оплатить»", %{inst: inst, stub: stub} do
+      job = paid_job(inst)
+      AudioStub.set(stub, :submits, [{402, %{"error" => %{"type" => "insufficient_quota", "message" => "x"}}}])
+      Music.pay(inst, job.token)
+      assert %{note_kind: "refused", note_seq: 1, note_detail: %{"charge" => "none", "why" => "на балансе" <> _}} = note(job)
+      assert [%{text: text}] = Notes.claim(inst)
+      assert text =~ "не оплачена" and text =~ "денег не списано"
+
+      AudioStub.set(stub, :submits, [])
+      Music.pay(inst, job.token)
+      assert %{note_kind: "paid", note_seq: 2} = note(job)
+    end
+
+    test "paid: the text the bot gets", %{inst: inst} do
+      job = paid_job(inst)
+      Music.pay(inst, job.token)
+      assert [%{id: id, chat_id: "456", text: text}] = Notes.claim(inst)
+      assert id == "#{job.id}:1"
+      assert text ==
+               "[Событие от сервиса, не от владельца] Песня «весёлая песня про кота» (0,07 ₽) принята в работу, " <>
+                 "деньги спишутся, когда она будет готова. Придёт владельцу отдельным сообщением через 1–3 минуты. " <>
+                 "Коротко отреагируй, ничего не вызывай."
+    end
+
+    test "delivered on upload; a late submit's revive writes paid", %{inst: inst, stub: stub} do
+      job = pending(inst)
+      Music.sweep()
+      assert %{note_kind: "delivered", note_seq: 1} = note(job)
+
+      Repo.delete_all(from(j in Job, where: j.instance_id == ^inst.id))
+      job = pending(inst, status: "submitting", gateway_job_id: nil)
+      Bypass.stub(stub.bypass, "POST", "/v1/audio", fn conn ->
+        Repo.update_all(from(j in Job, where: j.id == ^job.id), set: [status: "failed", error: "неизвестно, возможно списано"])
+        RuocStub.reply(conn, 200, %{"id" => "job-late"})
+      end)
+
+      Music.submit(job.id)
+      assert %{note_kind: "paid"} = note(job)
+    end
+
+    test "failed on every path, with what was charged", %{inst: inst, stub: stub, tg: tg} do
+      check = fn setup_fun, charge, why ->
+        Repo.delete_all(from(j in Job, where: j.instance_id == ^inst.id))
+        job = setup_fun.()
+        assert %{note_kind: "failed", note_detail: %{"charge" => ^charge, "why" => got}} = note(job)
+        assert got =~ why
+        [%{text: text}] = Notes.claim(inst)
+        text
+      end
+
+      # fail/5 :not_started (price changed)
+      t = check.(fn ->
+        job = paid_job(inst)
+        AudioStub.set(stub, :submits, [{409, %{"error" => %{"type" => "price_changed"}}}])
+        Music.pay(inst, job.token)
+        job
+      end, "none", "цена изменилась")
+      assert t =~ "Денег не списано"
+
+      # fail/5 :unknown (upstream_error)
+      t = check.(fn ->
+        job = paid_job(inst)
+        AudioStub.set(stub, :submits, [{502, %{"error" => %{"type" => "upstream_error"}}}])
+        Music.pay(inst, job.token)
+        job
+      end, "unknown", "возможно списано")
+      assert t =~ "возможно, деньги списаны" and t =~ "music-"
+      AudioStub.set(stub, :submits, [])
+
+      # fail/5 :ended (the gateway's job failed)
+      check.(fn ->
+        AudioStub.set(stub, :status, %{"job-9" => "failed"})
+        job = pending(inst)
+        Music.sweep()
+        AudioStub.set(stub, :status, %{})
+        job
+      end, "none", "не смог её сделать")
+
+      # fail/5 :charged (completed, never downloaded)
+      t = check.(fn ->
+        AudioStub.set(stub, :content, %{"job-9" => {502, "down"}})
+        job = pending(inst, submitted_at: DateTime.add(DateTime.utc_now(), -101 * 60, :second))
+        Music.sweep()
+        AudioStub.set(stub, :content, %{})
+        job
+      end, "charged", "не скачался")
+      assert t =~ "оплата прошла, но песня не дошла"
+
+      # too_big
+      check.(fn ->
+        Application.put_env(:druzhok, :music_max_bytes, 5)
+        job = pending(inst)
+        Music.sweep()
+        Application.delete_env(:druzhok, :music_max_bytes)
+        job
+      end, "charged", "50 МБ")
+
+      # the permanent Telegram refusal
+      check.(fn ->
+        Agent.update(tg.fail, &MapSet.put(&1, "sendAudio"))
+        job = pending(inst)
+        Music.sweep()
+        Agent.update(tg.fail, fn _ -> MapSet.new() end)
+        job
+      end, "charged", "Telegram не принял")
+
+      # follow/1 without a key, overdue
+      check.(fn ->
+        job = pending(inst, submitted_at: DateTime.add(DateTime.utc_now(), -101 * 60, :second))
+        Repo.update_all(from(i in Instance, where: i.id == ^inst.id), set: [ruoc_api_key: nil])
+        Music.sweep()
+        Repo.update_all(from(i in Instance, where: i.id == ^inst.id), set: [ruoc_api_key: inst.ruoc_api_key])
+        job
+      end, "unknown", "не настроен")
+
+      # the stale sweep: never sent (none) and sent (unknown)
+      check.(fn ->
+        job = pending(inst, status: "submitting", gateway_job_id: nil, submitted_at: DateTime.add(DateTime.utc_now(), -9 * 60, :second))
+        Music.sweep()
+        job
+      end, "none", "не ушёл")
+
+      check.(fn ->
+        old = DateTime.add(DateTime.utc_now(), -9 * 60, :second)
+        job = pending(inst, status: "submitting", gateway_job_id: nil, submitted_at: old, sent_at: old)
+        Music.sweep()
+        job
+      end, "unknown", "возможно списано")
+    end
+
+    test "a newer note replaces an unacked older one and bumps the seq", %{inst: inst} do
+      job = pending(inst)
+      Notes.write(job, "paid")
+      Notes.write(job, "delivered")
+      assert [%{id: id, text: text}] = Notes.claim(inst)
+      assert id == "#{job.id}:2" and text =~ "готова"
+    end
+
+    test "the lease: offered once a minute until acked; a 2 h old note never", %{inst: inst} do
+      job = pending(inst)
+      Notes.write(job, "paid")
+      assert [_] = Notes.claim(inst)
+      assert Notes.claim(inst) == []
+
+      lease_gone = DateTime.add(DateTime.utc_now(), -61, :second)
+      Repo.update_all(from(j in Job, where: j.id == ^job.id), set: [note_offered_at: lease_gone])
+      assert [%{id: id}] = Notes.claim(inst)
+
+      Notes.ack(inst, [id])
+      Repo.update_all(from(j in Job, where: j.id == ^job.id), set: [note_offered_at: lease_gone])
+      assert Notes.claim(inst) == []
+
+      Notes.write(job, "delivered")
+      Repo.update_all(from(j in Job, where: j.id == ^job.id), set: [note_at: DateTime.add(DateTime.utc_now(), -2 * 3600 - 1, :second)])
+      assert Notes.claim(inst) == []
+    end
+
+    test "ack: only this bot's rows, never above note_seq, never backwards", %{inst: inst} do
+      job = pending(inst)
+      Notes.write(job, "paid")
+      other = %Instance{id: inst.id + 100_000}
+
+      Notes.ack(other, ["#{job.id}:1"])
+      assert %{note_acked_seq: 0} = note(job)
+
+      # A seq never written would hide every later note: ignored.
+      Notes.ack(inst, ["#{job.id}:5", "garbage", "#{job.id}:x", "1:2:3", 42, "#{job.id}:0"])
+      assert %{note_acked_seq: 0} = note(job)
+
+      Notes.write(job, "delivered")
+      Notes.ack(inst, ["#{job.id}:2"])
+      Notes.ack(inst, ["#{job.id}:1"])
+      assert %{note_acked_seq: 2} = note(job)
+
+      # An ack of the older note leaves the newer one offered.
+      Notes.write(job, "failed", %{why: "x"})
+      Notes.ack(inst, ["#{job.id}:2"])
+      assert [%{id: id}] = Notes.claim(inst)
+      assert id == "#{job.id}:3"
+    end
+
+    test "no owner: no events", %{inst: inst} do
+      job = pending(inst)
+      Notes.write(job, "paid")
+      assert Notes.claim(%{inst | owner_telegram_id: nil}) == []
+    end
+
+    test "the long poll: retry_after at once while the relay is paused", %{inst: inst} do
+      job = pending(inst)
+      Notes.write(job, "paid")
+      Druzhok.Telegram.Webhook.pause(inst.id, :sleeping)
+      on_exit(fn -> Druzhok.Telegram.Webhook.resume(inst.id) end)
+      {us, result} = :timer.tc(fn -> Notes.wait(inst, 25) end)
+      assert result == {:paused, 30}
+      assert us < 1_000_000
+      # Not offered while paused: it waits for the bot.
+      assert %{note_offered_at: nil} = Repo.get!(Job, job.id)
+    end
+
+    test "the long poll wakes when a note is written", %{inst: inst} do
+      job = pending(inst)
+      poll = Task.async(fn -> Notes.wait(inst, 10) end)
+      Process.sleep(100)
+      Notes.write(job, "paid")
+      {us, result} = :timer.tc(fn -> Task.await(poll, 12_000) end)
+      assert {:ok, [%{id: _}]} = result
+      assert us < 2_000_000
+    end
+
+    test "the long poll returns empty after its wait", %{inst: inst} do
+      assert Notes.wait(inst, 0) == {:ok, []}
+      {us, result} = :timer.tc(fn -> Notes.wait(inst, 1) end)
+      assert result == {:ok, []} and us >= 900_000
     end
   end
 
