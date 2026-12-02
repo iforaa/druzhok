@@ -1,12 +1,15 @@
-import { useEffect, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { explain, panelApi, type MusicJob, type MusicState } from "./api"
-import { closePanel } from "./telegram"
+import { closePanel, hapticNotice } from "./telegram"
 import { ErrorNote, Skeleton } from "./ui"
 
 // «Песня»: a song the bot asked for, opened from the «Оплатить» button in the
 // owner's chat (?music=<token>). Only the owner's tap here starts it and pays
-// for it; the bot cannot. After «Оплатить» the screen follows the song until it
-// is sent to the chat.
+// for it; the bot cannot. A successful «Оплатить» shows a check, taps, and closes
+// the panel after 1.5 s: the song and any later refusal come to the chat. Opened
+// again, the screen shows the song as it is now, with no auto-close.
+
+const closeAfterPayMs = 1500
 
 const stateText: Record<MusicState, string> = {
   awaiting_owner: "Ждёт вашего решения",
@@ -24,6 +27,16 @@ export default function Music({ token, onClose }: { token: string; onClose: () =
   const [job, setJob] = useState<MusicJob | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
+  // Paid on this screen just now: the success state, then the panel closes.
+  const [sent, setSent] = useState(false)
+  const closeTimer = useRef<number | null>(null)
+
+  useEffect(
+    () => () => {
+      if (closeTimer.current !== null) window.clearTimeout(closeTimer.current)
+    },
+    [],
+  )
 
   const load = () =>
     panelApi.music(token).then(
@@ -54,7 +67,15 @@ export default function Music({ token, onClose }: { token: string; onClose: () =
     setBusy(true)
     setError(null)
     try {
-      setJob(await (pay ? panelApi.payMusic(token) : panelApi.cancelMusic(token)))
+      const next = await (pay ? panelApi.payMusic(token) : panelApi.cancelMusic(token))
+      setJob(next)
+      // «Оплатить» answers once the order is on its way (submitting); 404, 409
+      // and 429 are errors and stay on screen below.
+      if (pay && following.includes(next.state)) {
+        setSent(true)
+        hapticNotice("success")
+        closeTimer.current = window.setTimeout(closePanel, closeAfterPayMs)
+      }
     } catch (err) {
       const why = explain(err)
       // The song may have moved on (paid elsewhere, expired): show what it is now,
@@ -67,6 +88,18 @@ export default function Music({ token, onClose }: { token: string; onClose: () =
   }
 
   if (!job) return error ? <ErrorNote error={error} retry={load} /> : <Skeleton rows={3} />
+
+  if (sent)
+    return (
+      <section className="song-sent" role="status" aria-live="polite">
+        <svg className="song-sent__check" viewBox="0 0 52 52" aria-hidden="true">
+          <circle className="song-sent__circle" cx="26" cy="26" r="24" />
+          <path className="song-sent__tick" d="M15 27l7 7 15-16" />
+        </svg>
+        <p className="song-sent__title">Заказ отправлен</p>
+        <p className="hint">Песня придёт в чат</p>
+      </section>
+    )
 
   return (
     <>

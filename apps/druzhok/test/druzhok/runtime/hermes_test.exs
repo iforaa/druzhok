@@ -509,6 +509,78 @@ defmodule Druzhok.Runtime.HermesTest do
     end
   end
 
+  describe "sync_config/2 — the host-events plugin" do
+    defp plugins_after(tmp_dir, start) do
+      path = Path.join(tmp_dir, "config.yaml")
+      File.write!(path, start)
+      assert :ok = Hermes.sync_config(%{name: "b", model: "x", tenant_key: "k"}, tmp_dir)
+      once = File.read!(path)
+      assert :ok = Hermes.sync_config(%{name: "b", model: "x", tenant_key: "k"}, tmp_dir)
+      # A second start changes nothing.
+      assert File.read!(path) == once
+      YamlElixir.read_from_string!(once)["plugins"]
+    end
+
+    @tag :tmp_dir
+    test "a config without plugins gets both, and injection allowed", %{tmp_dir: tmp_dir} do
+      plugins = plugins_after(tmp_dir, "model:\n  default: \"x\"\n")
+      assert Enum.sort(plugins["enabled"]) == ["host-events", "web/firecrawl"]
+      assert plugins["entries"] == %{"host-events" => %{"allow_gateway_injection" => true}}
+    end
+
+    @tag :tmp_dir
+    test "an existing list and other plugins' entries are kept", %{tmp_dir: tmp_dir} do
+      start = """
+      model:
+        default: "x"
+      plugins:
+        enabled:
+        - web/firecrawl
+        - other/thing
+        entries:
+          other/thing:
+            key: 1
+          host-events:
+            allow_gateway_injection: false
+      """
+
+      plugins = plugins_after(tmp_dir, start)
+      assert Enum.sort(plugins["enabled"]) == ["host-events", "other/thing", "web/firecrawl"]
+      assert plugins["entries"]["other/thing"] == %{"key" => 1}
+      assert plugins["entries"]["host-events"] == %{"allow_gateway_injection" => true}
+    end
+
+    @tag :tmp_dir
+    test "another block's enabled list is never touched", %{tmp_dir: tmp_dir} do
+      start = "skills:\n  enabled: []\ntools:\n  enabled:\n  - a\nplugins:\n  enabled: [web/firecrawl, \"x/y\"]\n"
+      plugins = plugins_after(tmp_dir, start)
+      after_ = YamlElixir.read_from_string!(File.read!(Path.join(tmp_dir, "config.yaml")))
+      assert after_["skills"]["enabled"] == []
+      assert after_["tools"]["enabled"] == ["a"]
+      assert plugins["enabled"] == ["web/firecrawl", "x/y", "host-events"]
+    end
+
+    @tag :tmp_dir
+    test "a hand-written flow mapping is left alone", %{tmp_dir: tmp_dir} do
+      path = Path.join(tmp_dir, "config.yaml")
+      File.write!(path, "plugins: {enabled: [web/firecrawl]}\n")
+      assert :ok = Hermes.sync_config(%{name: "b", model: "x", tenant_key: "k"}, tmp_dir)
+      assert File.read!(path) =~ "plugins: {enabled: [web/firecrawl]}"
+    end
+
+    @tag :tmp_dir
+    test "enabled: [] is expanded", %{tmp_dir: tmp_dir} do
+      plugins = plugins_after(tmp_dir, "plugins:\n  enabled: []\n")
+      assert Enum.sort(plugins["enabled"]) == ["host-events", "web/firecrawl"]
+    end
+
+    test "a new bot's seed has them" do
+      plugins = YamlElixir.read_from_string!(Hermes.build_config_yaml(@instance))["plugins"]
+      assert Enum.sort(plugins["enabled"]) == ["host-events", "web/firecrawl"]
+      assert plugins["entries"]["host-events"]["allow_gateway_injection"] == true
+    end
+  end
+
   describe "sync_config/2 — group_sessions_per_user" do
     @tag :tmp_dir
     test "appends the key when absent", %{tmp_dir: tmp_dir} do
