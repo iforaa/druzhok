@@ -36,10 +36,6 @@ defmodule Druzhok.Music.Notes do
   @paused_retry_s 30
   @max_ack_ids 100
 
-  def registry, do: @registry
-  def kinds, do: @kinds
-  def paused_retry_s, do: @paused_retry_s
-
   @doc """
   Puts note `kind` on the row (overwriting an older one, acked or not) and
   wakes the bot's waiting poll. `detail`: `why` (the reason as the owner was
@@ -196,9 +192,8 @@ defmodule Druzhok.Music.Notes do
   @prefix "[Событие от сервиса, не от владельца] "
   @suffix " Коротко отреагируй, ничего не вызывай."
 
-  @doc false
   # The text the bot gets for the row's note.
-  def text(%Job{} = job) do
+  defp text(%Job{} = job) do
     song = "Песня «#{job.caption}» (#{Audio.rub(job.quoted_kopecks)})"
     detail = job.note_detail || %{}
     why = detail["why"]
