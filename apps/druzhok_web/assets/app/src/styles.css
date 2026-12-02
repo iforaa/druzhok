@@ -1142,3 +1142,57 @@ label.secondary--small {
   max-height: 12em;
   overflow: auto;
 }
+
+/* After «Оплатить»: a check drawn in, then the panel closes. */
+.song-sent {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  min-height: 50dvh;
+  text-align: center;
+}
+
+.song-sent__check {
+  width: 88px;
+  height: 88px;
+  margin-bottom: 16px;
+  fill: none;
+  stroke: var(--ok);
+  stroke-width: 3;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.song-sent__circle {
+  fill: var(--ok-soft);
+  stroke-dasharray: 151;
+  stroke-dashoffset: 151;
+  animation: song-sent-draw 0.5s ease-out forwards;
+}
+
+.song-sent__tick {
+  stroke-dasharray: 36;
+  stroke-dashoffset: 36;
+  animation: song-sent-draw 0.35s 0.45s ease-out forwards;
+}
+
+.song-sent__title {
+  margin: 0 0 4px;
+  font-size: 20px;
+  font-weight: 600;
+}
+
+@keyframes song-sent-draw {
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .song-sent__circle,
+  .song-sent__tick {
+    animation: none;
+    stroke-dashoffset: 0;
+  }
+}

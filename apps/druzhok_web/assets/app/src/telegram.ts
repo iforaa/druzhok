@@ -29,6 +29,11 @@ interface WebApp {
     cb?: (id: string) => void,
   ): void
   BackButton: BackButton
+  HapticFeedback?: HapticFeedback
+}
+
+interface HapticFeedback {
+  notificationOccurred(type: "error" | "success" | "warning"): void
 }
 
 declare global {
@@ -161,6 +166,15 @@ export function confirmDialog(message: string, otherwise = false): Promise<boole
     }
     resolve(otherwise)
   })
+}
+
+/** Telegram's haptic tap for an outcome; nothing on a client without it. */
+export function hapticNotice(type: "error" | "success" | "warning") {
+  try {
+    webApp()?.HapticFeedback?.notificationOccurred(type)
+  } catch {
+    // An old client: no haptics.
+  }
 }
 
 /** Closes the panel, back to the chat with the bot. */
