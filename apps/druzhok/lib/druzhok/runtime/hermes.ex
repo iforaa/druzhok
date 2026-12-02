@@ -953,7 +953,7 @@ defmodule Druzhok.Runtime.Hermes do
   # so enabling the plugin is all that's needed. Idempotent; covers existing bots
   # (here) and new bots (build_config_yaml/1 seeds the same block).
   #
-  # `host-events` (the fork's plugin, spec `docs/superpowers/specs/2026-12-02-music-pay-flow-design.md`): tells druzhok when a turn
+  # `host-events` (the fork's plugin, pay-flow spec): tells druzhok when a turn
   # ended (`POST /hooks/turn-complete`) and long-polls the bot's song notes
   # (`GET /hooks/events`), injecting each as a turn, which hermes allows only
   # with `plugins.entries.host-events.allow_gateway_injection: true`. A hermes

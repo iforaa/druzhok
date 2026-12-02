@@ -1,7 +1,7 @@
 defmodule DruzhokWebWeb.HooksController do
   @moduledoc """
   What the bot's `host-events` plugin calls, under its tenant key (`:llm_api`;
-  spec `docs/superpowers/specs/2026-12-02-music-pay-flow-design.md` §2, §3). Telegram ids are strings on the wire.
+  pay-flow spec §2, §3). Telegram ids are strings on the wire.
 
     * `POST /hooks/turn-complete {"chat_id"}`: a turn of the bot ended. In its
       owner's private chat, the pay messages of songs it just asked for go now,

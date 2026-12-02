@@ -217,7 +217,7 @@ Pay is one conditional update to `submitting`, then one background submit with
 transport error after sending, or `submitting` without a job id after 8 min (5 before references; a slow submit can run past it, and one that comes back later is followed after all) → failed «возможно списано» with `music-<id>` for support). `Druzhok.Music.Poller`
 (druzhok.service only, every 15 s, resumes at boot) expires `awaiting_owner` after 30 min, follows `pending` jobs up to 100 min and delivers to the owner:
 mp3/m4a `sendAudio`, wav/flac `sendDocument`, over 50 MB a plain message.
-The bot hears what became of the song (`Druzhok.Music.Notes`, spec `docs/superpowers/specs/2026-12-02-music-pay-flow-design.md`): one note on the row (`note_kind` paid when the gateway takes the job,
+The bot hears what became of the song (`Druzhok.Music.Notes`, pay-flow spec): one note on the row (`note_kind` paid when the gateway takes the job,
 refused for money, delivered, failed with what was charged, not_sent; a newer one replaces it and bumps `note_seq`), long-polled by the plugin with
 `GET /hooks/events?wait=25` (held until a note is written; `retry_after: 30` while the relay is paused; offered again 60 s after an offer until
 acked, for 2 h) and acked with `POST /hooks/events/ack {"ids": ["<job>:<seq>"]}` (this bot's rows, seq ≤ `note_seq`) once the injected turn

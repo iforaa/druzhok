@@ -1,6 +1,6 @@
 defmodule Druzhok.Music.Notes do
   @moduledoc """
-  What the bot itself hears about its owner's song (spec `docs/superpowers/specs/2026-12-02-music-pay-flow-design.md` §3): one
+  What the bot itself hears about its owner's song (pay-flow spec §3): one
   note on the `music_jobs` row, the latest status only.
 
   `write/3` replaces the row's note, bumps `note_seq` and wakes the bot's long
