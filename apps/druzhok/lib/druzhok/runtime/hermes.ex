@@ -963,44 +963,74 @@ defmodule Druzhok.Runtime.Hermes do
   @enabled_plugins [@host_events_plugin, @web_search_plugin]
 
   defp sync_plugins_enabled(content) do
-    content = Enum.reduce(@enabled_plugins, content, &enable_plugin(&2, &1))
+    content =
+      case inline_block(content, "plugins") do
+        # A hand-written flow mapping (`plugins: {…}`) is left as it is.
+        :flow -> content
+        {:empty, header} -> content |> String.replace(header, "plugins:", global: false) |> put_enabled_plugins()
+        :none -> put_enabled_plugins(content)
+      end
 
     put_block(content, "plugins", [
       {"entries", {:merge, [{@host_events_plugin, {:merge, [{"allow_gateway_injection", "true"}]}}]}}
     ])
   end
 
-  defp enable_plugin(content, plugin) do
-    cond do
-      # Already enabled — no-op.
-      Regex.match?(~r/^[ \t]*-[ \t]*#{Regex.escape(plugin)}[ \t]*$/m, content) ->
-        content
+  # Adds the missing ones of @enabled_plugins to `plugins.enabled`, looking only
+  # inside the top-level `plugins:` block (another block's `enabled:` is never
+  # touched). Whatever else is listed stays, in its order; a list already
+  # complete in block form is left byte for byte.
+  defp put_enabled_plugins(content) do
+    lines = String.split(content, "\n")
 
-      # `plugins:` block with an empty inline list: `enabled: []` -> expand to a list.
-      Regex.match?(~r/^[ \t]+enabled:[ \t]*\[\][ \t]*$/m, content) and
-          Regex.match?(~r/^plugins:/m, content) ->
-        Regex.replace(
-          ~r/^([ \t]+)enabled:[ \t]*\[\][ \t]*$/m,
-          content,
-          "\\1enabled:\n\\1- #{plugin}",
-          global: false
-        )
+    case yaml_block(lines, 0, "plugins", 0, length(lines) - 1) do
+      nil ->
+        String.trim_trailing(content) <>
+          "\n\nplugins:\n  enabled:\n" <> Enum.map_join(@enabled_plugins, "\n", &("  - " <> &1)) <> "\n"
 
-      # `plugins:` block with a populated `enabled:` list -> insert as first item.
-      Regex.match?(~r/^plugins:/m, content) and
-          Regex.match?(~r/^[ \t]+enabled:[ \t]*$/m, content) ->
-        Regex.replace(
-          ~r/^([ \t]+)enabled:[ \t]*\n/m,
-          content,
-          "\\1enabled:\n\\1- #{plugin}\n",
-          global: false
-        )
+      {idx, last} ->
+        body = Enum.slice(lines, (idx + 1)..last//1)
+        step = child_indent(body, 2)
+        {old, rest} = take_child(body, step, "enabled")
+        {have, block?, extra} = enabled_items(old)
+        want = have ++ (@enabled_plugins -- have)
 
-      # No `plugins:` block at all -> append one.
-      true ->
-        content <> "\nplugins:\n  enabled:\n  - #{plugin}\n"
+        if block? and want == have do
+          content
+        else
+          child = [pad(step) <> "enabled:" | Enum.map(want, &(pad(step) <> "- " <> &1))]
+          splice(lines, idx + 1, last, child ++ extra ++ rest)
+        end
     end
   end
+
+  # {names, written as a block list?, the comment and blank lines kept}.
+  defp enabled_items(nil), do: {[], false, []}
+
+  defp enabled_items([header | body]) do
+    {items, extra} = Enum.split_with(body, &String.starts_with?(String.trim(&1), "- "))
+    listed = Enum.map(items, &(&1 |> String.trim() |> String.trim_leading("- ") |> unquote_scalar()))
+
+    case Regex.run(~r/^[ \t]*enabled:[ \t]*(.*?)[ \t]*(?:#.*)?$/, header) do
+      [_, ""] ->
+        {listed, true, extra}
+
+      [_, "[" <> flow] ->
+        inline =
+          flow
+          |> String.trim_trailing("]")
+          |> String.split(",", trim: true)
+          |> Enum.map(&unquote_scalar(String.trim(&1)))
+          |> Enum.reject(&(&1 == ""))
+
+        {inline ++ listed, false, extra}
+
+      _ ->
+        {listed, false, extra}
+    end
+  end
+
+  defp unquote_scalar(v), do: v |> String.trim() |> String.trim("\"") |> String.trim("'")
 
   defp sync_model_default(content, model) do
     Regex.replace(

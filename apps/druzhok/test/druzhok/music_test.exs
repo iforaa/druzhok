@@ -758,6 +758,27 @@ defmodule Druzhok.MusicTest do
       assert messages(tg) == []
     end
 
+    test "after downtime past 30 min, or for a bot being deleted: no button", %{inst: inst, job: job, tg: tg} do
+      backdate(job, 31 * 60)
+      Music.send_due()
+      Music.turn_complete(inst, "456")
+      assert messages(tg) == []
+
+      backdate(job, 21)
+      Repo.update_all(from(i in Instance, where: i.id == ^inst.id), set: [delete_requested: true])
+      Music.send_due()
+      assert messages(tg) == []
+    end
+
+    test "the panel gone by the time it is sent: cancelled, not_sent, never stuck", %{inst: inst, job: job, tg: tg} do
+      Application.delete_env(:druzhok, :public_host)
+      assert Music.send_pay_message(job) == :failed
+      assert %{status: "cancelled", note_kind: "not_sent"} = Repo.get!(Job, job.id)
+      assert messages(tg) == []
+      Application.put_env(:druzhok, :public_host, "panel.test")
+      assert {:ok, _, _} = ask(inst)
+    end
+
     test "Telegram refusing it cancels the row and the bot hears not_sent", %{inst: inst, job: job, tg: tg} do
       Agent.update(tg.fail, &MapSet.put(&1, "sendMessage"))
       assert Music.send_pay_message(job) == :failed

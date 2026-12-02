@@ -66,8 +66,13 @@ defmodule DruzhokWebWeb.HooksControllerTest do
       assert length(messages(sent)) == 1
     end
 
-    test "another chat, a number or no chat id: 204 and nothing sent", %{conn: conn, job: job, sent: sent} do
-      for body <- [%{chat_id: "778"}, %{chat_id: 777}, %{}, %{chat_id: "-100777"}],
+    test "the owner's id as a JSON number is taken too", %{conn: conn, sent: sent} do
+      assert conn |> post_json("/hooks/turn-complete", %{chat_id: 777}) |> response(204)
+      assert length(messages(sent)) == 1
+    end
+
+    test "another chat or no chat id: 204 and nothing sent", %{conn: conn, job: job, sent: sent} do
+      for body <- [%{chat_id: "778"}, %{chat_id: 778}, %{}, %{chat_id: "-100777"}, %{chat_id: [777]}],
           do: assert(conn |> post_json("/hooks/turn-complete", body) |> response(204))
 
       assert messages(sent) == []

@@ -374,8 +374,18 @@ defmodule Druzhok.Music do
   """
   def send_due do
     cutoff = DateTime.add(now(), -@pay_fallback_s, :second)
+    # Never a button for a request already past its 30 min (after downtime,
+    # before the sweep expired it), nor for a bot being deleted.
+    fresh = DateTime.add(now(), -@awaiting_ttl_s, :second)
 
-    from(j in Job, where: j.status == "awaiting_owner" and is_nil(j.pay_sent_at) and j.inserted_at <= ^cutoff, order_by: j.id)
+    from(j in Job,
+      join: i in Instance,
+      on: i.id == j.instance_id,
+      where:
+        j.status == "awaiting_owner" and is_nil(j.pay_sent_at) and j.inserted_at <= ^cutoff and
+          j.inserted_at > ^fresh and i.delete_requested != true,
+      order_by: j.id
+    )
     |> Repo.all()
     |> Enum.each(&send_pay_message/1)
   end
@@ -388,25 +398,51 @@ defmodule Druzhok.Music do
   send leaves the row unsent; it expires at 30 min.
   """
   def send_pay_message(%Job{id: id}) do
+    fresh = DateTime.add(now(), -@awaiting_ttl_s, :second)
+
     {n, _} =
       Repo.update_all(
-        from(j in Job, where: j.id == ^id and is_nil(j.pay_sent_at) and j.status == "awaiting_owner"),
+        from(j in Job,
+          where: j.id == ^id and is_nil(j.pay_sent_at) and j.status == "awaiting_owner" and j.inserted_at > ^fresh
+        ),
         set: [pay_sent_at: now()]
       )
 
-    with 1 <- n,
-         %Job{} = job <- Repo.get(Job, id),
-         %Instance{} = inst <- Repo.get(Instance, job.instance_id) do
-      case ask_owner(inst, job) do
-        :ok -> :sent
-        {:error, _} -> :failed
-      end
-    else
-      _ -> :taken
+    if n == 1, do: send_claimed(id), else: :taken
+  end
+
+  defp send_claimed(id) do
+    job = Repo.get!(Job, id)
+
+    case Repo.get(Instance, job.instance_id) do
+      %Instance{} = inst ->
+        case ask_owner(inst, job) do
+          :ok -> :sent
+          {:error, _} -> :failed
+        end
+
+      nil ->
+        not_sent(job)
     end
   rescue
     e ->
       Logger.error("[music] job #{id}: pay message crashed: #{Exception.message(e)}")
+      not_sent(%Job{id: id, instance_id: Repo.one(from(j in Job, where: j.id == ^id, select: j.instance_id))})
+  end
+
+  # The pay message never reached the owner: the row is cancelled (the bot's
+  # lock released) and the bot hears `not_sent`.
+  defp not_sent(%Job{id: id} = job) do
+    {n, _} =
+      Repo.update_all(from(j in Job, where: j.id == ^id and j.status == "awaiting_owner"),
+        set: [status: "cancelled", error: "владелец не получил сообщение", finished_at: now(), updated_at: now()]
+      )
+
+    if n == 1, do: Notes.write(job, "not_sent")
+    :failed
+  rescue
+    e ->
+      Logger.error("[music] job #{id}: could not cancel an unsent request: #{Exception.message(e)}")
       :failed
   end
 
@@ -439,13 +475,7 @@ defmodule Druzhok.Music do
 
       {:error, why} ->
         Logger.warning("[music] #{inst.name} job #{job.id}: owner not asked: #{inspect(why) |> String.slice(0, 200)}")
-
-        {n, _} =
-          Repo.update_all(from(j in Job, where: j.id == ^job.id and j.status == "awaiting_owner"),
-            set: [status: "cancelled", error: "владелец не получил сообщение", finished_at: now(), updated_at: now()]
-          )
-
-        if n == 1, do: Notes.write(job, "not_sent")
+        not_sent(job)
         {:error, :not_sent}
     end
   end

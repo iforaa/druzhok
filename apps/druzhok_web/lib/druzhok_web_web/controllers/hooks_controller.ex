@@ -16,6 +16,7 @@ defmodule DruzhokWebWeb.HooksController do
   """
 
   use DruzhokWebWeb, :controller
+  require Logger
 
   alias Druzhok.Music
   alias Druzhok.Music.Notes
@@ -23,9 +24,14 @@ defmodule DruzhokWebWeb.HooksController do
   def turn_complete(conn, params) do
     inst = conn.assigns.instance
 
+    # A string on the wire; a number is taken too, so a plugin that sends one
+    # still gets the button below the reply.
     case params["chat_id"] do
-      chat_id when is_binary(chat_id) -> Music.in_background(fn -> Music.turn_complete(inst, chat_id) end)
-      _ -> :ok
+      chat_id when is_binary(chat_id) or is_integer(chat_id) ->
+        Music.in_background(fn -> Music.turn_complete(inst, to_string(chat_id)) end)
+
+      other ->
+        Logger.warning("[hooks] #{inst.name} turn-complete without a chat id: #{inspect(other) |> String.slice(0, 60)}")
     end
 
     send_resp(conn, 204, "")
