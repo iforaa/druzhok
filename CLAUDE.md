@@ -435,6 +435,20 @@ files fill the shown limit; owners never see it. Rows keep the kernel's raw read
 {"bytes"}` (2 × the file) before it downloads an incoming file and `POST /hooks/storage/release {"id"}` after; `Druzhok.StorageReservations` (one
 GenServer, in memory) grants while used + this bot's unreleased reservations (5 min expiry) + bytes ≤ the shown limit, refuses past it (hermes
 tells the user `gateway.storage_file_refused`), always grants with no limit, 503 when the live reading failed (hermes allows). Tenant key, no wake, not in `Inflight`.
+Temporary files (D2): after the controller put a bot to sleep (idle sleep only, not a switch-out) and its unit is down, `Lifecycle.Bot` runs
+`Host.storage_gc/1` = `sudo druzhok-ctl storage-gc <name>`: the host-access lock `flock -x -n` (held, the unit not inactive/failed, or a sandbox
+up: exit 4), the tree `hermes_tree` names (a gvisor bot's pointer, else `/opt/hermes`, also for a native bot on `hermes-new.conf`), no
+`hermes_cli/storage_gc.py` in it: exit 5, else `<tree>/.venv/bin/hermes storage gc` as `exec` runs a job (same sandbox, env file with `HERMES_HOME`)
+plus `RuntimeMaxSec=30`. The lock (exclusive: other host jobs on that bot wait meanwhile) is held by the `systemd-run --wait` client, so a sandboxed
+start waits for it; a native start is kept out only by the controller, which runs the gc synchronously, and by hermes's own gateway-lock check
+(exit 3 `gateway_running`). Every outcome is only logged; never on an awake bot, before a start, or from the panel. Файлы (panel, `Druzhok.Panel.Storage`,
+`GET /app/api/storage?path=`, `POST /app/api/storage/delete|send {"path"}`): a live check, then one `druzhok-ctl exec` as the bot under a 5 s
+`timeout` runs `du -sk` on each entry of one workspace folder (names starting `.`/`_`, links and non-files left out; 200 largest, `partial` when cut)
+and on the kinds (files = workspace, temporary = `cache/`, history = `state.db*` + `sessions/`, memory = `mnemosyne/` + `memories/`, other = the
+quota reading minus those). Delete needs init data under 10 min, a Telegram confirm, and refuses the workspace itself, `sites` and below, links;
+tenant-fs `delete`/`rmtree` as the bot, then the folder's view again. Send: a regular file ≤ 16 MB through tenant-fs, `sendDocument` to the owner
+through the bot's token, no wake. Owner notices carry «Открыть Файлы» → `/app/?bot=<id>&page=files` and say «Кабинет → Файлы», as do the guard's
+locale text, the full-state rule and `cleohub_storage`'s `where_to_free`.
 
 Operator CLI (replaces the dashboard, spec `docs/superpowers/specs/2026-10-21-dashboard-removal-design.md`):
 `sudo ops/druzhok help` — `list`, `show <bot>`, `set <bot> key=value…` (restarts a running bot when the field

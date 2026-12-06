@@ -530,6 +530,7 @@ defmodule Druzhok.Ops.DruzhokCtlTest do
       |> String.replace("ROOT_STATE=/var/lib/bot-root", "ROOT_STATE=#{dir}/bot-root")
       |> String.replace("SANDBOX_DIR=/run/bot-sandbox", "SANDBOX_DIR=#{dir}/run/bot-sandbox")
       |> String.replace("SANDBOX_STAGE=/data/sandbox-stage", "SANDBOX_STAGE=#{dir}/sandbox-stage")
+      |> String.replace("    echo /opt/hermes\n", "    echo #{dir}/opt/hermes\n")
 
     uids = Keyword.get(opts, :live_uids, "990, 991, 992")
     pairs = Keyword.get(opts, :live_pairs, "990 . 20005")
@@ -542,12 +543,15 @@ defmodule Druzhok.Ops.DruzhokCtlTest do
     install() { mkdir -p "${@: -1}"; }
     pkill() { echo "pkill $*" >> #{calls}; }
     pgrep() { return 1; }
-    flock() { :; }
+    flock() { echo "flock $*" >> #{calls}; [ ! -f "#{dir}/flock-busy" ]; }
     userdel() { echo "userdel $*" >> #{calls}; }
     sysctl() { echo "sysctl $*" >> #{calls}; }
     systemctl() {
       echo "systemctl $*" >> #{calls}
-      if [ "$1" = is-active ]; then [ -f "#{dir}/active-$3" ]; fi
+      if [ "$1" = is-active ]; then [ -f "#{dir}/active-$3" ]; return; fi
+      if [ "$1" = show ] && [ "$2" = -p ] && [ "$3" = ActiveState ]; then
+        if [ -f "#{dir}/state-$5" ]; then cat "#{dir}/state-$5"; elif [ -f "#{dir}/active-$5" ]; then echo active; else echo inactive; fi
+      fi
     }
     nft() {
       echo "nft $*" >> #{calls}
@@ -835,6 +839,76 @@ defmodule Druzhok.Ops.DruzhokCtlTest do
         assert run_line(log) =~ " -p BindReadOnlyPaths=/usr/local/share/bot-net/resolv.conf:/run/systemd/resolve/stub-resolv.conf "
         File.rm!(Path.join(dir, "calls"))
       end
+    end
+  end
+
+  # Bot storage spec D2.1: hermes's `storage gc` as the bot, only while it is down.
+  describe "storage-gc" do
+    defp gc_tree(dir) do
+      File.mkdir_p!(Path.join(dir, "opt/hermes/hermes_cli"))
+      File.write!(Path.join(dir, "opt/hermes/hermes_cli/storage_gc.py"), "")
+    end
+
+    test "runs the bot's own hermes as exec does, under the exclusive lock, with a time limit", %{dir: dir} do
+      gc_tree(dir)
+      assert {_, 0, log} = net_ctl(dir, ~w(storage-gc kot))
+      assert "flock -x -n 9" in log
+      refute Enum.any?(log, &String.starts_with?(&1, "flock -s"))
+      line = Enum.find(log, &String.starts_with?(&1, "systemd-run "))
+      assert line =~ "--uid=bot-kot"
+      assert line =~ " -p RuntimeMaxSec=30 -- #{dir}/opt/hermes/.venv/bin/hermes storage gc"
+      assert line =~ " -p NetworkNamespacePath=#{dir}/netns/kot "
+      assert index_of(log, "flock -x -n 9") < Enum.find_index(log, &String.starts_with?(&1, "systemd-run "))
+    end
+
+    test "the lock held (a sandbox runs or starts): exit 4, nothing run", %{dir: dir} do
+      gc_tree(dir)
+      File.write!(Path.join(dir, "flock-busy"), "")
+      assert {out, 4, log} = net_ctl(dir, ~w(storage-gc kot))
+      assert out =~ ~s("error": "busy")
+      refute Enum.any?(log, &String.starts_with?(&1, "systemd-run "))
+    end
+
+    test "a native unit that is up (it holds no lock): exit 4", %{dir: dir} do
+      gc_tree(dir)
+      File.write!(Path.join(dir, "active-hermes@kot.service"), "")
+      assert {out, 4, log} = net_ctl(dir, ~w(storage-gc kot))
+      assert out =~ ~s("error": "running")
+      refute Enum.any?(log, &String.starts_with?(&1, "systemd-run "))
+    end
+
+    test "a unit starting or stopping is not down: exit 4", %{dir: dir} do
+      gc_tree(dir)
+
+      for state <- ~w(activating deactivating reloading) do
+        File.write!(Path.join(dir, "state-hermes@kot.service"), state <> "\n")
+        assert {out, 4, _} = net_ctl(dir, ~w(storage-gc kot))
+        assert out =~ ~s("error": "running")
+      end
+
+      File.write!(Path.join(dir, "state-hermes@kot.service"), "failed\n")
+      assert {_, 0, _} = net_ctl(dir, ~w(storage-gc kot))
+    end
+
+    test "a broken per-bot tree file is an error, not an older hermes", %{dir: dir} do
+      gc_tree(dir)
+      File.mkdir_p!(Path.join(dir, "bot-root/kot"))
+      File.write!(Path.join(dir, "bot-root/kot/hermes-tree"), "/data/opt/hermes-gone\n")
+      assert {out, 1, log} = net_ctl(dir, ~w(storage-gc kot))
+      assert out =~ "bad_tree"
+      refute Enum.any?(log, &String.starts_with?(&1, "systemd-run "))
+    end
+
+    test "a tree without storage gc: exit 5, nothing run", %{dir: dir} do
+      assert {out, 5, log} = net_ctl(dir, ~w(storage-gc kot))
+      assert out =~ "no_storage_gc"
+      refute Enum.any?(log, &String.starts_with?(&1, "systemd-run "))
+    end
+
+    test "takes no arguments", %{dir: dir} do
+      gc_tree(dir)
+      assert {out, 1, _} = net_ctl(dir, ~w(storage-gc kot rm -rf /))
+      assert out =~ "usage"
     end
   end
 

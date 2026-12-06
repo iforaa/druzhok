@@ -158,7 +158,7 @@ defmodule Druzhok.Cleohub do
 
   # --- cleohub_storage -------------------------------------------------------
 
-  @where_to_free "попроси меня удалить ненужное"
+  @where_to_free "попроси меня удалить ненужное или удали сам в «Кабинет → Файлы»"
 
   # A live reading (written to the row); the row's last one when that fails.
   defp storage(inst) do

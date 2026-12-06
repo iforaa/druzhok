@@ -242,6 +242,15 @@ defmodule Druzhok.HostStub do
     end)
   end
 
+  @doc "`storage_gc/1`: records the call and answers `set_storage_gc/1`'s value (default `:unknown`)."
+  @impl true
+  def storage_gc(name) do
+    record(:storage_gc, name)
+    Agent.get(__MODULE__, &Map.get(&1, :storage_gc, :unknown))
+  end
+
+  def set_storage_gc(result), do: Agent.update(__MODULE__, &Map.put(&1, :storage_gc, result))
+
   @doc "What `disk(name)` answers from now on."
   def set_disk(name, result), do: Agent.update(__MODULE__, &put_in(&1, [:disk, name], result))
 

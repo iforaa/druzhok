@@ -287,6 +287,162 @@ defmodule DruzhokWebWeb.PanelApiTest do
     end
   end
 
+  # Bot storage spec D2.3 (contract C1): the real sizes script on a temp tree.
+  describe "storage" do
+    setup %{dir: dir} do
+      ws = Path.join(dir, "workspace")
+      File.mkdir_p!(Path.join(ws, "Кейс ТСЖ/материалы"))
+      File.write!(Path.join(ws, "Кейс ТСЖ/материалы/скан.pdf"), :binary.copy("x", 300_000))
+      File.write!(Path.join(ws, "отчёт.docx"), :binary.copy("y", 50_000))
+      File.mkdir_p!(Path.join(ws, "sites/blog"))
+      File.write!(Path.join(ws, "sites/blog/index.html"), "<p>hi</p>")
+      File.write!(Path.join(ws, ".hidden"), "h")
+      File.mkdir_p!(Path.join(dir, "cache"))
+      File.write!(Path.join(dir, "cache/stage.bin"), :binary.copy("z", 200_000))
+      File.write!(Path.join(dir, "state.db"), :binary.copy("s", 40_000))
+      File.ln_s!("/etc", Path.join(ws, "link"))
+      %{ws: ws}
+    end
+
+    defp storage(path \\ nil, opts \\ []) do
+      q = if path, do: "?" <> URI.encode_query(%{"path" => path}), else: ""
+      api(build_conn(), "/app/api/storage" <> q, opts)
+    end
+
+    test "the workspace: kinds, entries by size, links and hidden names left out" do
+      c = storage()
+      assert c.status == 200
+      body = Jason.decode!(c.resp_body)
+      assert body["path"] == "" and body["partial"] == false and body["state"] == "ok"
+      assert Enum.map(body["entries"], & &1["name"]) == ["Кейс ТСЖ", "отчёт.docx", "sites"]
+      [kase, doc, _] = body["entries"]
+      assert kase["dir"] and not kase["sendable"] and kase["size_kb"] >= 290
+      assert doc == %{"name" => "отчёт.docx", "dir" => false, "size_kb" => doc["size_kb"], "sendable" => true}
+      kinds = body["kinds"]
+      assert kinds["files_kb"] >= 340 and kinds["temporary_kb"] >= 190 and kinds["history_kb"] >= 36
+      assert kinds["memory_kb"] == 0 and kinds["other_kb"] == 0
+      # No quota on this host: used is what was counted, no limit.
+      assert body["limit_kb"] == nil and body["used_kb"] == Enum.sum(Map.values(kinds))
+    end
+
+    test "one folder down; a bad, hidden or missing path" do
+      body = Jason.decode!(storage("Кейс ТСЖ").resp_body)
+      assert body["path"] == "Кейс ТСЖ"
+      assert [%{"name" => "материалы", "dir" => true}] = body["entries"]
+
+      for bad <- ["../cache", "a//b", ".hidden", "/etc", "_x"],
+          do: assert({bad, storage(bad).status} == {bad, 400})
+
+      assert storage("нет").status == 404
+      assert storage("link").status == 404
+      assert storage("отчёт.docx").status == 404
+    end
+
+    test "the state follows the row's warning, and is ok with no limit", %{inst: inst} do
+      Repo.update!(
+        Ecto.Changeset.change(inst,
+          disk_warned: "full",
+          disk_used_kb: 1_048_000,
+          disk_limit_kb: 1_310_720,
+          disk_files: 10,
+          disk_file_limit: 125_000
+        )
+      )
+
+      assert Jason.decode!(storage().resp_body)["state"] == "full"
+      Repo.update!(Ecto.Changeset.change(Repo.get!(Instance, inst.id), disk_limit_kb: 0))
+      assert Jason.decode!(storage().resp_body)["state"] == "ok"
+    end
+
+    # macOS refuses such names, ext4 does not: the parser is tested on its own.
+    test "a name that is not UTF-8 is left out (it could not go out as JSON)" do
+      out = "e d 40 0 " <> <<0xCF, 0xF0, 0xE8>> <> "\0e f 8 100 a.txt\0Z\0"
+      assert {:ok, %{entries: [%{name: "a.txt"}], complete: true}} = Druzhok.Panel.Storage.parse(out)
+    end
+
+    # druzhok-ctl exec runs it through systemd-run, which expands ${…} in its
+    # arguments: every size would read 0 on the host.
+    test "the sizes script has nothing systemd-run would expand" do
+      refute Druzhok.Panel.Storage.script() =~ "${"
+    end
+
+    test "a subfolder is whole once its entries are; kinds only at the workspace", %{inst: inst} do
+      Application.put_env(:druzhok, :panel_sizer, {__MODULE__, :cut_after_entries})
+      on_exit(fn -> Application.delete_env(:druzhok, :panel_sizer) end)
+      assert Jason.decode!(storage("Кейс ТСЖ").resp_body)["partial"] == false
+      root = Jason.decode!(storage().resp_body)
+      assert root["partial"] == true and root["kinds"]["other_kb"] == 0
+      assert Repo.get!(Instance, inst.id)
+    end
+
+    test "a cut run: the unterminated record is dropped, partial, no «other»" do
+      out = "e f 8 100 a.txt\0e d 40 0 папка\0k 48 .\0e f 9 9 обре"
+      assert {:ok, %{entries: [_, _], complete: false}} = Druzhok.Panel.Storage.parse(out)
+      assert {:ok, %{complete: true}} = Druzhok.Panel.Storage.parse(out <> "\0Z\0")
+      assert Druzhok.Panel.Storage.parse("X\0") == :not_found
+    end
+
+    test "delete: a file, then a folder with all in it; the answer is its folder", %{ws: ws} do
+      c = api(build_conn(), "/app/api/storage/delete", post: %{"path" => "Кейс ТСЖ/материалы/скан.pdf"})
+      assert c.status == 200
+      assert Jason.decode!(c.resp_body)["path"] == "Кейс ТСЖ/материалы"
+      refute File.exists?(Path.join(ws, "Кейс ТСЖ/материалы/скан.pdf"))
+
+      c = api(build_conn(), "/app/api/storage/delete", post: %{"path" => "Кейс ТСЖ"})
+      assert c.status == 200
+      refute File.exists?(Path.join(ws, "Кейс ТСЖ"))
+      assert Enum.map(Jason.decode!(c.resp_body)["entries"], & &1["name"]) == ["отчёт.docx", "sites"]
+    end
+
+    test "delete refuses the workspace, sites, links, a bad path and stale init data", %{ws: ws} do
+      del = fn path, opts -> api(build_conn(), "/app/api/storage/delete", [post: %{"path" => path}] ++ opts) end
+
+      assert {del.("", []).status, error_type(del.("", []))} == {403, "refused"}
+      assert del.("sites", []).status == 403
+      assert del.("sites/blog/index.html", []).status == 403
+      assert del.("link", []).status == 403
+      assert del.("../cache", []).status == 400
+      assert del.("нет", []).status == 404
+
+      old = F.build(123, @token, 456, auth_date: System.system_time(:second) - 11 * 60)
+      c = del.("отчёт.docx", init: old)
+      assert {c.status, error_type(c)} == {401, "init_stale"}
+
+      assert File.exists?(Path.join(ws, "sites/blog/index.html"))
+      assert File.exists?(Path.join(ws, "отчёт.docx"))
+      assert File.exists?("/etc/hosts")
+    end
+
+    test "send: a file to the owner through the bot; folders, links and big files refused", %{ws: ws} do
+      bypass = Bypass.open()
+      Application.put_env(:druzhok, :telegram_api_base, "http://localhost:#{bypass.port}")
+      on_exit(fn -> Application.delete_env(:druzhok, :telegram_api_base) end)
+      test = self()
+
+      Bypass.expect_once(bypass, "POST", "/bot#{@token}/sendDocument", fn conn ->
+        {:ok, raw, conn} = Plug.Conn.read_body(conn, length: 20_000_000)
+        send(test, {:sent, raw})
+        Plug.Conn.resp(conn, 200, ~s({"ok":true,"result":{}}))
+      end)
+
+      c = api(build_conn(), "/app/api/storage/send", post: %{"path" => "отчёт.docx"})
+      assert {c.status, Jason.decode!(c.resp_body)} == {200, %{"sent" => true}}
+      assert_receive {:sent, raw}
+      assert raw =~ ~s(name="chat_id"\r\n\r\n456)
+      assert raw =~ "отчёт.docx"
+
+      File.write!(Path.join(ws, "big.bin"), :binary.copy("b", 16 * 1024 * 1024 + 1))
+      send_ = fn path -> api(build_conn(), "/app/api/storage/send", post: %{"path" => path}) end
+      assert send_.("big.bin").status == 413
+      assert send_.("Кейс ТСЖ").status == 404
+      assert send_.("link").status == 404
+      assert send_.("").status == 404
+    end
+  end
+
+  @doc false
+  def cut_after_entries(_name, _rel), do: "e f 8 100 a.txt\0E\0k 4 ../cache\0"
+
   describe "groups" do
     alias Druzhok.GroupChats
 

@@ -592,6 +592,7 @@ defmodule Druzhok.Lifecycle.Bot do
       warn_unreadable_jobs(state, inst)
       Webhook.resume_if(inst.id, :sleeping)
       Relay.notify(inst.id)
+      storage_gc(state, inst)
       state
     else
       Webhook.resume_if(inst.id, :sleeping)
@@ -599,6 +600,43 @@ defmodule Druzhok.Lifecycle.Bot do
       state
     end
   end
+
+  # Bot storage spec D2.1: temporary files go once the bot has gone to sleep
+  # and its unit is down, from this controller, synchronously: no start, stop
+  # or delete of this bot is handled until it is over (≤ RuntimeMaxSec=30), so
+  # a wake right after a sleep waits for it. druzhok-ctl refuses while the unit
+  # or a sandbox runs. Every outcome is only logged.
+  defp storage_gc(state, inst) do
+    if state.unit in [:inactive, :failed], do: log_gc(inst, Host.storage_gc(inst.name))
+  rescue
+    e -> Logger.warning("[life] #{inst.name}: storage gc failed: #{Exception.message(e)}")
+  catch
+    :exit, reason ->
+      Logger.warning("[life] #{inst.name}: storage gc exit: #{inspect(reason) |> String.slice(0, 200)}")
+  end
+
+  defp log_gc(inst, {:ok, result}) do
+    case result["freed_bytes"] do
+      freed when is_integer(freed) and freed > 0 ->
+        Logger.info(
+          "[life] #{inst.name}: storage gc freed #{div(freed, 1024 * 1024)} MB #{inspect(result["by_place"])}"
+        )
+
+      _ ->
+        Logger.info("[life] #{inst.name}: storage gc freed nothing")
+    end
+  end
+
+  defp log_gc(_inst, :unknown), do: :ok
+
+  defp log_gc(inst, {:skipped, why}),
+    do: Logger.info("[life] #{inst.name}: storage gc skipped (#{why})")
+
+  defp log_gc(inst, {:error, reason}),
+    do:
+      Logger.warning(
+        "[life] #{inst.name}: storage gc failed: #{inspect(reason) |> String.slice(0, 200)}"
+      )
 
   # --- switch (queue mode) ----------------------------------------------------
 

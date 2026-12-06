@@ -1196,3 +1196,81 @@ label.secondary--small {
     stroke-dashoffset: 0;
   }
 }
+
+/* --- Файлы ---------------------------------------------------------------- */
+
+.storage {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.storage__bar {
+  display: flex;
+  height: 10px;
+  border-radius: 5px;
+  background: var(--surface-2);
+  overflow: hidden;
+}
+.storage__bar > div {
+  height: 100%;
+  min-width: 2px;
+}
+.storage__legend {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 0.9rem;
+}
+.storage__legend li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.storage__dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  flex: none;
+}
+.storage__kb {
+  margin-left: auto;
+  color: var(--hint);
+  font-variant-numeric: tabular-nums;
+}
+.storage__crumbs {
+  color: var(--hint);
+  overflow-wrap: anywhere;
+}
+.storage__crumbs .link {
+  display: inline;
+  padding: 0;
+}
+.storage__entry {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  text-align: left;
+}
+.storage__name {
+  overflow-wrap: anywhere;
+}
+.storage__more {
+  flex: none;
+  color: var(--hint);
+  padding: 6px;
+}
+.storage__actions {
+  display: flex;
+  gap: 8px;
+  padding: 10px 0 2px 52px;
+}
+.storage__delete {
+  background: var(--danger-soft);
+  color: var(--danger);
+}

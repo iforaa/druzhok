@@ -352,6 +352,25 @@ export interface PublishedSite {
   disabled: boolean
 }
 
+// GET /app/api/storage (bot storage spec, contract C1): sizes in KB.
+export interface StorageEntry {
+  name: string
+  dir: boolean
+  size_kb: number
+  sendable: boolean
+}
+
+export interface Storage {
+  used_kb: number
+  limit_kb: number | null
+  state: "ok" | "warn" | "full"
+  checked_at: string | null
+  kinds: { files_kb: number; temporary_kb: number; history_kb: number; memory_kb: number; other_kb: number }
+  path: string
+  entries: StorageEntry[]
+  partial: boolean
+}
+
 export type GroupStatus = "pending" | "approved" | "blocked"
 export type GroupAction = "approve" | "block" | "remove"
 
@@ -387,6 +406,9 @@ export const panelApi = {
   decideGroup: (chatId: number, action: GroupAction) =>
     panelPost<{ groups: GroupChat[]; bot: Bot }>(`groups/${chatId}`, { action }),
   setGroupPrivacy: (on: boolean) => panelPost<{ bot: Bot }>("group-privacy", { on }),
+  storage: (path: string) => panel<Storage>(path ? `storage?${new URLSearchParams({ path })}` : "storage"),
+  deleteEntry: (path: string) => panelPost<Storage>("storage/delete", { path }),
+  sendEntry: (path: string) => panelPost<{ sent: true }>("storage/send", { path }),
 }
 
 // Answers the screens share (the account shows on Бот and Счёт), kept
