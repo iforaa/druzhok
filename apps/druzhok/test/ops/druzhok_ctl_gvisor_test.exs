@@ -140,7 +140,10 @@ defmodule Druzhok.Ops.DruzhokCtlGvisorTest do
     }
     systemctl() {
       echo "systemctl $*" >> #{calls}
-      if [ "$1" = is-active ]; then [ -f "#{dir}/active-$3" ]; fi
+      if [ "$1" = is-active ]; then [ -f "#{dir}/active-$3" ]; return; fi
+      if [ "$1" = show ] && [ "$3" = ActiveState ]; then
+        if [ -f "#{dir}/active-$5" ]; then echo active; else echo inactive; fi
+      fi
     }
     ip() {
       local q="$*"
@@ -697,6 +700,22 @@ defmodule Druzhok.Ops.DruzhokCtlGvisorTest do
       assert {out, 1, log} = gctl(dir, ~w(exec kot /bin/true), wait: 1)
       assert out =~ "kot is busy"
       refute Enum.any?(log, &String.starts_with?(&1, "systemd-run"))
+    end
+
+    # storage-gc: a sandbox whose runsc died (the lock free, the unit down) still
+    # has a hermes: its temporary files are not touched.
+    test "storage-gc refuses a sandbox still running with the lock free", %{dir: dir} do
+      running_sandbox(dir)
+      File.rm!(Path.join(dir, "lock_busy"))
+      File.rm(Path.join(dir, "active-hermes@kot.service"))
+      assert {out, 4, log} = gctl(dir, ~w(storage-gc kot))
+      assert out =~ ~s("error": "running")
+      refute Enum.any?(log, &String.starts_with?(&1, "systemd-run"))
+
+      # Gone: past the guard (this tree has no storage gc).
+      File.rm!(Path.join(dir, "runsc_state"))
+      assert {out, 5, _} = gctl(dir, ~w(storage-gc kot))
+      assert out =~ "no_storage_gc"
     end
 
     # Its next start may be its first in a sandbox: the lock is taken, shared.

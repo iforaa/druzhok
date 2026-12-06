@@ -27,6 +27,9 @@ defmodule DruzhokWebWeb.PanelController do
       GET /app/api/groups
       POST /app/api/groups/:chat_id {"action": "approve" | "block" | "remove"} (init data under 10 min old)
       POST /app/api/group-privacy   {"on": true | false} reads every group message or only calls (init data under 10 min old)
+      GET /app/api/storage?path=<folder below workspace>   what takes the bot's space (C1)
+      POST /app/api/storage/delete  {"path"} a workspace entry (init data under 10 min old), then C1 of its folder
+      POST /app/api/storage/send    {"path"} a file ≤ 16 MB to the owner's chat through the bot
   """
 
   use DruzhokWebWeb, :controller
@@ -170,6 +173,67 @@ defmodule DruzhokWebWeb.PanelController do
       :ok = Druzhok.BotManager.delete(conn.assigns.instance.name)
       reply(conn, %{deleted: true})
     end
+  end
+
+  # --- Файлы (bot storage spec D2.3) ---------------------------------------
+
+  def storage(conn, params) do
+    with {:ok, segs} <- path(conn, params) do
+      storage_reply(conn, Panel.Storage.view(conn.assigns.instance, segs))
+    end
+  end
+
+  # Deletes for good, like «Удалить бота»: a panel opened in the last 10 minutes.
+  def storage_delete(conn, params) do
+    if System.system_time(:second) - conn.assigns.auth_date > @delete_max_age_s do
+      PanelAuth.error(conn, 401, "init_stale", "close the panel and open it again")
+    else
+      with {:ok, segs} <- path(conn, params) do
+        storage_reply(conn, Panel.Storage.delete(conn.assigns.instance, segs))
+      end
+    end
+  end
+
+  def storage_send(conn, params) do
+    with {:ok, segs} <- path(conn, params) do
+      case Panel.Storage.send(conn.assigns.instance, segs) do
+        :ok -> reply(conn, %{sent: true})
+        other -> storage_reply(conn, other)
+      end
+    end
+  end
+
+  defp path(conn, params) do
+    case Panel.Storage.segments(params["path"]) do
+      {:ok, segs} -> {:ok, segs}
+      :error -> PanelAuth.error(conn, 400, "bad_path", "no such path")
+    end
+  end
+
+  defp storage_reply(conn, {:ok, c1}), do: reply(conn, c1)
+  defp storage_reply(conn, :not_found), do: PanelAuth.error(conn, 404, "not_found", "nothing there")
+
+  defp storage_reply(conn, {:error, :refused_root}),
+    do: PanelAuth.error(conn, 403, "refused", "the files folder itself is not deleted")
+
+  defp storage_reply(conn, {:error, :refused_sites}),
+    do: PanelAuth.error(conn, 403, "refused", "site files are the bot's: ask the bot")
+
+  defp storage_reply(conn, {:error, :refused_link}),
+    do: PanelAuth.error(conn, 403, "refused", "a link is not deleted here")
+
+  defp storage_reply(conn, {:error, :too_large}),
+    do: PanelAuth.error(conn, 413, "too_large", "over 16 MB")
+
+  defp storage_reply(conn, {:error, :no_owner}),
+    do: PanelAuth.error(conn, 409, "no_owner", "the bot has no owner chat")
+
+  defp storage_reply(conn, {:error, :telegram}),
+    do: PanelAuth.error(conn, 502, "telegram_failed", "Telegram did not take the file")
+
+  defp storage_reply(conn, {:error, reason}) do
+    Logger.warning("[panel] #{conn.assigns.instance.name}: storage: #{inspect(reason) |> String.slice(0, 200)}")
+    PanelAuth.error(conn, 503, "unavailable", "try again later")
   end
 
   def groups(conn, _params),

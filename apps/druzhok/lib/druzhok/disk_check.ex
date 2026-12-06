@@ -45,11 +45,13 @@ defmodule Druzhok.DiskCheck do
   @report_every_s 3600
   @soon_every_ms 60 * 1000
 
-  @warn_size "Место для файлов почти занято: ~used из ~limit. Попросите бота удалить ненужные файлы."
-  @warn_files "Место для файлов почти занято: ~used из ~limit. Попросите бота удалить ненужные файлы."
+  @warn_size "Место для файлов почти занято: ~used из ~limit. " <>
+               "Удалите ненужное в «Кабинет → Файлы» или попросите бота."
+  @warn_files "Место для файлов почти занято: ~used из ~limit. " <>
+                "Удалите ненужное в «Кабинет → Файлы» или попросите бота."
   @full "Место для файлов закончилось: бот не сможет принимать и сохранять новые файлы. " <>
-          "Попросите бота удалить ненужное или напишите в поддержку."
-  @button "Открыть кабинет"
+          "Удалите ненужное в «Кабинет → Файлы», попросите бота или напишите в поддержку."
+  @button "Открыть Файлы"
 
   def start_link(opts \\ []), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
 
@@ -91,6 +93,30 @@ defmodule Druzhok.DiskCheck do
         soon = state.soon |> Map.reject(fn {_, at} -> now - at >= state.soon_every_ms end)
         {:noreply, %{state | soon: Map.put(soon, name, now)}}
     end
+  end
+
+  @doc """
+  `check_one/1` inside this process, so it never runs beside the timer's or
+  `check_soon`'s and a notice goes out once; not throttled (the panel's Файлы
+  page). `:not_running` where the disk check does not run.
+  """
+  def check_now(name) when is_binary(name) do
+    GenServer.call(__MODULE__, {:check_now, name}, 20_000)
+  catch
+    :exit, {:noproc, _} -> :not_running
+    :exit, reason -> {:error, {:exit, reason}}
+  end
+
+  @impl true
+  def handle_call({:check_now, name}, _from, state) do
+    result =
+      try do
+        check_one(name)
+      rescue
+        e -> {:error, {:raised, Exception.message(e)}}
+      end
+
+    {:reply, result, state}
   end
 
   @doc """
@@ -361,11 +387,12 @@ defmodule Druzhok.DiskCheck do
     :settled
   end
 
-  # A button to the cabinet, unless the owner's cabinet is off or there is no panel here.
+  # A button to the panel's Files page (bot storage spec D2.5), unless the
+  # owner's cabinet is off or there is no panel here.
   defp owner_opts(%Instance{cabinet_off: true}), do: %{}
 
   defp owner_opts(inst) do
-    case Druzhok.Panel.url(inst) do
+    case Druzhok.Panel.url(inst, page: "files") do
       url when is_binary(url) ->
         %{reply_markup: %{inline_keyboard: [[%{text: @button, web_app: %{url: url}}]]}}
 

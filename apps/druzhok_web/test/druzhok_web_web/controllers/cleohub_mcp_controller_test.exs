@@ -350,7 +350,7 @@ defmodule DruzhokWebWeb.CleohubMcpControllerTest do
                "limit_mb" => 1024,
                "free_mb" => 451,
                "state" => "ok",
-               "where_to_free" => "попроси меня удалить ненужное"
+               "where_to_free" => "попроси меня удалить ненужное или удали сам в «Кабинет → Файлы»"
              }
     end
 

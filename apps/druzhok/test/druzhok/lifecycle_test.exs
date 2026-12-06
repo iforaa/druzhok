@@ -79,6 +79,53 @@ defmodule Druzhok.LifecycleTest do
       assert reload(inst).active
     end
 
+    test "once asleep and down, its temporary files are collected", %{root: root} do
+      Logger.put_module_level(Druzhok.Lifecycle.Bot, :info)
+      on_exit(fn -> Logger.delete_module_level(Druzhok.Lifecycle.Bot) end)
+      HostStub.set_storage_gc({:ok, %{"ok" => true, "freed_bytes" => 157_286_400, "by_place" => %{}}})
+      inst = idle_bot(root)
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          poke(inst)
+          assert eventually(fn -> HostStub.calls(:storage_gc) == [inst.name] end)
+          Process.sleep(50)
+        end)
+
+      assert log =~ "storage gc freed 150 MB"
+      assert reload(inst).sleeping
+    end
+
+    test "a gc that is skipped, fails or times out is only logged", %{root: root} do
+      Logger.put_module_level(Druzhok.Lifecycle.Bot, :info)
+      on_exit(fn -> Logger.delete_module_level(Druzhok.Lifecycle.Bot) end)
+      for {answer, text} <- [
+            {{:skipped, :no_storage_gc}, "skipped (no_storage_gc)"},
+            {{:error, {1, "timeout"}}, "storage gc failed"}
+          ] do
+        HostStub.set_storage_gc(answer)
+        inst = idle_bot(root)
+
+        log =
+          ExUnit.CaptureLog.capture_log(fn ->
+            poke(inst)
+            assert eventually(fn -> inst.name in HostStub.calls(:storage_gc) end)
+            Process.sleep(50)
+          end)
+
+        assert log =~ text
+        assert reload(inst).sleeping
+        assert reload(inst).active
+      end
+    end
+
+    test "a stop is no sleep: no gc", %{root: root} do
+      inst = idle_bot(root, %{sleep_enabled: false})
+      assert :ok = BotManager.stop(inst.name, wait: true)
+      assert HostStub.calls(:stop) == [inst.name]
+      assert HostStub.calls(:storage_gc) == []
+    end
+
     test "a pending update wakes it; the start runs with what the row says", %{root: root} do
       inst = idle_bot(root, %{sleeping: true, unit: :inactive})
       :ok = Inbox.enqueue(inst.id, 1, ~s({"update_id":1,"message":{"chat":{"id":5}}}))

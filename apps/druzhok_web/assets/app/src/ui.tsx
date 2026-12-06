@@ -119,6 +119,20 @@ const paths: Record<string, ReactNode> = {
       <path d="M8 10.5V8a4 4 0 0 1 8 0v2.5" />
     </>
   ),
+  folder: <path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2.5h7a2 2 0 0 1 2 2v7.5a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z" />,
+  file: (
+    <>
+      <path d="M6.5 3.5h7l4.5 4.5v12.5h-11.5z" />
+      <path d="M13.5 3.5v4.5h4.5" />
+    </>
+  ),
+  more: (
+    <>
+      <circle cx="6" cy="12" r="1.2" />
+      <circle cx="12" cy="12" r="1.2" />
+      <circle cx="18" cy="12" r="1.2" />
+    </>
+  ),
 }
 
 export function Icon({ name, size = 22 }: { name: keyof typeof paths | string; size?: number }) {

@@ -86,6 +86,42 @@ defmodule Druzhok.Host.Systemd do
     e -> {:error, Exception.message(e)}
   end
 
+  # Bounded by the job's own RuntimeMaxSec=30 (druzhok-ctl), never killed here.
+  @impl true
+  def storage_gc(name) do
+    with :ok <- check_name(name) do
+      {out, code} = ctl(["storage-gc", name])
+      parse_storage_gc(out, code)
+    end
+  rescue
+    e -> {:error, Exception.message(e)}
+  end
+
+  @doc false
+  # The job's stdout and stderr come merged (`exec`'s 2>&1): its answer is
+  # the last line that is a JSON object (contract C3).
+  def parse_storage_gc(out, code) do
+    json =
+      out
+      |> String.split("\n", trim: true)
+      |> Enum.reverse()
+      |> Enum.find_value(fn line ->
+        case Jason.decode(String.trim(line)) do
+          {:ok, %{} = map} -> map
+          _ -> nil
+        end
+      end)
+
+    case {code, json} do
+      {0, %{"ok" => true} = result} -> {:ok, result}
+      {3, _} -> {:skipped, :gateway_running}
+      {4, _} -> {:skipped, :busy}
+      {5, _} -> {:skipped, :no_storage_gc}
+      {code, %{"error" => error}} -> {:error, {code, error}}
+      {code, _} -> {:error, {code, out |> String.trim() |> String.slice(-200, 200)}}
+    end
+  end
+
   @doc false
   # `-` is quotas off; else `used_kb|limit_kb|files|file_limit`.
   def parse_disk(out) do

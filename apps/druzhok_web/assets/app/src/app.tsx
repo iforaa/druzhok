@@ -24,6 +24,11 @@ const tabs: [Tab, string, string][] = [
   ["settings", "Настройки", "gear"],
 ]
 
+// ?page=files opens Бот's Файлы (the disk notices' «Открыть Файлы» button).
+function startScreen(): string | undefined {
+  return new URLSearchParams(window.location.search).get("page") === "files" ? "files" : undefined
+}
+
 // ?tab= opens a tab directly: the out-of-money notice sends tab=billing, the
 // support note tab=support, and
 // buttons made earlier may still say tab=more, tab=memory or tab=files, the
@@ -39,7 +44,9 @@ export default function App() {
   const [bot, setBot] = useState<Bot | null>(null)
   const [failure, setFailure] = useState<string | null>(null)
   // `n` remounts the tab, so going to a sub-screen from elsewhere starts it fresh.
-  const [nav, setNav] = useState<{ tab: Tab; screen?: string; n: number }>({ tab: startTab(), n: 0 })
+  const [nav, setNav] = useState<{ tab: Tab; screen?: string; n: number }>(() =>
+    startScreen() ? { tab: "home", screen: startScreen(), n: 0 } : { tab: startTab(), n: 0 },
+  )
   const [unread, setUnread] = useState(0)
   // ?music= opens «Песня» over the tabs until the owner leaves it.
   const [music, setMusic] = useState(musicToken())
@@ -87,7 +94,7 @@ export default function App() {
               <Music token={music} onClose={() => go("home")} />
             ) : (
               <>
-                {nav.tab === "home" && <Home bot={bot} go={go} />}
+                {nav.tab === "home" && <Home bot={bot} go={go} start={nav.screen} />}
                 {nav.tab === "billing" && <Billing start={nav.screen} />}
                 {nav.tab === "settings" && <Settings bot={bot} onBot={setBot} go={go} />}
                 {nav.tab === "support" && <Support onUnread={setUnread} />}

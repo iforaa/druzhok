@@ -289,15 +289,15 @@ defmodule Druzhok.DiskCheckTest do
       end)
     end
 
-    test "owner notices carry «Открыть кабинет» to the panel", %{inst: inst, agent: agent} do
+    test "owner notices carry «Открыть Файлы» to the panel's Files page", %{inst: inst, agent: agent} do
       check(inst, 85)
       check(inst, 99)
 
       for {"123:bot", markup} <- Agent.get(agent, & &1.markup) do
-        assert %{"inline_keyboard" => [[%{"text" => "Открыть кабинет", "web_app" => %{"url" => url}}]]} =
+        assert %{"inline_keyboard" => [[%{"text" => "Открыть Файлы", "web_app" => %{"url" => url}}]]} =
                  markup
 
-        assert url == "https://panel.test/app/?bot=123"
+        assert url == "https://panel.test/app/?bot=123&page=files"
       end
 
       assert length(to_owner(agent)) == 2

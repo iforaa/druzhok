@@ -175,6 +175,25 @@ defmodule Druzhok.DiskLimitTest do
     assert {:error, {:unreadable, _}} = Druzhok.Host.Systemd.parse_disk("1|2|3")
   end
 
+  # Contract C3, as druzhok-ctl storage-gc passes it on (the job's stderr merged).
+  test "Host.Systemd reads storage gc's answer by exit code" do
+    alias Druzhok.Host.Systemd, as: S
+    ok = ~s({"ok": true, "freed_bytes": 157286400, "by_place": {"staging": 157286400, "retained": 0, "scratch": 0}})
+
+    assert {:ok, %{"freed_bytes" => 157_286_400}} = S.parse_storage_gc("some warning\n" <> ok <> "\n", 0)
+    assert S.parse_storage_gc(~s({"ok": false, "error": "gateway_running"}\n), 3) == {:skipped, :gateway_running}
+    assert S.parse_storage_gc(~s({"ok": false, "error": "busy"}\n), 4) == {:skipped, :busy}
+    assert S.parse_storage_gc(~s({"ok": false, "error": "no_storage_gc"}\n), 5) == {:skipped, :no_storage_gc}
+
+    assert S.parse_storage_gc(~s({"ok": false, "error": "OSError"}\n), 1) ==
+             {:error, {1, "OSError"}}
+
+    # RuntimeMaxSec hit, or a druzhok-ctl refusal: no JSON.
+    assert {:error, {1, "druzhok-ctl: no such bot: x"}} = S.parse_storage_gc("druzhok-ctl: no such bot: x\n", 1)
+    assert {:error, {0, _}} = S.parse_storage_gc("not json", 0)
+    assert Druzhok.Host.Process.storage_gc("x") == :unknown
+  end
+
   describe "readings" do
     test "pct is the higher of size and files; a limit of 0 does not divide" do
       assert DiskLimit.pct(%{used_kb: 512, limit_kb: 1024, files: 90, file_limit: 100}) == 90.0

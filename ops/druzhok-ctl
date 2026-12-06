@@ -39,6 +39,13 @@
 #   db-copy <name> <src> <dest>              a consistent copy of the bot's SQLite file <src>
 #                                            at <dest> (in a root-owned dir), made as the bot:
 #                                            in its sandbox when one runs (backups, update-hermes)
+#   storage-gc <name>                        hermes's `storage gc` (temporary files) as the bot,
+#                                            only while it is down: the host-access lock taken
+#                                            exclusively without waiting (held, the unit not
+#                                            inactive/failed, or a sandbox up: exit 4), the tree
+#                                            hermes_tree names (a gvisor bot's pointer, else
+#                                            /opt/hermes; no `storage gc` in it: exit 5),
+#                                            RuntimeMaxSec=30; prints its JSON
 # A bot whose env file has BOT_NET_ADDR runs in its own network namespace
 # (/run/netns/<name>, veth vb<id> to the host, gVisor phase 1): hermes@<name>
 # joins it through the drop-in netns.conf, `exec` joins it too. Without it the
@@ -69,6 +76,8 @@ export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 TENANTS=/data/tenants
 ENVDIR=/etc/druzhok
 HERMES_BIN_DIR=/opt/hermes/.venv/bin
+# A file of a hermes tree that has `hermes storage gc` (bot storage spec H.2).
+STORAGE_GC_MARKER=hermes_cli/storage_gc.py
 NFT_FAMILY=inet
 NFT_TABLE=druzhok
 NFT_SET=bot_uids
@@ -796,7 +805,8 @@ netns_addr() {
 # The host-access lock: $SANDBOX_DIR/<name>.lock, held exclusively by runsc
 # for its sandbox's whole life (sandbox-run takes it before runsc starts, and
 # runsc inherits it), and shared by every host operation on the bot's files for
-# the operation's (they never wait for each other; a sandbox waits for all of
+# the operation's (they never wait for each other, but storage-gc holds it
+# exclusively for its job, ≤ 30 s, and they wait for that; a sandbox waits for all of
 # them). Sets HOST_MODE: native when this process holds it on fd 8 (no sandbox
 # runs, and none can start until it ends: do the work as before), sandbox when
 # one runs (go through `runsc exec`). Fails after HOST_LOCK_WAIT seconds of
@@ -1162,6 +1172,41 @@ nft_reload() {
   fi
 }
 
+# storage-gc: hermes's `storage gc` (bot storage spec D2.1), run below as
+# `exec` runs a job (the same sandbox) once it is known to be safe. Temporary
+# files go only while hermes is not running (its leases live in its own
+# process): the host-access lock taken exclusively, never waiting (a sandbox
+# or a start of one holds it), the unit inactive or failed (a native unit
+# holds no lock), and no sandbox left by a runsc that died. The lock stays on
+# fd 9 of this process, which becomes the `systemd-run --wait` client: while
+# that client lives a sandboxed start waits (sandbox-run, SANDBOX_LOCK_WAIT).
+# It does not keep out a native start, nor outlive a killed client; what keeps
+# those out is druzhok's order (the bot's lifecycle controller runs the job and
+# waits for it before anything else) and hermes's own gateway-lock check when
+# the gc starts. RuntimeMaxSec bounds the job.
+if [ "$cmd" = storage-gc ]; then
+  [ $# -eq 0 ] || die "usage: druzhok-ctl storage-gc <name>"
+  user_exists || die "no such bot: $name"
+  install -d -m 0700 -o root -g root "$SANDBOX_DIR"
+  exec 9>>"$SANDBOX_DIR/$name.lock"
+  if ! flock -x -n 9; then echo '{"ok": false, "error": "busy"}'; exit 4; fi
+  # Down means inactive or failed: activating (a start, an auto-restart) and
+  # deactivating have a hermes. A sandbox whose runsc died is never touched.
+  state=$(systemctl show -p ActiveState --value "$unit" 2>/dev/null || true)
+  case "$state" in
+    inactive|failed) ;;
+    *) echo '{"ok": false, "error": "running"}'; exit 4 ;;
+  esac
+  if [ "$(sandbox_state)" = running ]; then echo '{"ok": false, "error": "running"}'; exit 4; fi
+  tree=$(hermes_tree) || { echo '{"ok": false, "error": "bad_tree"}'; exit 1; }
+  # A tree from before `storage gc` (hermes's release adds the file): skip.
+  if [ ! -f "$tree/$STORAGE_GC_MARKER" ]; then echo '{"ok": false, "error": "no_storage_gc"}'; exit 5; fi
+  set -- "$tree/.venv/bin/hermes" storage gc
+  GC_PROPS=(-p RuntimeMaxSec=30)
+  HOST_MODE=native
+  cmd=exec
+fi
+
 case "$cmd" in
   create)
     if ! user_exists; then
@@ -1248,7 +1293,10 @@ case "$cmd" in
     [ $# -ge 1 ] || die "exec needs a command"
     # Inside the bot's sandbox while one runs, else as below with the
     # host-access lock held (fd 8, inherited by systemd-run) so none starts.
-    host_access || die "$name is busy: its sandbox neither runs nor is gone after ${HOST_LOCK_WAIT} s"
+    # storage-gc holds it already, exclusively (fd 9), and never in a sandbox.
+    if [ -z "${GC_PROPS+x}" ]; then
+      host_access || die "$name is busy: its sandbox neither runs nor is gone after ${HOST_LOCK_WAIT} s"
+    fi
     if [ "$HOST_MODE" = sandbox ]; then
       rc=0; sandbox_exec "$@" || rc=$?
       exit "$rc"
@@ -1319,6 +1367,7 @@ case "$cmd" in
       ${host_view[@]+"${host_view[@]}"} \
       ${EXEC_ROOT_ARGS[@]+"${EXEC_ROOT_ARGS[@]}"} \
       ${netns_args[@]+"${netns_args[@]}"} \
+      ${GC_PROPS[@]+"${GC_PROPS[@]}"} \
       -- "$@" 2>&1
     ;;
   destroy)

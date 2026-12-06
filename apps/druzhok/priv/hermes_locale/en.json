@@ -155,5 +155,5 @@
   "platform.telegram.prompt.expired_toast": "⚠️ This question has expired. Write again.",
   "platform.telegram.prompt.expired_body": "⚠️ This question has expired. Write again.",
   "platform.telegram.media.download_failed": "⚠️ I couldn't download the {kind}{name}. Send it again.",
-  "gateway.storage_file_refused": "⚠️ Not enough space for this file: {free_mb} MB free of {limit_mb} MB. Delete what you don't need: ask the bot or open «Cabinet»."
+  "gateway.storage_file_refused": "⚠️ Not enough space for this file: {free_mb} MB free of {limit_mb} MB. Delete what you don't need in «Cabinet → Files» or ask the bot."
 }

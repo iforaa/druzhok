@@ -96,6 +96,16 @@ defmodule Druzhok.Host do
   """
   @callback disk(name) :: {:ok, disk} | :off | :unknown | {:error, term()}
 
+  @doc """
+  Hermes's `storage gc` for a bot that is down (`druzhok-ctl storage-gc`, bot
+  storage spec D2.1): `{:ok, result}` with its JSON (contract C3), `{:skipped,
+  why}` (`:busy` a sandbox or start holds the lock / the unit is up,
+  `:gateway_running`, `:no_storage_gc` an older hermes), `:unknown` without
+  this backend, or `{:error, reason}`.
+  """
+  @callback storage_gc(name) ::
+              {:ok, map()} | {:skipped, atom()} | :unknown | {:error, term()}
+
   @name_re ~r/^[a-z0-9][a-z0-9_-]{0,30}$/
 
   def impl, do: Application.get_env(:druzhok, :host, Druzhok.Host.Process)
@@ -118,6 +128,7 @@ defmodule Druzhok.Host do
   def quota(name, disk_mb, files), do: impl().quota(name, disk_mb, files)
   def disk_all, do: impl().disk_all()
   def disk(name), do: impl().disk(name)
+  def storage_gc(name), do: impl().storage_gc(name)
   def quotas, do: impl().quotas()
   def net_isolation?, do: impl().net_isolation?()
   def sandbox_check(date), do: impl().sandbox_check(date)

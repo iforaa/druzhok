@@ -129,6 +129,9 @@ defmodule DruzhokWebWeb.Router do
       get "/groups", PanelController, :groups
       post "/groups/:chat_id", PanelController, :group
       post "/group-privacy", PanelController, :group_privacy
+      get "/storage", PanelController, :storage
+      post "/storage/delete", PanelController, :storage_delete
+      post "/storage/send", PanelController, :storage_send
     end
   end
 

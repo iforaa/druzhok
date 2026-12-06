@@ -6,6 +6,7 @@ import { Icon, Row, useLoad } from "./ui"
 import { planLine } from "./billing"
 import { MemoryList, MemoryView, type MemoryScreen } from "./memory"
 import Invites from "./invites"
+import FilesPage from "./files"
 import type { Go } from "./nav"
 
 // Бот: who the bot is and whether it is up, what is left of its plan in one
@@ -69,12 +70,12 @@ function steps(bot: Bot, files: Files | null, me: Me | null, go: Go): Step[] {
   return list
 }
 
-type Screen = { kind: "main" } | { kind: "invites" } | MemoryScreen
+type Screen = { kind: "main" } | { kind: "invites" } | { kind: "storage" } | MemoryScreen
 
-export default function Home({ bot, go }: { bot: Bot; go: Go }) {
+export default function Home({ bot, go, start }: { bot: Bot; go: Go; start?: string }) {
   const files = useLoad(() => cached("files", panelApi.files))
   const me = useLoad(() => cached("me", api.me))
-  const [screen, setScreen] = useState<Screen>({ kind: "main" })
+  const [screen, setScreen] = useState<Screen>(start === "files" ? { kind: "storage" } : { kind: "main" })
 
   // Coming back from a detail returns to the same place in the list, so the
   // next row is one tap away. Before paint, so the page does not jump.
@@ -91,6 +92,8 @@ export default function Home({ bot, go }: { bot: Bot; go: Go }) {
   const editorBack = useRef<(() => void) | null>(null)
 
   useEffect(() => {
+    // Файлы runs its own back button: up a folder, then out.
+    if (screen.kind === "storage") return
     return backButton(
       screen.kind === "main"
         ? null
@@ -102,6 +105,7 @@ export default function Home({ bot, go }: { bot: Bot; go: Go }) {
   }, [screen])
 
   if (screen.kind === "invites") return <Invites />
+  if (screen.kind === "storage") return <FilesPage onClose={() => setScreen({ kind: "main" })} />
   if (screen.kind !== "main")
     return (
       <MemoryView
@@ -145,7 +149,13 @@ export default function Home({ bot, go }: { bot: Bot; go: Go }) {
         ) : (
           <div className="skeleton__line" aria-busy="true" />
         )}
-        {bot.disk ? <Row icon="disk" tone="grey" title="Место для файлов" sub={bot.disk} /> : null}
+        <Row
+          icon="disk"
+          tone="grey"
+          title="Место для файлов"
+          sub={bot.disk ?? "Что занимает место и что можно удалить"}
+          onClick={() => open({ kind: "storage" })}
+        />
       </div>
 
       <button className="invite-card" onClick={() => open({ kind: "invites" })}>

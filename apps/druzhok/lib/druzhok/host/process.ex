@@ -138,6 +138,10 @@ defmodule Druzhok.Host.Process do
   @impl Druzhok.Host
   def disk(_name), do: :unknown
 
+  # Dev bots keep their temporary files.
+  @impl Druzhok.Host
+  def storage_gc(_name), do: :unknown
+
   @impl Druzhok.Host
   def quotas, do: :unknown
 
