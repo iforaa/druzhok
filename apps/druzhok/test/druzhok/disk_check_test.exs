@@ -6,8 +6,11 @@ defmodule Druzhok.DiskCheckTest do
   import Ecto.Query, only: [from: 2]
   alias Druzhok.{DiskCheck, HostStub, Instance, Repo, Settings}
 
-  @keys ~w(bot_disk_mb bot_disk_files disk_quota_seen disk_quota manager_bot_token operator_telegram_id)
+  @keys ~w(bot_disk_mb bot_disk_files bot_disk_reserve_mb disk_quota_seen disk_quota manager_bot_token operator_telegram_id)
   @gb 1024 * 1024
+  # The kernel's limits with the default 256 MB reserve (DiskLimit.enforced/1).
+  @enf_kb @gb + 256 * 1024
+  @enf_files 125_000
 
   setup do
     clear = fn -> Repo.delete_all(from(s in Settings, where: s.key in ^@keys)) end
@@ -20,7 +23,7 @@ defmodule Druzhok.DiskCheckTest do
     on_exit(fn -> Application.delete_env(:druzhok, :telegram_api_base) end)
 
     # `fail`: token => status to answer with; everything else is 200.
-    {:ok, agent} = Agent.start(fn -> %{sent: [], fail: %{}} end)
+    {:ok, agent} = Agent.start(fn -> %{sent: [], fail: %{}, markup: []} end)
     on_exit(fn -> if Process.alive?(agent), do: Agent.stop(agent) end)
 
     Bypass.stub(tg, "POST", "/:bot/:method", fn conn ->
@@ -30,7 +33,8 @@ defmodule Druzhok.DiskCheckTest do
 
       case Agent.get(agent, & &1.fail[token]) do
         nil ->
-          Agent.update(agent, &%{&1 | sent: [{token, body["chat_id"], body["text"]} | &1.sent]})
+          Agent.update(agent, &%{&1 | sent: [{token, body["chat_id"], body["text"]} | &1.sent],
+            markup: [{token, body["reply_markup"]} | &1.markup]})
           Plug.Conn.resp(conn, 200, ~s({"ok":true,"result":{}}))
 
         status ->
@@ -52,16 +56,17 @@ defmodule Druzhok.DiskCheckTest do
   defp heal(agent, token), do: Agent.update(agent, &%{&1 | fail: Map.delete(&1.fail, token)})
   defp reload(inst), do: Repo.get(Instance, inst.id)
 
-  # One check where the bot uses `pct` percent of a 1 GB limit and few files.
+  # One check where the bot uses `pct` percent of its shown 1 GB limit and few
+  # files, the kernel holding the enforced limits (shown + the 256 MB reserve).
   defp check(inst, pct, state \\ %{reported: %{}}) do
     HostStub.set_disk_all(
       {:ok,
        %{
          inst.name => %{
            used_kb: div(@gb * pct, 100),
-           limit_kb: @gb,
+           limit_kb: @enf_kb,
            files: 10,
-           file_limit: 100_000
+           file_limit: @enf_files
          }
        }}
     )
@@ -95,9 +100,10 @@ defmodule Druzhok.DiskCheckTest do
     check(inst, 50)
     row = reload(inst)
     assert row.disk_used_kb == div(@gb, 2)
-    assert row.disk_limit_kb == @gb
+    # Raw kernel figures; the reserve comes off only in what is shown.
+    assert row.disk_limit_kb == @enf_kb
     assert row.disk_files == 10
-    assert row.disk_file_limit == 100_000
+    assert row.disk_file_limit == @enf_files
     assert %DateTime{} = row.disk_checked_at
     assert row.disk_warned == nil
     assert Settings.get("disk_quota_seen") == "1"
@@ -108,19 +114,21 @@ defmodule Druzhok.DiskCheckTest do
     check(inst, 85)
     check(inst, 90)
     assert [text] = to_owner(agent)
-    assert text =~ "Память бота почти заполнена: 870 МБ из 1 ГБ"
+    assert text =~ "Место для файлов почти занято: 870 МБ из 1 ГБ"
+    refute text =~ "Память"
     assert reload(inst).disk_warned == "80"
     assert to_operator(agent) == []
   end
 
   test "80% by file count says files", %{inst: inst, agent: agent} do
     HostStub.set_disk_all(
-      {:ok, %{inst.name => %{used_kb: 10, limit_kb: @gb, files: 85_000, file_limit: 100_000}}}
+      {:ok,
+       %{inst.name => %{used_kb: 10, limit_kb: @enf_kb, files: 85_000, file_limit: @enf_files}}}
     )
 
     DiskCheck.run()
     assert [text] = to_owner(agent)
-    assert text =~ "место под файлы: 85 000 из 100 000"
+    assert text =~ "Место для файлов почти занято: 85\u00A0000 файлов из 100\u00A0000"
   end
 
   test "straight past 98%: one full message, no 80%, and the operator told once", %{
@@ -130,9 +138,12 @@ defmodule Druzhok.DiskCheckTest do
     check(inst, 99)
     check(inst, 99)
     assert [text] = to_owner(agent)
-    assert text =~ "Память бота заполнена"
+    assert text =~ "Место для файлов закончилось: бот не сможет принимать и сохранять новые файлы"
+    refute text =~ "Память"
     assert [alert] = to_operator(agent)
     assert alert =~ inst.name
+    assert alert =~ "1014 МБ из 1 ГБ"
+    assert alert =~ "резерв: 256 МБ из 256 свободно"
     assert alert =~ "sudo ops/druzhok set #{inst.name} disk_mb=2048"
     row = reload(inst)
     assert row.disk_warned == "full"
@@ -265,6 +276,162 @@ defmodule Druzhok.DiskCheckTest do
     alert = DiskCheck.operator_alert(%Instance{name: "kot"}, r)
     refute alert =~ "set kot disk_mb"
     assert alert =~ "disk-apply"
+  end
+
+  describe "the cabinet button" do
+    setup do
+      prev = Application.get_env(:druzhok, :public_host)
+      Application.put_env(:druzhok, :public_host, "panel.test")
+
+      on_exit(fn ->
+        if prev, do: Application.put_env(:druzhok, :public_host, prev),
+          else: Application.delete_env(:druzhok, :public_host)
+      end)
+    end
+
+    test "owner notices carry «Открыть кабинет» to the panel", %{inst: inst, agent: agent} do
+      check(inst, 85)
+      check(inst, 99)
+
+      for {"123:bot", markup} <- Agent.get(agent, & &1.markup) do
+        assert %{"inline_keyboard" => [[%{"text" => "Открыть кабинет", "web_app" => %{"url" => url}}]]} =
+                 markup
+
+        assert url == "https://panel.test/app/?bot=123"
+      end
+
+      assert length(to_owner(agent)) == 2
+    end
+
+    test "no button when the owner turned the cabinet off", %{inst: inst, agent: agent} do
+      inst = inst |> Ecto.Changeset.change(cabinet_off: true) |> Repo.update!()
+      check(inst, 85)
+      assert [_] = to_owner(agent)
+      assert for({"123:bot", m} <- Agent.get(agent, & &1.markup), do: m) == [nil]
+    end
+  end
+
+  describe "the reserve" do
+    test "past the shown limit: full, and the alert says how much reserve is left", %{
+      inst: inst,
+      agent: agent
+    } do
+      HostStub.set_disk_all(
+        {:ok,
+         %{
+           inst.name => %{
+             used_kb: @gb + 100 * 1024,
+             limit_kb: @enf_kb,
+             files: 10,
+             file_limit: @enf_files
+           }
+         }}
+      )
+
+      DiskCheck.run()
+      assert reload(inst).disk_warned == "full"
+      assert [alert] = to_operator(agent)
+      assert alert =~ "резерв: 156 МБ из 256 свободно"
+    end
+
+    test "a kernel limit that is not the enforced one: shown as the kernel has it, and reported",
+         %{inst: inst, agent: agent} do
+      # Before disk-apply after the deploy: the kernel still has the old 1 GB.
+      HostStub.set_disk_all(
+        {:ok,
+         %{inst.name => %{used_kb: div(@gb, 2), limit_kb: @gb, files: 10, file_limit: 100_000}}}
+      )
+
+      now = DateTime.utc_now()
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          state = DiskCheck.run(%{reported: %{}}, now)
+          DiskCheck.run(state, DateTime.add(now, 600))
+        end)
+
+      assert log =~ "не совпадает с настройками"
+      assert [text] = to_operator(agent)
+      assert text =~ inst.name and text =~ "disk-apply"
+      assert to_owner(agent) == []
+      assert Druzhok.DiskLimit.usage_line(reload(inst)) == "512 МБ из 1 ГБ"
+    end
+
+    test "full on a kernel without the reserve: the alert says there is none", %{
+      inst: inst,
+      agent: agent
+    } do
+      HostStub.set_disk_all(
+        {:ok, %{inst.name => %{used_kb: @gb, limit_kb: @gb, files: 10, file_limit: 100_000}}}
+      )
+
+      ExUnit.CaptureLog.capture_log(fn -> DiskCheck.run() end)
+      assert Enum.any?(to_operator(agent), &(&1 =~ "резерва нет"))
+    end
+
+    test "reserve 0: the kernel limit is the shown one", %{inst: inst, agent: agent} do
+      Settings.set("bot_disk_reserve_mb", "0")
+
+      HostStub.set_disk_all(
+        {:ok,
+         %{
+           inst.name => %{
+             used_kb: div(@gb * 85, 100),
+             limit_kb: @gb,
+             files: 10,
+             file_limit: 100_000
+           }
+         }}
+      )
+
+      DiskCheck.run()
+      assert [text] = to_owner(agent)
+      assert text =~ "870 МБ из 1 ГБ"
+      assert to_operator(agent) == []
+    end
+  end
+
+  describe "live checks" do
+    defp full_reading,
+      do: {:ok, %{used_kb: @gb, limit_kb: @enf_kb, files: 3, file_limit: @enf_files}}
+
+    test "live/1 writes the reading and sends nothing", %{inst: inst, agent: agent} do
+      HostStub.set_disk(inst.name, full_reading())
+      assert {:ok, %{used_kb: @gb}} = DiskCheck.live(inst)
+      row = reload(inst)
+      assert row.disk_used_kb == @gb
+      assert %DateTime{} = row.disk_checked_at
+      assert row.disk_warned == nil
+      assert sent(agent) == []
+    end
+
+    test "live/1 writes nothing when the host cannot read", %{inst: inst} do
+      for answer <- [:off, :unknown, {:error, :boom}] do
+        HostStub.set_disk(inst.name, answer)
+        assert DiskCheck.live(inst) == answer
+      end
+
+      assert reload(inst).disk_checked_at == nil
+    end
+
+    test "check_one tells the owner as the timer would", %{inst: inst, agent: agent} do
+      HostStub.set_disk(inst.name, full_reading())
+      assert {:ok, _} = DiskCheck.check_one(inst.name)
+      assert [text] = to_owner(agent)
+      assert text =~ "Место для файлов закончилось"
+      assert reload(inst).disk_warned == "full"
+      assert DiskCheck.check_one("no-such-bot") == :no_bot
+    end
+
+    test "check_soon checks a bot at most once a minute", %{inst: inst} do
+      HostStub.set_disk(inst.name, full_reading())
+      pid = start_supervised!({DiskCheck, first_ms: 3_600_000})
+      DiskCheck.check_soon(inst.name)
+      DiskCheck.check_soon(inst.name)
+      DiskCheck.check_soon(inst.name)
+      :sys.get_state(pid)
+      assert HostStub.calls(:disk) == [inst.name]
+    end
   end
 
   describe "self-reports" do

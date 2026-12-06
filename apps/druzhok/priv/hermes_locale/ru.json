@@ -171,5 +171,6 @@
 
   "platform.telegram.prompt.expired_toast": "⚠️ Этот вопрос устарел. Напишите ещё раз.",
   "platform.telegram.prompt.expired_body": "⚠️ Этот вопрос устарел. Напишите ещё раз.",
-  "platform.telegram.media.download_failed": "⚠️ Не получилось загрузить {kind}{name}. Пришлите ещё раз."
+  "platform.telegram.media.download_failed": "⚠️ Не получилось загрузить {kind}{name}. Пришлите ещё раз.",
+  "gateway.storage_file_refused": "⚠️ Не хватает места для файла: свободно {free_mb} МБ из {limit_mb} МБ. Удалите ненужное: попросите бота или откройте «Кабинет»."
 }

@@ -36,6 +36,8 @@ defmodule Druzhok.Application do
           Druzhok.Music.Recordings,
           # At most 2 recording conversions at a time (Druzhok.Music.Convert).
           Druzhok.Music.Convert.Slots,
+          # Space held for a bot's incoming files (POST /hooks/storage/reserve).
+          Druzhok.StorageReservations,
           # Warm ruoc's model catalogue: a bot start reads it from the cache
           # without waiting (Runtime.Hermes sync_image_input_mode).
           {Task, &Druzhok.Ruoc.models/0}

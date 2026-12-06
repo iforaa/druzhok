@@ -136,6 +136,9 @@ defmodule Druzhok.Host.Process do
   def disk_all, do: :unknown
 
   @impl Druzhok.Host
+  def disk(_name), do: :unknown
+
+  @impl Druzhok.Host
   def quotas, do: :unknown
 
   # Bots are plain processes of the developer's user, on loopback.

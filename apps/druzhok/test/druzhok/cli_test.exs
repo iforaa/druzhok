@@ -161,7 +161,7 @@ defmodule Druzhok.CLITest do
   describe "disk limits" do
     setup do
       Druzhok.HostStub.use()
-      clear = fn -> Repo.delete_all(from(s in Druzhok.Settings, where: s.key in ["bot_disk_mb", "bot_disk_files"])) end
+      clear = fn -> Repo.delete_all(from(s in Druzhok.Settings, where: s.key in ["bot_disk_mb", "bot_disk_files", "bot_disk_reserve_mb"])) end
       clear.()
       on_exit(clear)
       %{name: "disk#{System.unique_integer([:positive])}"}
@@ -175,7 +175,8 @@ defmodule Druzhok.CLITest do
       assert Repo.get(Instance, inst.id).disk_mb == 2048
       assert {0, _} = run_cli(["set", name, "disk_mb="])
       assert Repo.get(Instance, inst.id).disk_mb == nil
-      assert Druzhok.HostStub.quota_calls() == [{name, 2048, 200_000}, {name, 1024, 100_000}]
+      # The kernel gets the enforced limits: shown + the 256 MB reserve.
+      assert Druzhok.HostStub.quota_calls() == [{name, 2304, 225_000}, {name, 1280, 125_000}]
       assert Druzhok.HostStub.calls(:start) == []
       assert {1, _} = run_cli(["set", name, "disk_mb=0"])
     end
@@ -208,9 +209,9 @@ defmodule Druzhok.CLITest do
       Druzhok.HostStub.set_quotas(:on)
       assert {0, out} = run_cli(["disk-apply"])
       assert out =~ "#{name} "
-      assert out =~ "512 MB, 50000 files: set"
+      assert out =~ "512 MB, 50000 files (enforced 768 MB, 75000 files): set"
       quotas = Druzhok.HostStub.quota_calls()
-      assert {name, 512, 50_000} in quotas
+      assert {name, 768, 75_000} in quotas
       refute Enum.any?(quotas, &(elem(&1, 0) == name <> "x"))
       assert Druzhok.HostStub.calls(:start) == []
 

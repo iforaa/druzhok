@@ -422,8 +422,19 @@ Settings `bot_disk_mb` (1024; the exact word `off` means no limit, a typo is 102
 start (a failure is logged, never fails the start); `sudo ops/druzhok disk-apply` sets it for every bot without a start (a never-started bot has
 no user yet: "set at first start"). A settings change reaches the host only through `disk-apply` or each bot's next start: turning limits
 off is `sudo ops/druzhok settings set bot_disk_mb=off` **and then** `sudo ops/druzhok disk-apply`. `Druzhok.DiskCheck`
-(druzhok.service only, every 10 min) writes the readings to the row and tells the owner at 80% and when full (bot's token, no wake) and the
-operator when full (superbot token); the cabinet, `ops/druzhok list/show` and `/internal/status` read the row. Never `quotaon`/`quotaoff` `/data` by hand.
+(druzhok.service only, every 10 min) writes the readings to the row and tells the owner at 80% and when full (bot's token, no wake, a «Открыть
+кабинет» button) and the operator when full (superbot token, with how much reserve is left); the cabinet («Место для файлов»), `ops/druzhok list/show`
+and `/internal/status` read the row. Never `quotaon`/`quotaoff` `/data` by hand.
+Reserve (bot storage spec `~/Documents/cleo/bot-storage/spec.md`, D1): the kernel enforces Settings `bot_disk_reserve_mb` (256; `0` = none) more than
+the shown limit, files scaled the same way (`DiskLimit.enforced/1`: 1024 MB → 1280 MB, 100000 → 125000), so chat history stays writable a while after
+files fill the shown limit; owners never see it. Rows keep the kernel's raw reading; every percentage, state and text uses `DiskLimit.shown/2`
+(kernel − reserve when the kernel holds the enforced limits, else the smaller of the kernel's and the shown limit, and the check reports "не совпадает с настройками" hourly until
+`disk-apply`). A deploy that changes the reserve runs `sudo ops/druzhok disk-apply` right after the restart. `DiskCheck.live/1` takes a live reading
+(`Host.disk/1`, `druzhok-ctl disk <name>`, which only reads) and writes the row: `/hooks/turn-complete` checks the bot from it (`DiskCheck.check_soon/1`, once a minute per bot at most),
+`cleohub_storage` (bot tool: used/limit/free MB, state) and the incoming-file guard use it. Guard: hermes asks `POST /hooks/storage/reserve
+{"bytes"}` (2 × the file) before it downloads an incoming file and `POST /hooks/storage/release {"id"}` after; `Druzhok.StorageReservations` (one
+GenServer, in memory) grants while used + this bot's unreleased reservations (5 min expiry) + bytes ≤ the shown limit, refuses past it (hermes
+tells the user `gateway.storage_file_refused`), always grants with no limit, 503 when the live reading failed (hermes allows). Tenant key, no wake, not in `Inflight`.
 
 Operator CLI (replaces the dashboard, spec `docs/superpowers/specs/2026-10-21-dashboard-removal-design.md`):
 `sudo ops/druzhok help` — `list`, `show <bot>`, `set <bot> key=value…` (restarts a running bot when the field

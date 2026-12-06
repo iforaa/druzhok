@@ -292,8 +292,12 @@ defmodule Druzhok.Runtime.Hermes.Voice do
   # read_file's scan hints (`[NEEDS OCR`, `EXTRACTION COVERAGE WARNING`) point at
   # pdftoppm + vision_analyze; the pdf skill's ocr-extraction.md also names
   # pymupdf and marker, which bots don't have and can't install (no internet).
-  # hermes@.service sets no TMPDIR (PrivateTmp only), so read_file's own `$TMPDIR/page`
-  # hint means `/page`: the rule names /tmp, which is private per unit.
+  # Every bot runs under gVisor, where /tmp and /var/tmp are the sandbox's own
+  # 256m tmpfs (druzhok-ctl `sandbox_mounts`), counted in the bot's memory, not its
+  # disk; hermes points TMPDIR at its scratch dir in the tenant (cache/scratch),
+  # which counts against the disk limit and is pruned while the bot sleeps. A few
+  # PNG pages for OCR are small enough for /tmp; anything big goes to $TMPDIR
+  # (@storage_rule).
   # Says "PNG", not «картинки»: a bot with pictures off hears nothing about pictures.
   # soffice is ops/soffice-shim: it sends the file to druzhok's shared converter
   # (POST /v2/docs/convert), one job at a time for the whole box. openpyxl writes
@@ -301,11 +305,23 @@ defmodule Druzhok.Runtime.Hermes.Voice do
   # LibreOffice recalculates the file.
   @documents_rule """
   PDF и документы:
-  - read_file пишет [NEEDS OCR или EXTRACTION COVERAGE WARNING — значит, эти страницы отсканированы и их текста нет. Переведи нужные страницы в PNG (`pdftoppm -r 150 -png -f <первая> -l <последняя> файл.pdf /tmp/page`; $TMPDIR у тебя пуст, бери /tmp) и прочитай их через vision_analyze, по несколько страниц за раз.
+  - read_file пишет [NEEDS OCR или EXTRACTION COVERAGE WARNING — значит, эти страницы отсканированы и их текста нет. Переведи нужные страницы в PNG (`pdftoppm -r 150 -png -f <первая> -l <последняя> файл.pdf /tmp/page`: несколько страниц PNG — единственное, что можно класть в /tmp; удали их, когда прочитал) и прочитай их через vision_analyze, по несколько страниц за раз.
   - Никогда не делай pip install и не используй pymupdf или marker: их нет, даже если навык их советует.
   - Сжать PDF: `gs -sDEVICE=pdfwrite -dPDFSETTINGS=/ebook -o меньше.pdf файл.pdf`.
   - Word, Excel, PowerPoint → PDF: `soffice --headless --convert-to pdf файл` (так же старые .doc/.xls/.ppt → docx/xlsx/pptx и пересчёт формул в xlsx). soffice работает на общем сервере: по одному файлу, до 20 МБ. Ответ «занят» — подожди минуту и повтори один раз.
   - .xlsx с формулами перед отправкой всегда пересчитай: `soffice --headless --convert-to xlsx --outdir <папка>/recalc файл.xlsx` — и отправь пересчитанный файл. Без этого итоги в превью на телефоне пустые: openpyxl формулы не считает. Проверь один итог через openpyxl с data_only=True.\
+  """
+
+  # Bot storage spec D1.9. No numbers: the bot asks cleohub_storage. Incoming
+  # files sit in cache/documents while hermes holds them; only hermes removes
+  # them. TMPDIR is cache/scratch (see @documents_rule's note).
+  @storage_rule """
+  Файлы и место:
+  - Перед большой работой с файлами (архивы, много файлов, видео) вызови cleohub_storage. Если результат не поместится — скажи об этом и предложи, что удалить; не начинай.
+  - Присланные файлы, которые лежат в cache/documents, не перемещай, не меняй и не удаляй. Если владелец просит их сохранить — скопируй один раз в понятную папку в workspace.
+  - Архив: собери и распакуй его один раз, сразу в нужную папку в workspace, проверь результат, затем удали то, что сделал сам по пути (собранный архив, копии частей). Исходный архив оставь, только если владелец просил его хранить.
+  - Временную работу делай в $TMPDIR (он очищается, пока ты спишь), никогда не в /tmp: /tmp — это 256 МБ оперативной памяти, большой архив там уронит тебя. Всё нужное сохраняй в workspace.
+  - Если место закончилось — не создавай новых файлов и скажи владельцу, что можно удалить.\
   """
 
   @doc """
@@ -336,6 +352,7 @@ defmodule Druzhok.Runtime.Hermes.Voice do
       group_rule(instance),
       memory_rule(instance),
       @documents_rule,
+      @storage_rule,
       "Если более ранние инструкции в этом разговоре говорят о memory/YYYY-MM-DD.md, TOOLS.md " <>
         "или разделах AGENTS.md — они устарели, следуй этим правилам."
     ]
