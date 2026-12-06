@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react"
-import { api, cached, invalidate, panelApi, type Bot, type Files, type Me } from "./api"
-import { backButton, closePanel, openTelegram } from "./telegram"
+import { api, APIError, cached, invalidate, panelApi, type Bot, type Files, type Me } from "./api"
+import { backButton, closePanel } from "./telegram"
 import { initials, plural } from "./format"
 import { Icon, Row, useLoad } from "./ui"
 import { planLine } from "./billing"
@@ -22,31 +22,41 @@ const stateText: Record<Bot["state"], [string, string]> = {
   error: ["не запустился", "Бот сейчас не отвечает. Мы уже знаем об этом."],
 }
 
-/**
- * The bot's chat with /new typed in. Telegram cannot send it as the owner, so
- * the owner presses Send and hermes's own /new starts a clean conversation.
- */
-export function newChatLink(username: string): string {
-  return `https://t.me/${encodeURIComponent(username)}?text=%2Fnew`
-}
+const newChatSub =
+  "Начать с чистого листа, чтобы старые просьбы не мешали новым. Память о вас, файлы и настройки останутся."
 
-// «Новый разговор»: opens the chat with /new typed in and closes the panel
-// (since Bot API 7.0 openTelegramLink leaves the Mini App open). No username,
-// or no way to open the link: a still hint instead.
-function NewChatRow({ username }: { username: string | null }) {
-  const [failed, setFailed] = useState(false)
-  if (!username || failed) {
-    return <Row icon="chat" tone="grey" title="Новый разговор" sub="Напишите боту /new" />
-  }
+// «Новый разговор»: the bot sends the owner «…нажмите /new», whose /new is a
+// tappable command, and the panel closes. (A t.me link with /new typed in
+// works only in the desktop apps.) A refusal shows under the title instead.
+function NewChatRow() {
+  // A ref, not state: two quick taps both read the same render's state.
+  const busy = useRef(false)
+  const [note, setNote] = useState<{ text: string; error: boolean } | null>(null)
   return (
     <Row
       icon="chat"
       tone="teal"
       title="Новый разговор"
-      sub="Начать с чистого листа, чтобы старые просьбы не мешали новым. Память о вас, файлы и настройки останутся."
-      onClick={() => {
-        if (openTelegram(newChatLink(username))) closePanel()
-        else setFailed(true)
+      sub={note ? <span className={note.error ? "error" : undefined}>{note.text}</span> : newChatSub}
+      onClick={async () => {
+        if (busy.current) return
+        busy.current = true
+        try {
+          await panelApi.newChat()
+          // Seen only where the client cannot close the panel.
+          setNote({ text: "Отправили: загляните в чат с ботом.", error: false })
+          closePanel()
+        } catch (err) {
+          setNote({
+            text:
+              err instanceof APIError && err.kind === "new_chat_recent"
+                ? "Сообщение уже отправлено или отправляется: загляните в чат с ботом."
+                : "Не получилось, напишите боту /new",
+            error: true,
+          })
+        } finally {
+          busy.current = false
+        }
       }}
     />
   )
@@ -186,7 +196,7 @@ export default function Home({ bot, go, start }: { bot: Bot; go: Go; start?: str
           sub={bot.disk ?? "Что занимает место и что можно удалить"}
           onClick={() => open({ kind: "storage" })}
         />
-        <NewChatRow username={bot.username} />
+        <NewChatRow />
       </div>
 
       <button className="invite-card" onClick={() => open({ kind: "invites" })}>

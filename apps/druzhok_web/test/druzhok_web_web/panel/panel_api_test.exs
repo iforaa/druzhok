@@ -440,6 +440,193 @@ defmodule DruzhokWebWeb.PanelApiTest do
     end
   end
 
+  describe "new chat" do
+    setup %{inst: inst} do
+      # Test rows reuse ids after a rollback; the throttle is keyed by id.
+      DruzhokWebWeb.Panel.Limiter.reset({:new_chat, inst.id})
+      bypass = Bypass.open()
+      prev = Application.get_env(:druzhok, :telegram_api_base)
+      Application.put_env(:druzhok, :telegram_api_base, "http://localhost:#{bypass.port}")
+
+      on_exit(fn ->
+        if prev,
+          do: Application.put_env(:druzhok, :telegram_api_base, prev),
+          else: Application.delete_env(:druzhok, :telegram_api_base)
+      end)
+
+      %{bypass: bypass}
+    end
+
+    defp expect_message(bypass, status \\ 200) do
+      test = self()
+
+      Bypass.expect_once(bypass, "POST", "/bot#{@token}/sendMessage", fn conn ->
+        {:ok, raw, conn} = Plug.Conn.read_body(conn)
+        send(test, {:message, Jason.decode!(raw)})
+
+        if status == 200,
+          do: Plug.Conn.resp(conn, 200, ~s({"ok":true,"result":{"message_id":7}})),
+          else:
+            Plug.Conn.resp(
+              conn,
+              status,
+              ~s({"ok":false,"description":"Forbidden: bot was blocked by the user"})
+            )
+      end)
+    end
+
+    test "the bot sends its owner a tappable /new; a second tap within 10 s is a 429", %{
+      conn: conn,
+      bypass: bypass
+    } do
+      expect_message(bypass)
+
+      c = api(conn, "/app/api/new-chat", post: %{})
+      assert {c.status, c.resp_body} == {204, ""}
+      assert_receive {:message, msg}
+      assert msg["chat_id"] == 456
+      assert msg["text"] == "Чтобы начать новый разговор, нажмите /new"
+      offset = String.length("Чтобы начать новый разговор, нажмите ")
+      assert msg["entities"] == [%{"type" => "bot_command", "offset" => offset, "length" => 4}]
+
+      c = api(build_conn(), "/app/api/new-chat", post: %{})
+      assert {c.status, error_type(c)} == {429, "new_chat_recent"}
+      refute_receive {:message, _}
+    end
+
+    test "in the bot's language", %{conn: conn, bypass: bypass, inst: inst} do
+      Repo.update!(Ecto.Changeset.change(inst, language: "en"))
+      expect_message(bypass)
+
+      assert api(conn, "/app/api/new-chat", post: %{}).status == 204
+
+      assert_receive {:message,
+                      %{"text" => "To start a new conversation, tap /new", "entities" => [e]}}
+
+      assert {e["offset"], e["length"]} == {33, 4}
+    end
+
+    # The slot's row, as ms left: {{:once, key}, :once, {until, ref}}.
+    defp held_ms(key) do
+      case :ets.lookup(:druzhok_panel_limiter, {:once, key}) do
+        [{_, :once, {until, _}}] -> until - System.monotonic_time(:millisecond)
+        [] -> nil
+      end
+    end
+
+    test "the slot is held well past 10 s while the send runs, then 10 s from the message", %{
+      conn: conn,
+      bypass: bypass,
+      inst: inst
+    } do
+      key = {:new_chat, inst.id}
+      test = self()
+
+      Bypass.expect_once(bypass, "POST", "/bot#{@token}/sendMessage", fn conn ->
+        send(test, {:held_during_send, held_ms(key)})
+        Plug.Conn.resp(conn, 200, ~s({"ok":true,"result":{}}))
+      end)
+
+      assert api(conn, "/app/api/new-chat", post: %{}).status == 204
+      assert_receive {:held_during_send, during}
+      assert during > 50_000
+      assert held_ms(key) in 1..10_000
+    end
+
+    test "a reply that is not JSON is a 502 and frees the slot", %{
+      conn: conn,
+      bypass: bypass,
+      inst: inst
+    } do
+      Bypass.expect_once(bypass, "POST", "/bot#{@token}/sendMessage", fn conn ->
+        Plug.Conn.resp(conn, 200, "<html>bad gateway</html>")
+      end)
+
+      c = api(conn, "/app/api/new-chat", post: %{})
+      assert {c.status, error_type(c)} == {502, "telegram_failed"}
+      assert held_ms({:new_chat, inst.id}) == nil
+    end
+
+    test "a send over the time bound is given up: 502, slot freed", %{conn: conn, inst: inst} do
+      Application.put_env(:druzhok, :panel_new_chat_timeout_ms, 100)
+      on_exit(fn -> Application.delete_env(:druzhok, :panel_new_chat_timeout_ms) end)
+
+      # A server that takes the connection and never answers. (Bypass reports
+      # the handler cut off at the client's give-up as the test's own exit.)
+      {:ok, listen} = :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true])
+      {:ok, port} = :inet.port(listen)
+
+      silent =
+        spawn(fn ->
+          {:ok, _sock} = :gen_tcp.accept(listen)
+          Process.sleep(:infinity)
+        end)
+
+      :ok = :gen_tcp.controlling_process(listen, silent)
+      on_exit(fn -> Process.exit(silent, :kill) end)
+      Application.put_env(:druzhok, :telegram_api_base, "http://localhost:#{port}")
+
+      c = api(conn, "/app/api/new-chat", post: %{})
+      assert {c.status, error_type(c)} == {502, "telegram_failed"}
+      assert held_ms({:new_chat, inst.id}) == nil
+    end
+
+    test "a late finish does not touch a later taker's slot" do
+      alias DruzhokWebWeb.Panel.Limiter
+      key = {:new_chat, :late}
+      Limiter.reset(key)
+      assert {:ok, old} = Limiter.take(key, 0)
+      assert {:ok, new} = Limiter.take(key, 60)
+      Limiter.forget(key, old)
+      Limiter.hold(key, old, 1)
+      assert held_ms(key) > 50_000
+      assert Limiter.take(key, 60) == :busy
+      Limiter.forget(key, new)
+      assert held_ms(key) == nil
+    end
+
+    test "Telegram not answering is a 502", %{conn: conn, bypass: bypass} do
+      Bypass.down(bypass)
+      c = api(conn, "/app/api/new-chat", post: %{})
+      assert {c.status, error_type(c)} == {502, "telegram_failed"}
+    end
+
+    test "only the owner", %{conn: conn} do
+      c = api(conn, "/app/api/new-chat", user: 789, post: %{})
+      assert {c.status, error_type(c)} == {403, "not_owner"}
+    end
+
+    test "Telegram refusing is a 502, and the owner may try again at once", %{
+      conn: conn,
+      bypass: bypass
+    } do
+      expect_message(bypass, 403)
+      c = api(conn, "/app/api/new-chat", post: %{})
+      assert {c.status, error_type(c)} == {502, "telegram_failed"}
+
+      expect_message(bypass)
+      assert api(build_conn(), "/app/api/new-chat", post: %{}).status == 204
+    end
+
+    # The panel's auth already needs the owner and the token; the action
+    # checks again, since it sends with them.
+    test "a bot with no owner chat is a 409", %{conn: conn, inst: inst} do
+      c =
+        conn
+        |> Plug.Conn.assign(:instance, %{inst | owner_telegram_id: nil})
+        |> DruzhokWebWeb.PanelController.new_chat(%{})
+
+      assert {c.status, error_type(c)} == {409, "no_owner"}
+
+      c =
+        build_conn()
+        |> Plug.Conn.assign(:instance, %{inst | telegram_token: nil})
+        |> DruzhokWebWeb.PanelController.new_chat(%{})
+
+      assert c.status == 409
+    end
+  end
+
   @doc false
   def cut_after_entries(_name, _rel), do: "e f 8 100 a.txt\0E\0k 4 ../cache\0"
 
