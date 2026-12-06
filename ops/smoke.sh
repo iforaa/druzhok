@@ -150,6 +150,16 @@ echo "$check"
 echo "== document libraries"
 druzhok-ctl exec "$name" "$venv_bin/python" -I -c 'import docx, openpyxl, pptx, pypdf, pdfplumber, pypdfium2, reportlab, matplotlib, segno' \
   || { echo "document libraries missing: install hermes with --extra documents --extra documents-pdf --extra docs-convert"; exit 1; }
+# WeasyPrint (HTML -> PDF, docs-convert extra) loads pango and harfbuzz at import:
+# a root bot's come from its image (ops/build-root), with the site fonts. A native
+# bot runs on the host's libraries and fonts, which nothing here manages, so it is
+# not checked.
+if [ -n "$botroot" ]; then
+  druzhok-ctl exec "$name" "$venv_bin/python" -I -c 'import weasyprint' \
+    || { echo "weasyprint does not import: needs hermes 0.23.1-10+ installed with --extra docs-convert, and root-$botroot from an ops/build-root with WeasyPrint's libraries (its build log ends with them)"; exit 1; }
+else
+  echo "weasyprint not checked: host root"
+fi
 for bin in gs pdftoppm pdftotext; do
   command -v "$bin" >/dev/null || { echo "$bin missing: apt-get install ghostscript poppler-utils"; exit 1; }
 done

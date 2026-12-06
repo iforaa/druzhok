@@ -15,11 +15,35 @@ defmodule Druzhok.Ops.BuildRootTest do
     %{dir: dir}
   end
 
+  # Two font files stand in for the real list: the curl stub writes the URL it
+  # was given, so each file's sha256 is the URL's.
+  @fonts_commit "4662aa00aa3cbe69de11428b65ead922c2ab9683"
+  @test_fonts ~w(caveat/Caveat[wght].ttf caveat/OFL.txt)
+  defp font_url(path), do: "https://raw.githubusercontent.com/google/fonts/#{@fonts_commit}/ofl/#{path}"
+  defp font_sum(path), do: :crypto.hash(:sha256, font_url(path)) |> Base.encode16(case: :lower)
+
+  defp test_manifest(sums),
+    do: "FONT_FILES=\"\n" <> Enum.map_join(@test_fonts, "\n", &"#{Map.get(sums, &1, font_sum(&1))} #{&1}") <> "\n\""
+
+  defp families do
+    [_, list] = Regex.run(~r/^FONT_FAMILIES=\((.*?)\)/ms, File.read!(@script))
+    Regex.scan(~r/"([^"]+)"/, list) |> Enum.map(fn [_, f] -> f end)
+  end
+
+  defp libs do
+    [_, list] = Regex.run(~r/^WEASYPRINT_LIBS=\((.*?)\)/ms, File.read!(@script))
+    String.split(list)
+  end
+
   # `debootstrap` makes a tree shaped like minbase's (with system users in
-  # passwd and a few device files), `chroot` logs and answers fc-list.
+  # passwd and a few device files), `chroot` logs and answers fc-list and
+  # ldconfig (less what `:drop` names), `curl` writes its URL.
   defp build_root(dir, args, opts \\ []) do
     calls = Path.join(dir, "calls")
     extra = Keyword.get(opts, :debootstrap_extra, "")
+    drop = Keyword.get(opts, :drop, "")
+    family_lines = Enum.map_join(families() -- [drop], "\n", &"#{&1},#{&1} Black")
+    lib_lines = Enum.map_join(libs() -- [drop], "\n", &"\t#{&1} (libc6,x86-64) => /lib/x86_64-linux-gnu/#{&1}")
 
     stubs = """
     id() { echo 0; }
@@ -57,8 +81,21 @@ defmodule Druzhok.Ops.BuildRootTest do
     chroot() {
       shift
       echo "chroot $*" >> #{calls}
-      case "$*" in *fc-list*) echo "/usr/share/fonts/x.ttf: X" ;; esac
+      case "$*" in
+        *"fc-list : family"*) printf '%s\\n' "#{family_lines}" ;;
+        *fc-list*) echo "/usr/share/fonts/x.ttf: X" ;;
+        *"ldconfig -p"*) printf '%b\\n' "#{lib_lines}" ;;
+      esac
     }
+    curl() {
+      local out url
+      while [ $# -gt 0 ]; do
+        case "$1" in -o) out=$2; shift 2 ;; -*) shift ;; *) url=$1; shift ;; esac
+      done
+      echo "curl $url" >> #{calls}
+      printf '%s' "$url" > "$out"
+    }
+    sha256sum() { shasum -a 256 "$@"; }
     sqlite3() { cat #{dir}/names 2>/dev/null || true; }
     """
 
@@ -69,6 +106,7 @@ defmodule Druzhok.Ops.BuildRootTest do
       |> String.replace("BUILD_ROOT_DIR=/data/.bot-root-build", "BUILD_ROOT_DIR=#{dir}/build")
       |> String.replace("DRUZHOK_ENV=/etc/druzhok/druzhok.env", "DRUZHOK_ENV=#{dir}/druzhok.env")
       |> String.replace("MOUNTINFO=/proc/self/mountinfo", "MOUNTINFO=#{dir}/mountinfo")
+      |> String.replace(~r/^FONT_FILES="\n.*?\n"$/ms, test_manifest(Keyword.get(opts, :sums, %{})))
 
     File.write!(Path.join(dir, "druzhok.env"), "DATABASE_PATH=#{dir}/db\n")
     File.write!(Path.join(dir, "db"), "")
@@ -92,7 +130,19 @@ defmodule Druzhok.Ops.BuildRootTest do
     assert log =~ "debootstrap --variant=minbase --components=main,universe noble"
     assert log =~ "apt-get -y --no-install-recommends install bash coreutils"
     refute log =~ "python3"
+    assert log =~ "libpango-1.0-0 libpangoft2-1.0-0 libharfbuzz0b libharfbuzz-subset0"
     assert log =~ "fc-cache -f"
+
+    # The fonts are fetched at the pinned commit and copied in before fc-cache.
+    assert log =~ "curl #{font_url("caveat/Caveat[wght].ttf")}"
+    [before_cache, _] = String.split(log, "fc-cache -f", parts: 2)
+    assert before_cache =~ "curl #{font_url("caveat/OFL.txt")}"
+    fonts = Path.join(image, "usr/share/fonts/truetype/cleo/caveat")
+    assert Enum.sort(File.ls!(fonts)) == ["Caveat[wght].ttf", "OFL.txt"]
+    assert log =~ "fc-list : family"
+    assert log =~ "ldconfig -p"
+    assert "libpango-1.0.so.0" in libs() and "libpangoft2-1.0.so.0" in libs()
+    assert out =~ "#{length(families())} site families, WeasyPrint's libraries"
 
     assert File.read_link!(Path.join(image, "etc/resolv.conf")) == "/run/systemd/resolve/stub-resolv.conf"
     assert File.read_link!(Path.join(image, "opt/hermes")) == "/data/opt/hermes"
@@ -137,6 +187,33 @@ defmodule Druzhok.Ops.BuildRootTest do
       assert File.ls!(Path.join(dir, "opt")) == []
       assert File.ls!(Path.join(dir, "build")) == []
     end
+  end
+
+  test "a font whose sha256 does not match fails the build and leaves nothing", %{dir: dir} do
+    bad = %{"caveat/OFL.txt" => String.duplicate("0", 64)}
+    assert {out, 1, _} = build_root(dir, [], sums: bad)
+    assert out =~ "font caveat/OFL.txt: sha256"
+    assert File.ls!(Path.join(dir, "opt")) == []
+    assert File.ls!(Path.join(dir, "build")) == []
+  end
+
+  test "a missing site family or WeasyPrint library fails the build", %{dir: dir} do
+    assert {out, 1, _} = build_root(dir, [], drop: "Playfair Display")
+    assert out =~ "font family Playfair Display missing from fc-list"
+    assert {out, 1, _} = build_root(dir, [], drop: "libpangoft2-1.0.so.0")
+    assert out =~ "libpangoft2-1.0.so.0 missing (ldconfig -p)"
+  end
+
+  test "the real font list is pinned: one commit, a sha256 per file, an OFL.txt per family" do
+    script = File.read!(@script)
+    [_, files] = Regex.run(~r/^FONT_FILES="\n(.*?)\n"$/ms, script)
+    rows = files |> String.split("\n") |> Enum.map(&String.split/1)
+    assert Enum.all?(rows, &match?([<<_::binary-size(64)>>, _], &1))
+    dirs = rows |> Enum.map(fn [_, p] -> p |> String.split("/") |> hd() end) |> Enum.uniq()
+    assert length(dirs) == length(families())
+    paths = Enum.map(rows, &List.last/1)
+    for d <- dirs, do: assert("#{d}/OFL.txt" in paths, d)
+    assert script =~ ~r/^FONTS_COMMIT=[0-9a-f]{40}$/m
   end
 
   describe "--prune" do

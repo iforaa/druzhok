@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react"
 import { api, cached, invalidate, panelApi, type Bot, type Files, type Me } from "./api"
-import { backButton, closePanel } from "./telegram"
+import { backButton, closePanel, openTelegram } from "./telegram"
 import { initials, plural } from "./format"
 import { Icon, Row, useLoad } from "./ui"
 import { planLine } from "./billing"
@@ -20,6 +20,36 @@ const stateText: Record<Bot["state"], [string, string]> = {
   starting: ["запускается", "Будет готов через несколько секунд."],
   stopped: ["остановлен", "Бот сейчас не отвечает. Напишите в поддержку."],
   error: ["не запустился", "Бот сейчас не отвечает. Мы уже знаем об этом."],
+}
+
+/**
+ * The bot's chat with /new typed in. Telegram cannot send it as the owner, so
+ * the owner presses Send and hermes's own /new starts a clean conversation.
+ */
+export function newChatLink(username: string): string {
+  return `https://t.me/${encodeURIComponent(username)}?text=%2Fnew`
+}
+
+// «Новый разговор»: opens the chat with /new typed in and closes the panel
+// (since Bot API 7.0 openTelegramLink leaves the Mini App open). No username,
+// or no way to open the link: a still hint instead.
+function NewChatRow({ username }: { username: string | null }) {
+  const [failed, setFailed] = useState(false)
+  if (!username || failed) {
+    return <Row icon="chat" tone="grey" title="Новый разговор" sub="Напишите боту /new" />
+  }
+  return (
+    <Row
+      icon="chat"
+      tone="teal"
+      title="Новый разговор"
+      sub="Начать с чистого листа, чтобы старые просьбы не мешали новым. Память о вас, файлы и настройки останутся."
+      onClick={() => {
+        if (openTelegram(newChatLink(username))) closePanel()
+        else setFailed(true)
+      }}
+    />
+  )
 }
 
 export function botTitle(bot: Bot): string {
@@ -156,6 +186,7 @@ export default function Home({ bot, go, start }: { bot: Bot; go: Go; start?: str
           sub={bot.disk ?? "Что занимает место и что можно удалить"}
           onClick={() => open({ kind: "storage" })}
         />
+        <NewChatRow username={bot.username} />
       </div>
 
       <button className="invite-card" onClick={() => open({ kind: "invites" })}>

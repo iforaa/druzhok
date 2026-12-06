@@ -51,7 +51,8 @@ Always use `/my-commit` for committing changes.
   within 5 minutes (the rollback puts the old table back with the members of that moment). `ops/smoke.sh` checks an isolated bot from inside.
 - **A bot may run on its own minimal root** (`instances.root_image`, a date `YYYYMMDD`, `Druzhok.BotRoot`, gVisor phase 2): `/data/opt/root-<date>`,
   built by `sudo ops/build-root` (debootstrap noble minbase + an allowlist, no python3/LibreOffice/systemd/sudo/curl, self-checked, a new dir per
-  day; `--prune` removes images no row names in `root_image`/`started_root_image`, no process runs on, keeping the newest). Only on a
+  day; pango and harfbuzz for WeasyPrint, and the site fonts: 21 Cyrillic Google Fonts families, `FONT_FAMILIES`, fetched by the host at
+  one google/fonts commit, sha256 per file, into `/usr/share/fonts/truetype/cleo` with their OFL.txt; `--prune` removes images no row names in `root_image`/`started_root_image`, no process runs on, keeping the newest). Only on a
   `net_isolated` bot: druzhok refuses the save and the start, `druzhok-ctl` refuses `BOT_ROOT` without `BOT_NET_ADDR`. `BOT_ROOT` in the env file
   makes `druzhok-ctl` write the drop-in `root.conf` from `root_props` (`RootDirectory=`, an `InaccessiblePaths=` reset, binds of
   `/var/lib/bot-root/<name>/{passwd,group}` (root, nobody, the bot with shell bash), the soffice shim at `soffice`/`libreoffice`,
