@@ -89,6 +89,13 @@ defmodule Druzhok.Host do
   """
   @callback disk_all() :: {:ok, %{name => disk}} | :off | :unknown | {:error, term()}
 
+  @doc """
+  One bot user's disk use and limits now (`druzhok-ctl disk`, one `repquota`):
+  the live reading behind the storage reservations, `cleohub_storage` and the
+  after-turn check. `:off` when quotas are off, `:unknown` without quotas.
+  """
+  @callback disk(name) :: {:ok, disk} | :off | :unknown | {:error, term()}
+
   @name_re ~r/^[a-z0-9][a-z0-9_-]{0,30}$/
 
   def impl, do: Application.get_env(:druzhok, :host, Druzhok.Host.Process)
@@ -110,6 +117,7 @@ defmodule Druzhok.Host do
   def holding_units, do: impl().holding_units()
   def quota(name, disk_mb, files), do: impl().quota(name, disk_mb, files)
   def disk_all, do: impl().disk_all()
+  def disk(name), do: impl().disk(name)
   def quotas, do: impl().quotas()
   def net_isolation?, do: impl().net_isolation?()
   def sandbox_check(date), do: impl().sandbox_check(date)

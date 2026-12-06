@@ -30,8 +30,9 @@ defmodule Druzhok.CLI do
                                   set its owner's «Кабинет» menu button; prints each
     bind-cabinet --off [<bot>]    put the owners' menu buttons back to the default
     disk-apply                    set every bot's disk limit on the host now (bot_disk_mb,
-                                  bot_disk_files, disk_mb), no restarts; after a
-                                  settings change and to reach sleeping bots
+                                  bot_disk_files, disk_mb, plus bot_disk_reserve_mb hidden
+                                  from owners), no restarts; after a settings change,
+                                  a deploy that changes the reserve, and to reach sleeping bots
     settings                      global settings (secrets masked)
     settings set key=value...     change global settings; value "-" reads stdin
 
@@ -56,8 +57,8 @@ defmodule Druzhok.CLI do
     for inst <- BotManager.list() do
       status = Druzhok.Lifecycle.shown_status(inst, BotManager.status(inst.name))
       sleep = if inst.sleep_enabled, do: " sleep-on", else: ""
-      disk = DiskLimit.short(inst)
-      IO.puts("#{pad(inst.name, 28)} #{pad(status, 10)} #{pad(disk, 22)} #{inst.model}#{sleep}")
+      disk = DiskLimit.short(inst) <> kernel_limit(inst)
+      IO.puts("#{pad(inst.name, 28)} #{pad(status, 10)} #{pad(disk, 36)} #{inst.model}#{sleep}")
     end
 
     :ok
@@ -73,8 +74,8 @@ defmodule Druzhok.CLI do
     end
   end
 
-  # Each bot's limit from Settings `bot_disk_mb`/`bot_disk_files` and its
-  # `instances.disk_mb` (`DiskLimit.limit/1`), set on the host with no start or
+  # Each bot's enforced limit (`DiskLimit.enforced/1`: Settings `bot_disk_mb`/
+  # `bot_disk_files` or its `instances.disk_mb`, plus `bot_disk_reserve_mb`), set on the host with no start or
   # restart; nothing the disk check wrote is read. A bot being deleted is left
   # alone. With quotas off nothing could be set, so nothing is tried.
   defp run(["disk-apply"]) do
@@ -234,12 +235,30 @@ defmodule Druzhok.CLI do
   defp describe_limit(:off), do: "off"
   defp describe_limit({mb, files}), do: "#{mb} MB, #{files} files"
 
+  # The enforced (kernel) size limit after the shown one in `list`, «!» when it
+  # is not what the settings say.
+  defp kernel_limit(%Instance{disk_checked_at: %DateTime{}, disk_limit_kb: kb} = inst)
+       when is_integer(kb) and kb > 0 do
+    mark = if DiskLimit.matches?(DiskLimit.reading(inst), inst), do: "", else: "!"
+    " (#{DiskLimit.size(kb)}#{mark})"
+  end
+
+  defp kernel_limit(_inst), do: ""
+
+  # Shown to the owner, and what the kernel enforces (shown + bot_disk_reserve_mb).
+  defp describe_limits(inst) do
+    case DiskLimit.limit(inst) do
+      :off -> "off"
+      shown -> "#{describe_limit(shown)} (enforced #{describe_limit(DiskLimit.enforced(inst))})"
+    end
+  end
+
   defp apply_disk_limits do
     results =
       for inst <-
             Repo.all(from(i in Instance, where: i.delete_requested == false, order_by: i.name)) do
         result = DiskLimit.apply(inst)
-        limit = describe_limit(DiskLimit.limit(inst))
+        limit = describe_limits(inst)
         IO.puts("#{pad(inst.name, 28)} #{limit}: #{describe_apply(result)}")
         result
       end
@@ -256,16 +275,24 @@ defmodule Druzhok.CLI do
 
   # The disk check's last reading (disk limit spec, "Where usage shows").
   defp disk_rows(%Instance{disk_checked_at: %DateTime{} = at} = inst) do
+    raw = DiskLimit.reading(inst)
+    r = DiskLimit.shown(raw, inst)
+
     usage =
-      if DiskLimit.pct(DiskLimit.reading(inst)) == nil and Settings.disk_quota() == "on",
+      if DiskLimit.pct(raw) == nil and Settings.disk_quota() == "on",
         do: "без лимита",
         else:
-          "#{DiskLimit.size(inst.disk_used_kb)} из #{DiskLimit.size(inst.disk_limit_kb)}, " <>
-            "#{inst.disk_files} из #{inst.disk_file_limit} файлов"
+          "#{DiskLimit.size(r.used_kb)} из #{DiskLimit.size(r.limit_kb)}, " <>
+            "#{r.files} из #{r.file_limit} файлов"
+
+    kernel =
+      "#{DiskLimit.size(raw.limit_kb || 0)}, #{raw.file_limit} files" <>
+        if(DiskLimit.matches?(raw, inst), do: "", else: " (differs: sudo ops/druzhok disk-apply)")
 
     [
       {"disk", usage},
-      {"disk_limit (should be)", describe_limit(DiskLimit.limit(inst))},
+      {"disk_limit (kernel)", kernel},
+      {"disk_limit (should be)", describe_limits(inst)},
       {"disk_warned", format(inst.disk_warned)},
       {"disk_checked_at", format(at)}
     ]
@@ -274,7 +301,7 @@ defmodule Druzhok.CLI do
   defp disk_rows(%Instance{} = inst),
     do: [
       {"disk", "unknown (not checked yet, or quotas off)"},
-      {"disk_limit (should be)", describe_limit(DiskLimit.limit(inst))}
+      {"disk_limit (should be)", describe_limits(inst)}
     ]
 
   defp disk_rows(_), do: []

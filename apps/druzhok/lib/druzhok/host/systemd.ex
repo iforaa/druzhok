@@ -33,7 +33,7 @@ defmodule Druzhok.Host.Systemd do
   # and Druzhok.DiskCheck reports a bot with no limit.
   defp apply_disk_limit(name) do
     result =
-      case Druzhok.DiskLimit.limit_by_name(name) do
+      case Druzhok.DiskLimit.enforced_by_name(name) do
         :off -> quota(name, :off, 0)
         {mb, files} -> quota(name, mb, files)
       end
@@ -72,6 +72,36 @@ defmodule Druzhok.Host.Systemd do
     end
   rescue
     e -> {:error, Exception.message(e)}
+  end
+
+  @impl true
+  def disk(name) do
+    with :ok <- check_name(name) do
+      case ctl(["disk", name]) do
+        {out, 0} -> parse_disk(out)
+        {out, code} -> {:error, {:druzhok_ctl, code, String.trim(out)}}
+      end
+    end
+  rescue
+    e -> {:error, Exception.message(e)}
+  end
+
+  @doc false
+  # `-` is quotas off; else `used_kb|limit_kb|files|file_limit`.
+  def parse_disk(out) do
+    case String.trim(out) do
+      "-" ->
+        :off
+
+      line ->
+        case parse_numbers(String.split(line, "|")) do
+          [used, limit, files, file_limit] ->
+            {:ok, %{used_kb: used, limit_kb: limit, files: files, file_limit: file_limit}}
+
+          _ ->
+            {:error, {:unreadable, String.slice(line, 0, 80)}}
+        end
+    end
   end
 
   @impl true

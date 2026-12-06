@@ -2,7 +2,7 @@ defmodule Druzhok.Cleohub do
   @moduledoc """
   CleoHub's own tools for a tenant bot, served to hermes as the MCP server
   `cleohub` (`DruzhokWebWeb.CleohubMcpController`, spec «CleoHub skill — phase 1»).
-  The bot asks about its plan, the plans on offer, what it can do, operator
+  The bot asks about its plan, the plans on offer, what it can do, its file space, operator
   notices, an invite link, redraws its avatar, and orders a song for its owner
   (`Druzhok.Music`, confirmed by the owner in the panel). Every tool takes the bot's
   row and the call's arguments and returns `{:ok, text, structured}` or
@@ -56,6 +56,14 @@ defmodule Druzhok.Cleohub do
       description:
         "Ссылка-приглашение для друга, чтобы он создал своего бота, и что за неё начислят. Вызывай, " <>
           "когда просят ссылку для друга или спрашивают о приглашениях.",
+      inputSchema: %{type: "object", properties: %{}, required: []}
+    },
+    %{
+      name: "cleohub_storage",
+      description:
+        "Сколько места для файлов занято и свободно у этого бота сейчас (МБ) и в каком оно состоянии: " <>
+          "ok, warn (почти занято) или full (закончилось). Вызывай перед большой работой с файлами " <>
+          "(архивы, много файлов, видео) и когда спрашивают про место или память для файлов.",
       inputSchema: %{type: "object", properties: %{}, required: []}
     },
     %{
@@ -137,6 +145,7 @@ defmodule Druzhok.Cleohub do
       "cleohub_help" -> help(inst)
       "cleohub_notices" -> notices()
       "cleohub_invite" -> invite(inst)
+      "cleohub_storage" -> storage(inst)
       "cleohub_set_avatar" -> set_avatar(inst, args["description"])
       "cleohub_music_models" -> Druzhok.Music.models_tool(inst)
       "cleohub_make_music" -> Druzhok.Music.request_tool(inst, args)
@@ -145,6 +154,65 @@ defmodule Druzhok.Cleohub do
     e ->
       Logger.error("[cleohub] #{inst.name} #{name} crashed: #{Exception.message(e)}")
       {:error, "Не получилось, попробуйте позже."}
+  end
+
+  # --- cleohub_storage -------------------------------------------------------
+
+  @where_to_free "попроси меня удалить ненужное"
+
+  # A live reading (written to the row); the row's last one when that fails.
+  defp storage(inst) do
+    raw =
+      case Druzhok.DiskCheck.live(inst) do
+        {:ok, r} -> r
+        # Quotas off here: nothing is limited, use unknown.
+        other when other in [:off, :unknown] -> :none
+        {:error, _} -> if inst.disk_checked_at, do: Druzhok.DiskLimit.reading(inst)
+      end
+
+    case raw do
+      :none ->
+        {:ok, "Место для файлов: лимита нет.",
+         %{used_mb: nil, limit_mb: nil, free_mb: nil, state: "ok", where_to_free: @where_to_free}}
+
+      %{used_kb: used} when is_integer(used) ->
+        r = Druzhok.DiskLimit.shown(raw, inst)
+        storage_result(r, used, r.limit_kb)
+
+      _ ->
+        {:error, "Не удалось узнать, сколько места занято. Попробуй позже."}
+    end
+  end
+
+  defp storage_result(r, used, limit) when is_integer(limit) and limit > 0 do
+    used_mb = div(used + 512, 1024)
+    limit_mb = div(limit, 1024)
+    free_mb = max(div(limit - used, 1024), 0)
+
+    state =
+      case Druzhok.DiskLimit.pct(r) do
+        pct when pct >= 98 -> "full"
+        pct when pct >= 80 -> "warn"
+        _ -> "ok"
+      end
+
+    text =
+      "Место для файлов: занято #{used_mb} МБ из #{limit_mb} МБ, свободно #{free_mb} МБ." <>
+        case state do
+          "full" -> " Место закончилось: новых файлов не создавай, скажи владельцу, что можно удалить."
+          "warn" -> " Места почти нет: предложи владельцу удалить ненужное."
+          _ -> ""
+        end
+
+    {:ok, text,
+     %{used_mb: used_mb, limit_mb: limit_mb, free_mb: free_mb, state: state, where_to_free: @where_to_free}}
+  end
+
+  defp storage_result(_r, used, _no_limit) do
+    used_mb = div(used + 512, 1024)
+
+    {:ok, "Место для файлов: занято #{used_mb} МБ, лимита нет.",
+     %{used_mb: used_mb, limit_mb: nil, free_mb: nil, state: "ok", where_to_free: @where_to_free}}
   end
 
   # --- cleohub_account -------------------------------------------------------

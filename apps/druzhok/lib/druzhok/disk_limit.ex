@@ -7,6 +7,13 @@ defmodule Druzhok.DiskLimit do
   grows with it (`bot_disk_files × disk_mb / bot_disk_mb`). With
   `bot_disk_mb=off` every bot's limit is `:off`, an override included.
 
+  The kernel enforces more than that: `enforced/1` adds Settings
+  `bot_disk_reserve_mb` (256 MB, files scaled the same way), headroom so chat
+  history stays writable for a while after files fill the shown limit (bot
+  storage spec, D1). The rows keep the kernel's raw reading; `shown/2` turns a
+  reading into what owners see, and everything said to anyone (percentages,
+  states, texts) is computed on it.
+
   Also the wording of usage, shared by the owner's messages, the cabinet,
   `ops/druzhok` and the disk check.
   """
@@ -33,16 +40,28 @@ defmodule Druzhok.DiskLimit do
   def limit(mb, files, _bad), do: {mb, files}
 
   @doc """
-  Sets `inst`'s limit on the host now. `:ok`, `:unknown` on a host without
-  quotas support in druzhok (`Host.Process`), or `{:error, reason}`.
+  The limit the kernel enforces for `inst`: `limit/1` plus the reserve,
+  Settings `bot_disk_reserve_mb`; the file cap grows by the same share.
   """
-  def apply(%Instance{name: name} = inst), do: set(name, limit(inst))
+  @spec enforced(%Instance{} | nil) :: limit
+  def enforced(inst), do: enforced(limit(inst), Settings.bot_disk_reserve_mb())
+
+  @doc false
+  # Pure, for tests: a limit and the reserve in MB.
+  def enforced(:off, _reserve), do: :off
+  def enforced({mb, files}, reserve), do: {mb + reserve, files + div(files * reserve, mb)}
 
   @doc """
-  The limit of the bot called `name`, its row read here; a bot with no row
-  yet gets the default. `Host.Systemd.prepare/3` sets it on every start and wake.
+  Sets `inst`'s enforced limit on the host now. `:ok`, `:unknown` on a host
+  without quotas support in druzhok (`Host.Process`), or `{:error, reason}`.
   """
-  def limit_by_name(name), do: limit(Repo.get_by(Instance, name: name))
+  def apply(%Instance{name: name} = inst), do: set(name, enforced(inst))
+
+  @doc """
+  The enforced limit of the bot called `name`, its row read here; a bot with no
+  row yet gets the default. `Host.Systemd.prepare/3` sets it on every start and wake.
+  """
+  def enforced_by_name(name), do: enforced(Repo.get_by(Instance, name: name))
 
   defp set(name, :off), do: Host.quota(name, :off, 0)
   defp set(name, {mb, files}), do: Host.quota(name, mb, files)
@@ -73,7 +92,7 @@ defmodule Druzhok.DiskLimit do
     end
   end
 
-  @doc "The row's last reading as the map `pct/1` takes."
+  @doc "The row's last reading, raw from the kernel, as the map `pct/1` takes."
   def reading(%Instance{} = inst) do
     %{
       used_kb: inst.disk_used_kb,
@@ -81,6 +100,59 @@ defmodule Druzhok.DiskLimit do
       files: inst.disk_files,
       file_limit: inst.disk_file_limit
     }
+  end
+
+  @doc "The row's last reading as owners see it (`shown/2`)."
+  def shown_reading(%Instance{} = inst), do: shown(reading(inst), inst)
+
+  @doc """
+  A kernel reading as owners see it. When the kernel's limits are the enforced
+  ones, the reserve is taken off both (shown = kernel − reserve). When they are
+  not (`matches?/2` false, which the disk check reports until disk-apply), each
+  is the smaller of the kernel's and the shown limit, so no reserve is ever
+  shown or granted; a kernel limit of 0 stays unlimited, and with the limit off
+  the reading is the kernel's.
+  """
+  def shown(%{} = r, inst) when is_struct(inst, Instance) or is_nil(inst),
+    do: shown(r, limit(inst))
+
+  @doc false
+  # Pure, for tests: the reading and the shown limit.
+  def shown(%{} = r, {mb, files}),
+    do: %{r | limit_kb: cap(r[:limit_kb], mb * 1024), file_limit: cap(r[:file_limit], files)}
+
+  def shown(%{} = r, :off), do: r
+
+  defp cap(kernel, shown) when is_integer(kernel) and kernel > 0, do: min(kernel, shown)
+  defp cap(kernel, _shown), do: kernel
+
+  @doc """
+  Whether a reading's kernel limits are what the settings say they should be
+  (`enforced/1`). A limit of 0 is "none": it matches only `:off`.
+  """
+  def matches?(%{} = r, inst) do
+    case enforced(inst) do
+      :off -> r[:limit_kb] in [0, nil] and r[:file_limit] in [0, nil]
+      enforced -> limits_are?(r, enforced)
+    end
+  end
+
+  defp limits_are?(r, {mb, files}), do: r[:limit_kb] == mb * 1024 and r[:file_limit] == files
+
+  @doc """
+  KB of the reserve still free in a kernel reading, between 0 and the reserve:
+  what the bot can still write past its shown limit. nil when the reading does
+  not carry the enforced limits (no reserve on the disk yet) or there is none.
+  """
+  def reserve_free_kb(%{} = r, inst) do
+    with {mb, _} <- limit(inst),
+         true <- matches?(r, inst),
+         reserve_kb when reserve_kb > 0 <- r.limit_kb - mb * 1024,
+         used when is_integer(used) <- r.used_kb do
+      (r.limit_kb - used) |> max(0) |> min(reserve_kb)
+    else
+      _ -> nil
+    end
   end
 
   @doc """
@@ -91,7 +163,7 @@ defmodule Druzhok.DiskLimit do
   def usage_line(%Instance{disk_checked_at: nil}), do: nil
 
   def usage_line(%Instance{} = inst) do
-    r = reading(inst)
+    r = shown_reading(inst)
 
     case fuller(r) do
       :size -> "#{size(r.used_kb)} из #{size(r.limit_kb)}"
@@ -140,12 +212,14 @@ defmodule Druzhok.DiskLimit do
   def short(%Instance{disk_checked_at: nil}), do: "-"
 
   def short(%Instance{} = inst) do
-    case pct(reading(inst)) do
+    r = shown_reading(inst)
+
+    case pct(r) do
       nil ->
         if Settings.disk_quota() == "on", do: "без лимита", else: "-"
 
       pct ->
-        "#{size(inst.disk_used_kb || 0)}/#{size(inst.disk_limit_kb || 0)} #{trunc(pct)}%"
+        "#{size(r.used_kb || 0)}/#{size(r.limit_kb || 0)} #{trunc(pct)}%"
     end
   end
 end

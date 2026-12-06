@@ -126,12 +126,12 @@ defmodule DruzhokWebWeb.CleohubMcpControllerTest do
       assert %{"error" => %{"code" => -32600}} = conn |> post("/mcp/cleohub", ~s({"a":1})) |> json_response(200)
     end
 
-    test "tools/list: eight tools, each with an object inputSchema", %{conn: conn} do
+    test "tools/list: nine tools, each with an object inputSchema", %{conn: conn} do
       %{"result" => %{"tools" => tools}} = conn |> rpc("tools/list", %{}) |> json_response(200)
 
       assert Enum.map(tools, & &1["name"]) ==
-               ~w(cleohub_account cleohub_plans cleohub_help cleohub_notices cleohub_invite cleohub_set_avatar
-                  cleohub_music_models cleohub_make_music)
+               ~w(cleohub_account cleohub_plans cleohub_help cleohub_notices cleohub_invite cleohub_storage
+                  cleohub_set_avatar cleohub_music_models cleohub_make_music)
 
       for t <- tools do
         assert is_binary(t["description"]) and t["description"] != ""
@@ -324,6 +324,67 @@ defmodule DruzhokWebWeb.CleohubMcpControllerTest do
       result = call_tool(conn, "cleohub_notices")
       assert text(result) == "Картинки не рисуются до 18:00, чиним."
       assert result["structuredContent"] == %{"notice" => "Картинки не рисуются до 18:00, чиним."}
+    end
+  end
+
+  describe "cleohub_storage" do
+    setup %{instance: instance} do
+      Druzhok.HostStub.use()
+      %{name: instance.name}
+    end
+
+    defp disk(name, used_mb, limit_kb \\ (1024 + 256) * 1024, file_limit \\ 125_000),
+      do:
+        Druzhok.HostStub.set_disk(
+          name,
+          {:ok, %{used_kb: used_mb * 1024, limit_kb: limit_kb, files: 1, file_limit: file_limit}}
+        )
+
+    test "a live reading on the shown limit", %{conn: conn, name: name} do
+      disk(name, 573)
+      result = call_tool(conn, "cleohub_storage")
+      assert text(result) == "Место для файлов: занято 573 МБ из 1024 МБ, свободно 451 МБ."
+
+      assert result["structuredContent"] == %{
+               "used_mb" => 573,
+               "limit_mb" => 1024,
+               "free_mb" => 451,
+               "state" => "ok",
+               "where_to_free" => "попроси меня удалить ненужное"
+             }
+    end
+
+    test "warn and full say what to do; past the shown limit free is 0", %{conn: conn, name: name} do
+      disk(name, 900)
+      assert %{"state" => "warn"} = call_tool(conn, "cleohub_storage")["structuredContent"]
+      disk(name, 1100)
+      result = call_tool(conn, "cleohub_storage")
+      assert %{"state" => "full", "free_mb" => 0} = result["structuredContent"]
+      assert text(result) =~ "новых файлов не создавай"
+    end
+
+    test "no limit, and no reading at all", %{conn: conn, name: name} do
+      disk(name, 10, 0, 0)
+
+      assert %{"limit_mb" => nil, "free_mb" => nil, "state" => "ok"} =
+               call_tool(conn, "cleohub_storage")["structuredContent"]
+
+      ExUnit.CaptureLog.capture_log(fn ->
+        Druzhok.HostStub.set_disk(name, {:error, :boom})
+        # The live reading failed; the row still has the last one.
+        assert %{"used_mb" => 10} = call_tool(conn, "cleohub_storage")["structuredContent"]
+      end)
+
+      # Quotas off on the host: no limit, not an error.
+      Druzhok.HostStub.set_disk(name, :off)
+
+      assert %{"limit_mb" => nil, "state" => "ok"} =
+               call_tool(conn, "cleohub_storage")["structuredContent"]
+    end
+
+    test "never read and the reading fails: an error the bot can retell", %{conn: conn, name: name} do
+      Druzhok.HostStub.set_disk(name, {:error, :boom})
+      assert %{"isError" => true} = call_tool(conn, "cleohub_storage")
     end
   end
 

@@ -59,13 +59,16 @@ defmodule DruzhokWebWeb.Router do
   end
 
   # The bot's `host-events` plugin, under its tenant key (HooksController):
-  # its turns ending, and its song notes as a long poll.
+  # its turns ending, its song notes as a long poll, and hermes's incoming-file
+  # guard asking for space.
   scope "/hooks", DruzhokWebWeb do
     pipe_through :llm_api
 
     post "/turn-complete", HooksController, :turn_complete
     get "/events", HooksController, :events
     post "/events/ack", HooksController, :ack
+    post "/storage/reserve", HooksController, :storage_reserve
+    post "/storage/release", HooksController, :storage_release
   end
 
   # What ruoc-gateway calls back into, under one shared secret: the page fetcher

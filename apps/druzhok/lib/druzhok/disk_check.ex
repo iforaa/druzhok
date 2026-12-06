@@ -18,10 +18,19 @@ defmodule Druzhok.DiskCheck do
   full episode: `disk_operator_alerted_at` is set when that send succeeds and
   cleared when the bot drops back below 90%.
 
-  It reports two conditions itself, at most once an hour each, in the log and
+  It reports three conditions itself, at most once an hour each, in the log and
   to the operator: quotas that were on and are now off (only once it has seen
-  them on, the settings row `disk_quota_seen`), and bots with no limit while
-  they should have one.
+  them on, the settings row `disk_quota_seen`), bots with no limit while they
+  should have one, and bots whose kernel limit is not the enforced one
+  (`DiskLimit.matches?/2`: settings changed, disk-apply not run yet).
+
+  Rows keep the kernel's reading; states and texts use the shown one
+  (`DiskLimit.shown/2`: the kernel's minus the hidden reserve).
+
+  Besides the timer: `check_soon/1` (any turn the bot's host-events plugin posts
+  to `/hooks/turn-complete`; today Telegram DM turns only)
+  checks one bot from a live reading (`Host.disk/1`), at most once a minute per
+  bot; `live/1` reads one bot now and writes the row, with no messages.
   """
 
   use GenServer
@@ -34,17 +43,91 @@ defmodule Druzhok.DiskCheck do
   # The first check soon after a boot, not 10 minutes into it.
   @first_ms 60 * 1000
   @report_every_s 3600
+  @soon_every_ms 60 * 1000
 
-  @warn_size "Память бота почти заполнена: ~used из ~limit. Попросите бота удалить ненужные файлы."
-  @warn_files "У бота почти закончилось место под файлы: ~used из ~limit. Попросите бота удалить ненужные файлы."
-  @full "Память бота заполнена, он не может сохранять новое. Напишите в поддержку: Кабинет → Поддержка."
+  @warn_size "Место для файлов почти занято: ~used из ~limit. Попросите бота удалить ненужные файлы."
+  @warn_files "Место для файлов почти занято: ~used из ~limit. Попросите бота удалить ненужные файлы."
+  @full "Место для файлов закончилось: бот не сможет принимать и сохранять новые файлы. " <>
+          "Попросите бота удалить ненужное или напишите в поддержку."
+  @button "Открыть кабинет"
 
   def start_link(opts \\ []), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
 
   @impl true
   def init(opts) do
     Process.send_after(self(), :check, Keyword.get(opts, :first_ms, @first_ms))
-    {:ok, %{reported: %{}, every_ms: Keyword.get(opts, :every_ms, @every_ms)}}
+
+    {:ok,
+     %{
+       reported: %{},
+       every_ms: Keyword.get(opts, :every_ms, @every_ms),
+       soon: %{},
+       soon_every_ms: Keyword.get(opts, :soon_every_ms, @soon_every_ms)
+     }}
+  end
+
+  @doc """
+  Checks the bot called `name` soon, from a live reading: a cast, ignored when
+  this bot was checked that way in the last minute, and a no-op where the disk
+  check does not run (one-off BEAMs, tests without it).
+  """
+  def check_soon(name) when is_binary(name), do: GenServer.cast(__MODULE__, {:check_soon, name})
+
+  @impl true
+  def handle_cast({:check_soon, name}, state) do
+    now = System.monotonic_time(:millisecond)
+
+    case state.soon[name] do
+      last when is_integer(last) and now - last < state.soon_every_ms ->
+        {:noreply, state}
+
+      _ ->
+        try do
+          check_one(name)
+        rescue
+          e -> Logger.error("[disk] #{name}: live check failed: #{Exception.message(e)}")
+        end
+
+        soon = state.soon |> Map.reject(fn {_, at} -> now - at >= state.soon_every_ms end)
+        {:noreply, %{state | soon: Map.put(soon, name, now)}}
+    end
+  end
+
+  @doc """
+  One bot's check from a live reading, synchronously: the row written, the
+  owner and the operator told as the timer's check would. The result of `live/1`.
+  """
+  def check_one(name) do
+    case Repo.get_by(Instance, name: name, delete_requested: false) do
+      nil ->
+        :no_bot
+
+      inst ->
+        case live(inst) do
+          {:ok, r} ->
+            check_bot(inst, r, nil)
+            {:ok, r}
+
+          other ->
+            other
+        end
+    end
+  end
+
+  @doc """
+  Reads one bot's disk now (`Host.disk/1`) and writes the reading to its row
+  as a check does, with no state change and no message. `{:ok, kernel_reading}`,
+  or `:off` / `:unknown` / `{:error, reason}` as the host answers, nothing written.
+  """
+  def live(%Instance{} = inst) do
+    case Host.disk(inst.name) do
+      {:ok, r} ->
+        write_reading(inst, r, DateTime.truncate(DateTime.utc_now(), :second))
+        {:ok, r}
+
+      other ->
+        other
+    end
   end
 
   @impl true
@@ -137,25 +220,44 @@ defmodule Druzhok.DiskCheck do
       end
     end)
 
-    case for(inst <- bots, unlimited?(inst, disks[inst.name]), do: inst.name) do
+    unlimited = for inst <- bots, unlimited?(inst, disks[inst.name]), do: inst
+
+    state =
+      case unlimited do
+        [] ->
+          state
+
+        list ->
+          report(
+            state,
+            :unlimited,
+            now,
+            "У ботов нет лимита на диске, хотя должен быть: #{names(list)}. " <>
+              "Поставить: sudo ops/druzhok disk-apply"
+          )
+      end
+
+    case for(inst <- bots -- unlimited, not DiskLimit.matches?(disks[inst.name], inst), do: inst) do
       [] ->
         state
 
-      names ->
+      list ->
         report(
           state,
-          :unlimited,
+          :mismatch,
           now,
-          "У ботов нет лимита на диске, хотя должен быть: #{Enum.join(names, ", ")}. " <>
+          "Лимит на диске не совпадает с настройками у ботов: #{names(list)}. " <>
             "Поставить: sudo ops/druzhok disk-apply"
         )
     end
   end
 
+  defp names(list), do: Enum.map_join(list, ", ", & &1.name)
+
   defp unlimited?(inst, reading),
     do: DiskLimit.pct(reading) == nil and DiskLimit.limit(inst) != :off
 
-  defp check_bot(inst, r, checked_at) do
+  defp write_reading(inst, r, checked_at) do
     set(inst.id,
       disk_used_kb: r.used_kb,
       disk_limit_kb: r.limit_kb,
@@ -163,6 +265,12 @@ defmodule Druzhok.DiskCheck do
       disk_file_limit: r.file_limit,
       disk_checked_at: checked_at
     )
+  end
+
+  # `raw` is the kernel's reading; nil `checked_at` = already written (live/1).
+  defp check_bot(inst, raw, checked_at) do
+    if checked_at, do: write_reading(inst, raw, checked_at)
+    r = DiskLimit.shown(raw, inst)
 
     warned =
       case transition(inst.disk_warned, DiskLimit.pct(r)) do
@@ -184,7 +292,7 @@ defmodule Druzhok.DiskCheck do
     # Any check that finds the bot full and the operator not yet told about
     # this episode, so it survives a restart and is retried until it gets through.
     if warned == "full" and is_nil(inst.disk_operator_alerted_at) and DiskLimit.pct(r) != nil do
-      if tell_operator(operator_alert(inst, r)) == :ok,
+      if tell_operator(operator_alert(inst, raw)) == :ok,
         do: set(inst.id, disk_operator_alerted_at: DateTime.utc_now())
     end
   end
@@ -219,7 +327,8 @@ defmodule Druzhok.DiskCheck do
     {template, used, limit} =
       case DiskLimit.fuller(r) do
         :files ->
-          {@warn_files, DiskLimit.count(r.files), DiskLimit.count(r.file_limit)}
+          {@warn_files, "#{DiskLimit.count(r.files)} #{DiskLimit.files_word(r.files)}",
+           DiskLimit.count(r.file_limit)}
 
         _ ->
           {@warn_size, DiskLimit.size(r.used_kb), DiskLimit.size(r.limit_kb)}
@@ -231,7 +340,7 @@ defmodule Druzhok.DiskCheck do
   # :settled or :retry, as Cabinet's support note.
   defp tell_owner(%Instance{telegram_token: token, owner_telegram_id: owner} = inst, message, r)
        when is_binary(token) and token != "" and is_integer(owner) do
-    case API.send_message(token, owner, owner_text(message, r)) do
+    case API.send_message(token, owner, owner_text(message, r), owner_opts(inst)) do
       {:ok, _} ->
         Logger.info("[disk] #{inst.name}: told the owner (#{message})")
         :settled
@@ -252,11 +361,27 @@ defmodule Druzhok.DiskCheck do
     :settled
   end
 
+  # A button to the cabinet, unless the owner's cabinet is off or there is no panel here.
+  defp owner_opts(%Instance{cabinet_off: true}), do: %{}
+
+  defp owner_opts(inst) do
+    case Druzhok.Panel.url(inst) do
+      url when is_binary(url) ->
+        %{reply_markup: %{inline_keyboard: [[%{text: @button, web_app: %{url: url}}]]}}
+
+      _ ->
+        %{}
+    end
+  end
+
   @doc false
-  # The raise is twice the limit the bot should have, never the host's figure,
-  # which may be 0 (`disk_mb` must be positive). With the limit off there is
-  # nothing to raise.
-  def operator_alert(inst, r) do
+  # `raw` is the kernel's reading; the figures shown are the shown ones (`r`),
+  # the reserve's from `raw`. The raise is twice the limit the bot should
+  # have, never the host's figure, which may be 0 (`disk_mb` must be positive).
+  # With the limit off there is nothing to raise.
+  def operator_alert(inst, raw) do
+    r = DiskLimit.shown(raw, inst)
+
     advice =
       case DiskLimit.limit(inst) do
         {mb, _files} ->
@@ -267,7 +392,20 @@ defmodule Druzhok.DiskCheck do
       end
 
     "Диск бота #{inst.name} заполнен: #{DiskLimit.size(r.used_kb)} из #{DiskLimit.size(r.limit_kb)}, " <>
-      "#{DiskLimit.count(r.files)} из #{DiskLimit.count(r.file_limit)} файлов. " <> advice
+      "#{DiskLimit.count(r.files)} из #{DiskLimit.count(r.file_limit)} файлов; " <>
+      reserve_text(inst, raw) <> ". " <> advice
+  end
+
+  defp reserve_text(inst, raw) do
+    case DiskLimit.reserve_free_kb(raw, inst) do
+      nil -> "резерва нет"
+      kb -> "резерв: #{div(kb, 1024)} МБ из #{div(raw.limit_kb, 1024) - limit_mb(inst)} свободно"
+    end
+  end
+
+  defp limit_mb(inst) do
+    {mb, _} = DiskLimit.limit(inst)
+    mb
   end
 
   @doc """

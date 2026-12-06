@@ -18,7 +18,9 @@ defmodule Druzhok.Status do
 
   Disk (spec 2026-11-21-bot-disk-limit-design.md): per bot `disk_used_mb`,
   `disk_limit_mb` and `disk_pct` from what `Druzhok.DiskCheck` last wrote to
-  the row (all null before a check, `disk_pct` null without a limit), and
+  the row, the limit and the percentage on the shown limit (the kernel's minus
+  the hidden reserve, `DiskLimit.shown/2`), so `disk_pct` passes 100 while a
+  bot writes into the reserve (all null before a check, `disk_pct` null without a limit), and
   `disk_quota` at the top: "on", "off", or null on a host that never had quotas.
 
   Nothing here may carry an owner id, a token or message text: each bot's map is
@@ -151,7 +153,7 @@ defmodule Druzhok.Status do
       last_error_at: error_at,
       queued_updates: pending |> Map.get(inst.id, {0, nil}) |> elem(0),
       disk_used_mb: disk_mb(inst, inst.disk_used_kb),
-      disk_limit_mb: disk_mb(inst, inst.disk_limit_kb),
+      disk_limit_mb: disk_mb(inst, Druzhok.DiskLimit.shown_reading(inst).limit_kb),
       disk_pct: disk_pct(inst),
       created_at: DateTime.from_naive!(inst.inserted_at, "Etc/UTC")
     }
@@ -164,7 +166,7 @@ defmodule Druzhok.Status do
   defp disk_pct(%Instance{disk_checked_at: nil}), do: nil
 
   defp disk_pct(inst) do
-    case Druzhok.DiskLimit.pct(Druzhok.DiskLimit.reading(inst)) do
+    case Druzhok.DiskLimit.pct(Druzhok.DiskLimit.shown_reading(inst)) do
       nil -> nil
       pct -> trunc(pct)
     end

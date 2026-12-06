@@ -53,6 +53,62 @@ defmodule DruzhokWebWeb.HooksControllerTest do
       assert post(conn, "/hooks/turn-complete", ~s({"chat_id":"777"})).status == 401
       assert get(conn, "/hooks/events").status == 401
       assert post(conn, "/hooks/events/ack", ~s({"ids":[]})).status == 401
+      assert post(conn, "/hooks/storage/reserve", ~s({"bytes":1})).status == 401
+      assert post(conn, "/hooks/storage/release", ~s({"id":"r_1"})).status == 401
+    end
+  end
+
+  describe "POST /hooks/storage/reserve and /release" do
+    setup %{instance: instance} do
+      # Fresh reservations: the app's server keeps a bot's reading for 5 s.
+      :ok = Supervisor.terminate_child(Druzhok.Supervisor, Druzhok.StorageReservations)
+      {:ok, _} = Supervisor.restart_child(Druzhok.Supervisor, Druzhok.StorageReservations)
+      Druzhok.HostStub.use()
+      gb = 1024 * 1024
+
+      Druzhok.HostStub.set_disk(
+        instance.name,
+        {:ok, %{used_kb: 1000 * 1024, limit_kb: gb + 256 * 1024, files: 1, file_limit: 125_000}}
+      )
+
+      :ok
+    end
+
+    test "grants, refuses past the shown limit, and release gives it back", %{conn: conn} do
+      gb = 1024 * 1024
+
+      assert %{"ok" => true, "id" => "r_" <> _ = id, "used_kb" => 1_024_000, "limit_kb" => ^gb} =
+               conn |> post_json("/hooks/storage/reserve", %{bytes: 20 * 1024 * 1024}) |> json_response(200)
+
+      assert %{"ok" => false, "used_kb" => 1_044_480, "limit_kb" => ^gb} =
+               conn |> post_json("/hooks/storage/reserve", %{bytes: 20 * 1024 * 1024}) |> json_response(200)
+
+      assert conn |> post_json("/hooks/storage/release", %{id: id}) |> response(204)
+
+      assert %{"ok" => true} =
+               conn |> post_json("/hooks/storage/reserve", %{bytes: 20 * 1024 * 1024}) |> json_response(200)
+    end
+
+    test "a failed live reading is 503", %{conn: conn, instance: instance} do
+      Druzhok.HostStub.set_disk(instance.name, {:error, :boom})
+
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert conn |> post_json("/hooks/storage/reserve", %{bytes: 1}) |> json_response(503)
+      end)
+    end
+
+    test "no limit: ok with limit_kb null", %{conn: conn, instance: instance} do
+      Druzhok.HostStub.set_disk(instance.name, :unknown)
+
+      assert %{"ok" => true, "limit_kb" => nil} =
+               conn |> post_json("/hooks/storage/reserve", %{bytes: 1}) |> json_response(200)
+    end
+
+    test "bytes must be a non-negative integer; a release without an id is 204", %{conn: conn} do
+      for bad <- [%{}, %{bytes: "5"}, %{bytes: -1}, %{bytes: 1.5}],
+          do: assert(conn |> post_json("/hooks/storage/reserve", bad) |> json_response(400))
+
+      assert conn |> post_json("/hooks/storage/release", %{}) |> response(204)
     end
   end
 

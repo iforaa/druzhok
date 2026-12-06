@@ -31,7 +31,7 @@ defmodule Druzhok.Settings do
            sleep_idle_minutes start_min_free_mb docs_min_free_mb ruoc_site_url
            group_rate_user_per_min group_rate_chat_per_hour
            bot_slots slice_minutes max_bots min_free_disk_mb cleohub_notice
-           bot_disk_mb bot_disk_files tts_default_model tts_default_voice music_default_model)
+           bot_disk_mb bot_disk_files bot_disk_reserve_mb tts_default_model tts_default_voice music_default_model)
   @secret ~w(openai_api_key manager_bot_token ruoc_admin_token ruoc_catalog_key
              fetch_secret)
 
@@ -104,6 +104,19 @@ defmodule Druzhok.Settings do
 
   @doc "Every bot's file-count limit at `bot_disk_mb` (default 100000); an override scales it."
   def bot_disk_files, do: positive_int("bot_disk_files", 100_000)
+
+  @doc """
+  MB the kernel allows each bot beyond its shown limit (default 256; `0` = none),
+  hidden from owners: headroom so chat history stays writable for a while after
+  files fill the shown limit (`Druzhok.DiskLimit.enforced/1`). A typo is the default.
+  Like `bot_disk_mb`, it reaches the host through disk-apply or each bot's next start.
+  """
+  def bot_disk_reserve_mb do
+    case Integer.parse(get("bot_disk_reserve_mb") || "") do
+      {n, ""} when n >= 0 -> n
+      _ -> 256
+    end
+  end
 
   @doc """
   Whether the filesystem with the tenant dirs had user quotas on at the last

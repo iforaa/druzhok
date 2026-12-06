@@ -26,7 +26,8 @@ defmodule Druzhok.HostStub do
             list: :ok,
             quotas: [],
             quota: :ok,
-            disk_all: :unknown
+            disk_all: :unknown,
+            disk: %{}
           }
         end,
         name: __MODULE__
@@ -223,6 +224,26 @@ defmodule Druzhok.HostStub do
   def disk_all, do: Agent.get(__MODULE__, & &1.disk_all)
   @doc "What `disk_all/0` answers from now on: `{:ok, map}`, `:off`, `:unknown` or `{:error, r}`."
   def set_disk_all(result), do: Agent.update(__MODULE__, &%{&1 | disk_all: result})
+
+  @doc """
+  `disk/1`: the answer set for `name` with `set_disk/2`, else the bot's entry
+  of `disk_all/0` (`:off`/`:unknown`/errors as they are). Records the call.
+  """
+  @impl true
+  def disk(name) do
+    record(:disk, name)
+
+    Agent.get(__MODULE__, fn s ->
+      case {Map.fetch(s.disk, name), s.disk_all} do
+        {{:ok, answer}, _} -> answer
+        {:error, {:ok, all}} -> if Map.has_key?(all, name), do: {:ok, all[name]}, else: {:error, :no_user}
+        {:error, other} -> other
+      end
+    end)
+  end
+
+  @doc "What `disk(name)` answers from now on."
+  def set_disk(name, result), do: Agent.update(__MODULE__, &put_in(&1, [:disk, name], result))
 
   defp holding(:active), do: :active
   defp holding(:activating), do: :activating
