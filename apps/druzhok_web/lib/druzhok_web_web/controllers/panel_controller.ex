@@ -30,6 +30,7 @@ defmodule DruzhokWebWeb.PanelController do
       GET /app/api/storage?path=<folder below workspace>   what takes the bot's space (C1)
       POST /app/api/storage/delete  {"path"} a workspace entry (init data under 10 min old), then C1 of its folder
       POST /app/api/storage/send    {"path"} a file ≤ 16 MB to the owner's chat through the bot
+      POST /app/api/new-chat        the bot sends the owner a tappable /new (one per bot per 10 s); 204
   """
 
   use DruzhokWebWeb, :controller
@@ -234,6 +235,41 @@ defmodule DruzhokWebWeb.PanelController do
   defp storage_reply(conn, {:error, reason}) do
     Logger.warning("[panel] #{conn.assigns.instance.name}: storage: #{inspect(reason) |> String.slice(0, 200)}")
     PanelAuth.error(conn, 503, "unavailable", "try again later")
+  end
+
+  # --- «Новый разговор» ---------------------------------------------------
+
+  @new_chat_every_s 10
+  # Held while the send runs: longer than `Panel.new_chat/1`'s 30 s bound, so a
+  # slow send cannot let a second one through.
+  @new_chat_inflight_s 60
+
+  def new_chat(conn, _params) do
+    inst = conn.assigns.instance
+    key = {:new_chat, inst.id}
+
+    case DruzhokWebWeb.Panel.Limiter.take(key, @new_chat_inflight_s) do
+      {:ok, ref} ->
+        case Panel.new_chat(inst) do
+          :ok ->
+            # The 10 s count from the message that went out.
+            DruzhokWebWeb.Panel.Limiter.hold(key, ref, @new_chat_every_s)
+            send_resp(conn, 204, "")
+
+          {:error, reason} ->
+            # Not sent: the owner may try again at once.
+            DruzhokWebWeb.Panel.Limiter.forget(key, ref)
+
+            if reason == :no_owner,
+              do: PanelAuth.error(conn, 409, "no_owner", "the bot has no owner chat"),
+              else:
+                PanelAuth.error(conn, 502, "telegram_failed", "Telegram did not take the message")
+        end
+
+      :busy ->
+        # Its own type: the panel's per-IP limit is also a 429, and that one sent nothing.
+        PanelAuth.error(conn, 429, "new_chat_recent", "sent a moment ago or still sending")
+    end
   end
 
   def groups(conn, _params),

@@ -132,6 +132,7 @@ defmodule DruzhokWebWeb.Router do
       get "/storage", PanelController, :storage
       post "/storage/delete", PanelController, :storage_delete
       post "/storage/send", PanelController, :storage_send
+      post "/new-chat", PanelController, :new_chat
     end
   end
 

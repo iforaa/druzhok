@@ -409,6 +409,8 @@ export const panelApi = {
   storage: (path: string) => panel<Storage>(path ? `storage?${new URLSearchParams({ path })}` : "storage"),
   deleteEntry: (path: string) => panelPost<Storage>("storage/delete", { path }),
   sendEntry: (path: string) => panelPost<{ sent: true }>("storage/send", { path }),
+  // 204: the bot sent the owner a tappable /new.
+  newChat: () => panelPost<unknown>("new-chat", {}),
 }
 
 // Answers the screens share (the account shows on Бот and Счёт), kept

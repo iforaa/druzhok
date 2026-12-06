@@ -450,6 +450,8 @@ quota reading minus those). Delete needs init data under 10 min, a Telegram conf
 tenant-fs `delete`/`rmtree` as the bot, then the folder's view again. Send: a regular file ≤ 16 MB through tenant-fs, `sendDocument` to the owner
 through the bot's token, no wake. Owner notices carry «Открыть Файлы» → `/app/?bot=<id>&page=files` and say «Кабинет → Файлы», as do the guard's
 locale text, the full-state rule and `cleohub_storage`'s `where_to_free`.
+«Новый разговор» (Бот, `POST /app/api/new-chat`, `Panel.new_chat/1`): the bot sends its owner «Чтобы начать новый разговор, нажмите /new» with an explicit
+`bot_command` entity, so one tap sends a real `/new`; one per bot per 10 s from a sent message, held while it sends, the send bounded at 30 s (`Panel.Limiter.take/2`, else 429 `new_chat_recent`), no wake, no usage row. A `t.me/<bot>?text=` draft works only on desktop.
 
 Operator CLI (replaces the dashboard, spec `docs/superpowers/specs/2026-10-21-dashboard-removal-design.md`):
 `sudo ops/druzhok help` — `list`, `show <bot>`, `set <bot> key=value…` (restarts a running bot when the field

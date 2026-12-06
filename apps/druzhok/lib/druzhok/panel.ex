@@ -808,4 +808,93 @@ defmodule Druzhok.Panel do
   end
 
   def published(_inst), do: []
+
+  @new_chat_text %{
+    "ru" => "Чтобы начать новый разговор, нажмите /new",
+    "en" => "To start a new conversation, tap /new"
+  }
+
+  @doc """
+  «Новый разговор»: the bot sends its owner a message whose `/new` is a
+  command Telegram makes tappable, so one tap sends a real `/new` from the
+  owner. A pre-filled draft (`t.me/<bot>?text=/new`) works only in the
+  desktop apps. Sent with the bot's token, like `Panel.Storage.send/2`: no
+  wake, no usage row. `:ok`, `{:error, :no_owner}` (no token or no owner) or
+  `{:error, :telegram}`.
+  """
+  def new_chat(%Instance{telegram_token: token, owner_telegram_id: owner} = inst)
+      when is_binary(token) and token != "" and is_integer(owner) do
+    text = Map.get(@new_chat_text, inst.language, @new_chat_text["en"])
+    [before, _] = String.split(text, "/new", parts: 2)
+    # Offsets count UTF-16 code units. Given explicitly, so the command is
+    # tappable whatever Telegram would have detected on its own.
+    offset =
+      before |> :unicode.characters_to_binary(:utf8, {:utf16, :little}) |> byte_size() |> div(2)
+
+    entities = [%{type: "bot_command", offset: offset, length: 4}]
+
+    # Bounded here: Finch's receive_timeout is per read, so the call itself
+    # has no upper limit, and the panel holds its slot only so long.
+    timeout = Application.get_env(:druzhok, :panel_new_chat_timeout_ms, 30_000)
+    # Not linked: a send given up on is killed without taking the request with it.
+    parent = self()
+    tag = make_ref()
+
+    {pid, mon} =
+      spawn_monitor(fn ->
+        send(parent, {tag, send_new_chat(token, owner, text, entities, inst.name)})
+      end)
+
+    receive do
+      {^tag, result} ->
+        Process.demonitor(mon, [:flush])
+        result
+
+      {:DOWN, ^mon, :process, _, _} ->
+        {:error, :telegram}
+    after
+      timeout ->
+        Process.exit(pid, :kill)
+        Process.demonitor(mon, [:flush])
+
+        Logger.warning(
+          "[panel] #{inst.name}: the new-chat message took over #{timeout} ms; given up"
+        )
+
+        {:error, :telegram}
+    end
+  end
+
+  def new_chat(%Instance{}), do: {:error, :no_owner}
+
+  defp send_new_chat(token, owner, text, entities, name) do
+    case Druzhok.Telegram.API.send_message(token, owner, text, %{entities: entities}) do
+      {:ok, _} ->
+        Logger.info("[panel] #{name}: the owner asked for a new chat")
+        :ok
+
+      {:error, why} ->
+        Logger.warning(
+          "[panel] #{name}: Telegram refused the new-chat message: #{inspect(why) |> String.slice(0, 200)}"
+        )
+
+        {:error, :telegram}
+    end
+  rescue
+    # A reply that is not JSON (Jason.decode! in the API), or anything else
+    # on the way: not sent, so the panel lets the owner try again.
+    e ->
+      Logger.warning(
+        "[panel] #{name}: the new-chat message failed: #{Exception.message(e) |> String.slice(0, 200)}"
+      )
+
+      {:error, :telegram}
+  catch
+    :exit, why ->
+      Logger.warning(
+        "[panel] #{name}: the new-chat message failed: #{inspect(why) |> String.slice(0, 200)}"
+      )
+
+      {:error, :telegram}
+  end
 end
