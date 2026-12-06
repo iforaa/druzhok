@@ -463,6 +463,43 @@ defmodule Druzhok.Runtime.Hermes.VoiceTest do
       assert rules =~ "data_only=True"
     end
 
+    test "a root-image bot prints a site's PDF with WeasyPrint; a native bot is not told" do
+      rooted = Voice.product_rules(%{name: "b", root_image: "20261207"})
+      assert rooted =~ "PDF существующего сайта"
+      assert rooted =~ "`python -m weasyprint -q --allowed-protocols file,data sites/<имя>/index.html <имя>.pdf`"
+      assert rooted =~ "`@page { size: A4; margin: 12mm; }`"
+      assert rooted =~ "HTML, присланный пользователем, — никогда"
+      assert rooted =~ "(`style.css`, не `/style.css`)"
+      assert rooted =~ "Google Fonts при печати пропускаются"
+      assert rooted =~ "Если шрифта сайта в наборе нет"
+      assert rooted =~ "Не перерисовывай сайт через reportlab или PIL"
+      assert rooted =~ "Новый документ, для которого сайта нет, делай прежними средствами"
+      # The line sits inside the documents rule, before the storage rule.
+      assert rooted =~ ~r/PDF и документы:\n(- .*\n)*- PDF существующего сайта.*\n\nФайлы и место:/
+
+      for inst <- [%{name: "b"}, %{name: "b", root_image: ""}, %{name: "b", root_image: nil}] do
+        refute Voice.product_rules(inst) =~ "weasyprint"
+      end
+    end
+
+    test "the site fonts line comes only with hosting on, on a root image" do
+      fonts = "`fc-list : family file | grep /truetype/cleo/`"
+      both = Voice.product_rules(%{name: "b", website_hosting_enabled: true, root_image: "20261207"})
+      assert both =~ "Шрифты сайта бери только из набора, который установлен и для PDF"
+      assert both =~ fonts
+      assert both =~ "fonts.googleapis.com"
+      assert both =~ "единственная разрешённая абсолютная ссылка"
+      # After the site steps, before the cabinet line.
+      assert both =~ ~r/символьные ссылки не публикуются\.\nШрифты сайта.*\n\n«Кабинет»/
+
+      refute Voice.product_rules(%{name: "b", root_image: "20261207"}) =~ "Шрифты сайта бери"
+      native_site = Voice.product_rules(%{name: "b", website_hosting_enabled: true})
+      refute native_site =~ fonts
+      refute native_site =~ "Шрифты сайта бери"
+      refute native_site =~ "Google Fonts"
+      assert native_site =~ "`site_publish`"
+    end
+
     test "the memory rule follows the provider" do
       plain = Voice.product_rules(%{name: "b"})
       assert plain =~ "сохраняй инструментом memory"

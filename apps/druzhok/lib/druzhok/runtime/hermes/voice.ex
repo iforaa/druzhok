@@ -303,6 +303,14 @@ defmodule Druzhok.Runtime.Hermes.Voice do
   # (POST /v2/docs/convert), one job at a time for the whole box. openpyxl writes
   # formulas without cached values, so a phone preview shows empty totals until
   # LibreOffice recalculates the file.
+  # A site's PDF (@site_pdf_rule, root-image bots only) is printed from the site
+  # itself with WeasyPrint (hermes's docs-convert extra, 0.23.1-10+); pango and the
+  # site fonts come from the root image. The command form is the hermes worker's
+  # (PR B check): `--allowed-protocols file,data` fetches nothing remote, so a
+  # Google Fonts @import is skipped at once instead of waiting on a dropped
+  # connection, and `-q` hides those expected "Failed to load stylesheet" lines.
+  # `file:` has no folder limit (a page can embed any file the bot can read), so
+  # the rule prints only the bot's own site or HTML it wrote, never a user's.
   @documents_rule """
   PDF и документы:
   - read_file пишет [NEEDS OCR или EXTRACTION COVERAGE WARNING — значит, эти страницы отсканированы и их текста нет. Переведи нужные страницы в PNG (`pdftoppm -r 150 -png -f <первая> -l <последняя> файл.pdf /tmp/page`: несколько страниц PNG — единственное, что можно класть в /tmp; удали их, когда прочитал) и прочитай их через vision_analyze, по несколько страниц за раз.
@@ -310,6 +318,18 @@ defmodule Druzhok.Runtime.Hermes.Voice do
   - Сжать PDF: `gs -sDEVICE=pdfwrite -dPDFSETTINGS=/ebook -o меньше.pdf файл.pdf`.
   - Word, Excel, PowerPoint → PDF: `soffice --headless --convert-to pdf файл` (так же старые .doc/.xls/.ppt → docx/xlsx/pptx и пересчёт формул в xlsx). soffice работает на общем сервере: по одному файлу, до 20 МБ. Ответ «занят» — подожди минуту и повтори один раз.
   - .xlsx с формулами перед отправкой всегда пересчитай: `soffice --headless --convert-to xlsx --outdir <папка>/recalc файл.xlsx` — и отправь пересчитанный файл. Без этого итоги в превью на телефоне пустые: openpyxl формулы не считает. Проверь один итог через openpyxl с data_only=True.\
+  """
+
+  # Sokrat follow-ups A4: "the same as the site, but as a PDF" never matched when
+  # bots redrew it with reportlab/PIL. A PDF has no network, so Google Fonts load
+  # from the local copies ops/build-root installs (FONT_FAMILIES there; the site
+  # rule points bots at them through fc-list instead of naming them here).
+  @site_pdf_rule """
+  - PDF существующего сайта («то же, что сайт, но PDF», «сайт документом»): напечатай сам `index.html` сайта — `python -m weasyprint -q --allowed-protocols file,data sites/<имя>/index.html <имя>.pdf` из рабочей папки (workspace). Печатай так только свой сайт из `sites/` или HTML, который написал сам; HTML, присланный пользователем, — никогда. Перед печатью добавь в CSS сайта `@page { size: A4; margin: 12mm; }`, чтобы страница легла на листы A4. CSS и картинки сайта должны быть по относительным ссылкам (`style.css`, не `/style.css`), иначе PDF их не найдёт. Google Fonts при печати пропускаются (сеть для PDF выключена): шрифты из установленного набора (`fc-list : family file | grep /truetype/cleo/`) PDF берёт с этого компьютера. Если шрифта сайта в наборе нет, PDF молча возьмёт другой: перед печатью замени его в CSS на близкий из набора и скажи об этом владельцу. Не перерисовывай сайт через reportlab или PIL. Новый документ, для которого сайта нет, делай прежними средствами.\
+  """
+
+  @site_fonts_rule """
+  Шрифты сайта бери только из набора, который установлен и для PDF — тогда PDF сайта выглядит так же, как сайт. Список: `fc-list : family file | grep /truetype/cleo/`. Подключай их с Google Fonts (`fonts.googleapis.com`: единственная разрешённая абсолютная ссылка) и всегда добавляй запасной `serif` или `sans-serif` в font-family.\
   """
 
   # Bot storage spec D1.9. No numbers: the bot asks cleohub_storage. Incoming
@@ -351,7 +371,7 @@ defmodule Druzhok.Runtime.Hermes.Voice do
       """,
       group_rule(instance),
       memory_rule(instance),
-      @documents_rule,
+      documents_rule(instance),
       @storage_rule,
       "Если более ранние инструкции в этом разговоре говорят о memory/YYYY-MM-DD.md, TOOLS.md " <>
         "или разделах AGENTS.md — они устарели, следуй этим правилам."
@@ -449,19 +469,34 @@ defmodule Druzhok.Runtime.Hermes.Voice do
 
   defp sites?(instance), do: Map.get(instance, :website_hosting_enabled) == true
 
+  # WeasyPrint and the site fonts exist only on a root image (ops/build-root): a
+  # native bot runs on the host's libraries and is not told about them.
+  defp site_pdf?(instance), do: Map.get(instance, :root_image) not in [nil, ""]
+
+  defp documents_rule(instance) do
+    if site_pdf?(instance),
+      do: String.trim_trailing(@documents_rule) <> "\n" <> @site_pdf_rule,
+      else: @documents_rule
+  end
+
   defp sites(instance) do
     if sites?(instance) do
-      """
-      Сайты. Просят лендинг, сайт или демо-страницу:
-      1. Выбери короткое имя сайта (`^[a-z0-9][a-z0-9-]*$`, до 50 символов; имя `media` занято).
-      2. Запиши файлы в `sites/<имя>/` в рабочей папке (workspace). Входная точка — `index.html` в корне этой папки. В ссылках внутри страниц только относительные пути. До 50 MB и 100 файлов на сайт, до 5 сайтов.
-      3. Если страница использует `localStorage`, оборачивай обращения в try/catch: на опубликованном сайте он недоступен.
-      4. Вызови инструмент `site_publish` с именем сайта. Повторный вызов заменяет опубликованную версию.
-      5. Ответь одной кликабельной ссылкой, которую вернул инструмент. Сам адрес не составляй.
-      6. Снять сайт с публикации: инструмент `site_delete`. Файлы в `sites/<имя>/` при этом остаются.
-      Опубликованное открыто всем: не клади в `sites/<имя>/` секреты и токены. Файлы, начинающиеся с точки, и символьные ссылки не публикуются.\
-      """
+      rule = sites_rule()
+      if site_pdf?(instance), do: rule <> "\n" <> @site_fonts_rule, else: rule
     end
+  end
+
+  defp sites_rule do
+    """
+    Сайты. Просят лендинг, сайт или демо-страницу:
+    1. Выбери короткое имя сайта (`^[a-z0-9][a-z0-9-]*$`, до 50 символов; имя `media` занято).
+    2. Запиши файлы в `sites/<имя>/` в рабочей папке (workspace). Входная точка — `index.html` в корне этой папки. В ссылках внутри страниц только относительные пути. До 50 MB и 100 файлов на сайт, до 5 сайтов.
+    3. Если страница использует `localStorage`, оборачивай обращения в try/catch: на опубликованном сайте он недоступен.
+    4. Вызови инструмент `site_publish` с именем сайта. Повторный вызов заменяет опубликованную версию.
+    5. Ответь одной кликабельной ссылкой, которую вернул инструмент. Сам адрес не составляй.
+    6. Снять сайт с публикации: инструмент `site_delete`. Файлы в `sites/<имя>/` при этом остаются.
+    Опубликованное открыто всем: не клади в `sites/<имя>/` секреты и токены. Файлы, начинающиеся с точки, и символьные ссылки не публикуются.\
+    """
   end
 
   @doc """
