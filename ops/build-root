@@ -28,9 +28,90 @@ MOUNTINFO=/proc/self/mountinfo
 # converter), no build tools, nftables, systemd, sudo, curl or wget. tini is a
 # gvisor bot's PID 1 (it reaps the orphans hermes would not; druzhok-ctl
 # root-check refuses an image without it for gvisor).
+# pango, pangoft2 and harfbuzz(-subset) are what WeasyPrint (hermes's
+# docs-convert extra, HTML -> PDF) dlopens, with gobject and fontconfig that
+# they pull in.
 PACKAGES=(bash coreutils findutils grep sed gawk procps ca-certificates tzdata git sqlite3 tini
   ffmpeg ghostscript poppler-utils fonts-liberation fonts-dejavu-core
-  fonts-crosextra-carlito fonts-crosextra-caladea fontconfig)
+  fonts-crosextra-carlito fonts-crosextra-caladea fontconfig
+  libpango-1.0-0 libpangoft2-1.0-0 libharfbuzz0b libharfbuzz-subset0)
+# The libraries WeasyPrint needs, as ldconfig names them.
+WEASYPRINT_LIBS=(libgobject-2.0.so.0 libpango-1.0.so.0 libpangoft2-1.0.so.0 libharfbuzz.so.0
+  libharfbuzz-subset.so.0 libfontconfig.so.1)
+# Site fonts: Google Fonts families with Cyrillic, so a bot's site and the PDF
+# WeasyPrint prints from it use the same faces (a PDF has no network, so it
+# needs local copies). The families bots' sites used most on 2026-12-06, plus
+# common Cyrillic choices. Once Runtime.Hermes.Voice points bots at this list
+# (the site PDF rule), change both together. From github.com/google/fonts at one commit, each
+# file checked against its sha256; each family's OFL.txt goes next to it.
+FONTS_COMMIT=4662aa00aa3cbe69de11428b65ead922c2ab9683
+FONTS_DIR=usr/share/fonts/truetype/cleo
+FONT_FAMILIES=("Nunito" "Inter" "Caveat" "Playfair Display" "JetBrains Mono" "Cormorant Garamond"
+  "Montserrat" "Lora" "PT Sans" "PT Serif" "Roboto" "Open Sans" "Raleway" "Comfortaa"
+  "Marck Script" "Pacifico" "Merriweather" "Rubik" "Oswald" "Manrope" "Lobster")
+# sha256 and path under ofl/ at FONTS_COMMIT.
+FONT_FILES="
+b520cc871868b0acfca1beda875df7f4a44ebce914f8a89f83977fc9c09529c8  nunito/Nunito-Italic[wght].ttf
+bb55a5ca5c2042335b3991af27c4d0705d0ef41cac6164ac737fd8f2a1e85207  nunito/Nunito[wght].ttf
+580df76c95a1ec5ab878ceb25bb3d85c6a076804e9c970c8c6972aea775fdf65  nunito/OFL.txt
+acd98e64795781b2058f07b18475e0ecee2a0fe2b42a49e2f9e37d0d6bf66ce6  inter/Inter-Italic[opsz,wght].ttf
+29160a80ff49ddcab2c97711247e08b1fab27a484a329ce8b813d820dc559031  inter/Inter[opsz,wght].ttf
+5b9321a4298cfeb6b34354164a1c3afc3db114569984c502b9b35d988fd58c57  inter/OFL.txt
+0bdb6b660482d31531b3945849fba5916b3ef8695da7024a9e6b9ee3c4157988  caveat/Caveat[wght].ttf
+1f9d81d094273d82f3898a1ee8b598a717d050ecbf5ff7bede105b704880157b  caveat/OFL.txt
+566be814f8e96e93dfa16101331557eb6b5467e9e03f627c0910fe93ca12300e  playfairdisplay/OFL.txt
+a5e26dc5e2e77fb2803a0bf02fd4f81ee136ec8dea863ccdb0c59a263b21378b  playfairdisplay/PlayfairDisplay-Italic[wght].ttf
+c40f2293766a503bc70cce9e512ef844a4ccb7cbcde792fe2ea31d191917d8d6  playfairdisplay/PlayfairDisplay[wght].ttf
+85ae2a5cd3f56baf1ce1c21a851322c58e3d8fbe8e8ad4a4d090a820dd7fe558  jetbrainsmono/JetBrainsMono-Italic[wght].ttf
+48715a42ec242c21e9f02692891e147d022299a52e48d5e413e1a942193ffeda  jetbrainsmono/JetBrainsMono[wght].ttf
+b2fe5e8987594e9ffd1d2ca52a2f5d73eb8335243893c5d6254b5ad69269591d  jetbrainsmono/OFL.txt
+0f48ea6abb2084537854f7174c470991a463b13036309e3b50a81511611c530d  cormorantgaramond/CormorantGaramond-Italic[wght].ttf
+b20b7d9626dd956b2c5e558692ad328b1f19e3275e2782db4fa07670d83f35e0  cormorantgaramond/CormorantGaramond[wght].ttf
+60700d351cac4650c51f3f9db318d2a420f8b45052dba2715eb5fec41f0f6956  cormorantgaramond/OFL.txt
+51607f316bc020e59f03cbf51543eecffbea501c0b31d73e5b82927c5cca442c  montserrat/Montserrat-Italic[wght].ttf
+0f7b311b2f3279e4eef9b2f968bcdbab6e28f4daeb1f049f4f278a902bcd82f7  montserrat/Montserrat[wght].ttf
+8b7141c03fa4f8d44e6345d5d4931709290f0f67875e452e95ac1fd3a027802e  montserrat/OFL.txt
+22d8d8854b53807aa664ca34f2031a9ed57a1d0dea296b8b96cdd3aad937a2b3  lora/Lora-Italic[wght].ttf
+822a6621ccbe8d97d20ac88c1c41f5615c9c2c202eaa75f272cd452aac6475a7  lora/Lora[wght].ttf
+1d9a970809ac804b582a6ce7f0ebc4e7fefcbfd7ff6299cad35ee656a21be716  lora/OFL.txt
+2758cf7a872827f39661cf8cc24188113c030447aefb5ca7145993650076ca8c  ptsans/OFL.txt
+3128bd5ecf01816e59a23d54c57a7a6b14615b07db53ff277c77376010265b05  ptsans/PT_Sans-Web-Bold.ttf
+81ac221cdd02bccfa679c74adb122478e9d092e65a722e31ca11469961483785  ptsans/PT_Sans-Web-BoldItalic.ttf
+5a90fe2d0cd798700935240580bdcc12c0ffc9102c0c7163b3418e13bc21debd  ptsans/PT_Sans-Web-Italic.ttf
+9cc831490532009bae2b3ce0d39c62adfc889060beb421593bfd9d2396d0f10a  ptsans/PT_Sans-Web-Regular.ttf
+ddf311c28ddf5a5ad9747649837346b67bed9d356789c3072bb27dbce49e514d  ptserif/OFL.txt
+038ba7336bd7ea14f12ad155bed51a4345cac5153275d521dec3ba04021c526e  ptserif/PT_Serif-Web-Bold.ttf
+f003788ba08981eb0988b3557a6f224a53dab49c20e283e8b74d5af3c466f8be  ptserif/PT_Serif-Web-BoldItalic.ttf
+f57e95ff9dc85691a3b2e193f2028db36f6663939a46c0fc4f286d618b80b7ce  ptserif/PT_Serif-Web-Italic.ttf
+a4951fade06ff8f09b7673aa81ffb65a8cd409e24d3289a6dc670bc4dda2557a  ptserif/PT_Serif-Web-Regular.ttf
+061402327a96aadb0bfb694a960ed289ecd38d383e396243831ab81feb109c41  roboto/OFL.txt
+9725a847af6b460ffca162ae66d20dad48b01876137947180b42d7dcd7887182  roboto/Roboto-Italic[wdth,wght].ttf
+d7598e12c5dbef095ff8272cfc55da0250bd07fbdecbac8a530b9b277872a134  roboto/Roboto[wdth,wght].ttf
+fbbbcfef55318de350562559b671360de6d597112ecc5c73881b05092db89602  opensans/OFL.txt
+fe269381e992f32e135801740998544d6235061e37c93ec067ad2be3edd5b17b  opensans/OpenSans-Italic[wdth,wght].ttf
+36643644f318a812aab2d2ed3bb98f8cf0872527f835fe9398d95fe6b9adb878  opensans/OpenSans[wdth,wght].ttf
+7e946cf1171784d1015279e7dc35f827957a6b5d1f1f659ae0c98e5f5e37ed9b  raleway/OFL.txt
+96629caf2202183fab46c70237055a7d67e6a5400b85413d45a77ed6f2a0770c  raleway/Raleway-Italic[wght].ttf
+8bbcc3eb8275c388f4bcd998832f8a4b943eadbaf6a595205312774b5951aefb  raleway/Raleway[wght].ttf
+0fc3f45dc48b614db9c39181502544b37217ecbf8bee2fb35886992bc96c5bd3  comfortaa/Comfortaa[wght].ttf
+bc85bae0b512b799bbfb2b916e4d0a34cfd963d09778cd783e248b479e67760a  comfortaa/OFL.txt
+504de8cc6f919163bc9afb67b9bc208d258230c5e8d00cb82ec52474f9fafc3b  marckscript/MarckScript-Regular.ttf
+f22a2beea88d631a620b15683fd03e79f13ad3297ad97fa5e42283c0b1a3a038  marckscript/OFL.txt
+a47e5daeda73568969395c656823102678f2eefb0d7d7ecb47aac4cc17e42204  pacifico/OFL.txt
+5b6c0d5334a7bf77dea52b975c5a0c408878c0f7115ed5b6fb151f634b7bf701  pacifico/Pacifico-Regular.ttf
+f68a8f4989258679e4fbaf50aa42400132b5373c2d9d2514ba82ef6e85947a0b  merriweather/Merriweather-Italic[opsz,wdth,wght].ttf
+d0ed0e359e396af7ad05e73dffd11a3a4c326ea0d0283c56bd9361cb2cc86a96  merriweather/Merriweather[opsz,wdth,wght].ttf
+715bd349bfa6116f99e351e1548321dcfa25b91df65502d22ca8d624557697d2  merriweather/OFL.txt
+472cbe7c25441df63e9c7864b43eb3c0f4b3df950c66a76224e6cfe1eae843fb  rubik/OFL.txt
+08c6c4018a5ada8b517407b46897e46cf6ebb106853fbd3e89addb51d3b59c62  rubik/Rubik-Italic[wght].ttf
+1b3a7437ba2af80e465e773ed60c5036d1ba6ace492d89046dbcf18fb31e4e88  rubik/Rubik[wght].ttf
+0fd731a904b729a4e02eaf5e8ebd06783edd9abe400e8882760160230675b652  oswald/OFL.txt
+5b38c246e255a12f5712d640d56bcced0472466fc68983d2d0410ec0457c2817  oswald/Oswald[wght].ttf
+3ae11c49db0455a3cc33e37d380f20fdb8c7f8b41dc07625c177e3d87a9d6ae6  manrope/Manrope[wght].ttf
+58172e0c0fac2cda8a37b348164bb55e44b0e69051e557e92b1d3f6910141f7b  manrope/OFL.txt
+d6568e697fd50cedc0be04d8aae4127fe95add607e7bff954ca88604be80c205  lobster/Lobster-Regular.ttf
+88aece7d90f2bb7049719f11619a560af22af3451af141f12aa4f46bb157a99b  lobster/OFL.txt
+"
 # What must never be in an image, whatever pulled it in.
 FORBIDDEN=(usr/bin/python3 usr/bin/soffice usr/lib/libreoffice usr/bin/sudo usr/bin/curl
   usr/bin/wget usr/sbin/nft bin/systemctl usr/bin/systemctl usr/bin/gcc usr/bin/make)
@@ -94,6 +175,7 @@ build_image() {
   in_root env DEBIAN_FRONTEND=noninteractive apt-get update
   in_root env DEBIAN_FRONTEND=noninteractive apt-get -y -o Dpkg::Options::=--force-confold dist-upgrade
   in_root env DEBIAN_FRONTEND=noninteractive apt-get -y --no-install-recommends install "${PACKAGES[@]}"
+  install_fonts
   in_root fc-cache -f
   in_root env DEBIAN_FRONTEND=noninteractive apt-get clean
   self_check_run
@@ -107,6 +189,30 @@ build_image() {
   mv "$build" "$image"
   trap - EXIT
   echo "built $image: set a bot to it with ops/druzhok set <bot> root_image=$date"
+}
+
+# FONT_FILES into $FONTS_DIR/<family dir>/, from the host (the image has no
+# curl), each checked before it is kept. A failure stops the build.
+install_fonts() {
+  local sum path dest dir file got font_path='^[a-z0-9]+/[][A-Za-z0-9_.,-]+$'
+  dest="$build/$FONTS_DIR"
+  command -v curl >/dev/null || die "curl missing on the host: the fonts cannot be fetched"
+  install -d -m 0755 "$dest"
+  while read -r sum path; do
+    [ -n "$sum" ] || continue
+    [[ "$path" =~ $font_path ]] || die "bad font path $path"
+    dir=${path%%/*}
+    file=${path#*/}
+    install -d -m 0755 "$dest/$dir"
+    # -g: the names have [ ] in them, which curl would read as a range.
+    curl -gfsS --proto '=https' --retry 3 --max-time 120 -o "$dest/$dir/$file" \
+      "https://raw.githubusercontent.com/google/fonts/$FONTS_COMMIT/ofl/$path" ||
+      die "font $path not downloaded"
+    got=$(sha256sum "$dest/$dir/$file" | cut -d' ' -f1)
+    [ "$got" = "$sum" ] || die "font $path: sha256 $got, expected $sum"
+    chmod 0644 "$dest/$dir/$file"
+  done <<< "$FONT_FILES"
+  echo "fonts: $(du -sh "$dest" | cut -f1) in /$FONTS_DIR"
 }
 
 # The image as root.conf expects it (spec "The root image", fix-ups).
@@ -145,10 +251,18 @@ self_check_run() {
   in_root sqlite3 -version >/dev/null
   in_root tini --version >/dev/null
   in_root bash -c true
-  local fonts
+  local fonts families family libs lib
   fonts=$(in_root fc-list | grep -c . || true)
   [ "${fonts:-0}" -gt 0 ] || die "no fonts in the image"
-  echo "tools run; $fonts font(s)"
+  families=$(in_root fc-list : family | tr ',' '\n')
+  for family in "${FONT_FAMILIES[@]}"; do
+    grep -Fxq "$family" <<< "$families" || die "font family $family missing from fc-list"
+  done
+  libs=$(in_root ldconfig -p)
+  for lib in "${WEASYPRINT_LIBS[@]}"; do
+    grep -Fq "$lib " <<< "$libs" || die "$lib missing (ldconfig -p): WeasyPrint would not load"
+  done
+  echo "tools run; $fonts font(s), ${#FONT_FAMILIES[@]} site families, WeasyPrint's libraries"
 }
 
 self_check_tree() {

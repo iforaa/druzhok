@@ -37,10 +37,6 @@ defmodule Druzhok.Cabinet do
   It also sends what `Druzhok.GroupChats` has to say from the webhook, which must
   not wait on Telegram: the owner's note about a new group, and a group's notice
   that it is over its rate limit. Neither wakes the bot.
-
-  On the owner's private /start (`delivered/2`) it also sends a keyboard of
-  first things to try (`first_tasks_message/1`), cabinet or not, once per bot
-  (`instances.first_tasks_sent_at`).
   """
 
   use GenServer
@@ -98,7 +94,7 @@ defmodule Druzhok.Cabinet do
 
   @doc """
   The relay accepted an update. On the owner's private /start: offer the
-  cabinet (when there is one) and send the first-tasks keyboard. A cast.
+  cabinet (when there is one). A cast.
   """
   def delivered(instance_id, payload),
     do: GenServer.cast(__MODULE__, {:delivered, instance_id, payload})
@@ -187,12 +183,9 @@ defmodule Druzhok.Cabinet do
   end
 
   def handle_cast({:delivered, id, payload}, state) do
-    # One read of the update and the row for both messages; each is sent on
-    # its own, so a failed cabinet notice still lets the tasks go out.
     case guarded(id, fn -> owner_start(id, payload) end) do
       %Instance{} = inst ->
         guarded(id, fn -> start_notice(inst) end)
-        guarded(id, fn -> first_tasks(inst) end)
 
       _ ->
         :ok
@@ -256,72 +249,6 @@ defmodule Druzhok.Cabinet do
   end
 
   defp start_notice(_inst), do: :ok
-
-  # The owner's private /start: a keyboard of first things to try, each button
-  # a ready request the bot answers like any message (KeyboardButton text), so
-  # the first minute shows what the bot does instead of an empty chat. Only
-  # the bot's owner, only a private /start; pictures only when they are on.
-  # Once per bot: the row is claimed before the send, and only the caller
-  # that claimed it sends. A failed send stays claimed; once means once.
-  defp first_tasks(
-         %Instance{owner_telegram_id: owner, telegram_token: token, first_tasks_sent_at: nil} =
-           inst
-       )
-       when is_binary(token) do
-    if claim_first_tasks(inst.id) do
-      {line, keyboard} = first_tasks_message(inst)
-
-      case API.send_message(token, owner, line, %{reply_markup: keyboard}) do
-        {:ok, _} ->
-          :ok
-
-        {:error, reason} ->
-          Logger.warning("[cabinet] #{inst.name}: first tasks not sent (#{short(reason)})")
-      end
-    else
-      :ok
-    end
-  end
-
-  defp first_tasks(_inst), do: :ok
-
-  defp claim_first_tasks(id) do
-    {n, _} =
-      Repo.update_all(
-        from(i in Instance, where: i.id == ^id and is_nil(i.first_tasks_sent_at)),
-        set: [first_tasks_sent_at: DateTime.utc_now()]
-      )
-
-    n == 1
-  end
-
-  @doc "The first-tasks line and its reply keyboard for a bot, in its language."
-  def first_tasks_message(%Instance{} = inst) do
-    {line, draw, tasks} =
-      text(
-        %{
-          "ru" =>
-            {"Попробуйте — нажмите кнопку внизу:", "🎨 Нарисуй кота-космонавта",
-             [
-               "⏰ Напомни мне завтра в 9 утра выпить воды",
-               "🔎 Найди главные новости дня",
-               "💡 Что ты умеешь?"
-             ]},
-          "en" =>
-            {"Try it — tap a button below:", "🎨 Draw a cat astronaut",
-             [
-               "⏰ Remind me tomorrow at 9 am to drink water",
-               "🔎 Find today's top news",
-               "💡 What can you do?"
-             ]}
-        },
-        inst
-      )
-
-    tasks = if inst.image_gen_enabled, do: [draw | tasks], else: tasks
-    rows = Enum.map(tasks, &[%{text: &1, style: "primary"}])
-    {line, %{keyboard: rows, resize_keyboard: true, one_time_keyboard: true}}
-  end
 
   # Nothing here may take the process down with it: a raise or an exit from
   # ruoc, Telegram or the database is logged and the next trigger tries again.
