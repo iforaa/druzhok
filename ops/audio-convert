@@ -105,11 +105,14 @@ hand_back() {
 # Hand the job dir to <owner> and close it to everyone else, never through a
 # link. The jobs root is root:druzhok 0771, so druzhok can rename the dir away
 # and put a link in its place at any moment, also right after the checks: chmod
-# would follow it. The dir is entered once, checked to be the one named, and
-# everything after acts on "." (the dir itself, whatever its name points to now).
+# would follow it. So the dir is entered once and everything after acts on "."
+# (the dir itself, whatever its name points to now). Where the shell really is
+# comes from /bin/pwd -P, which asks the kernel (getcwd): bash's own pwd and
+# cd only walk the name again, and a swap between those walks and the chdir
+# would leave root in a link's target with the check passed.
 take_job() {
   local job=$1 owner=$2
-  cd -P -- "$job" 2>/dev/null && [ "$(pwd -P)" = "$job" ] || die "job dir moved"
+  cd -P -- "$job" 2>/dev/null && [ "$(/bin/pwd -P)" = "$job" ] || die "job dir moved"
   chown -h -R -P -- "$owner" .
   chmod 0700 .
   cd /

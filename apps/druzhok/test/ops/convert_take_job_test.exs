@@ -7,7 +7,7 @@ defmodule Druzhok.Ops.ConvertTakeJobTest do
   """
   use ExUnit.Case, async: true
 
-  defp run(script, job, chown_body) do
+  defp run(script, job, chown_body, prelude \\ "") do
     [fun] = Regex.run(~r/^take_job\(\) \{\n.*?^\}\n/ms, File.read!(script))
 
     bash = """
@@ -15,6 +15,7 @@ defmodule Druzhok.Ops.ConvertTakeJobTest do
     die() { echo "die: $1" >&2; exit 2; }
     # The race: druzhok swaps the dir for a link while root is busy.
     chown() { #{chown_body} command chown "$@"; }
+    #{prelude}
     #{fun}
     take_job #{job} "$(id -un):$(id -gn)"
     """
@@ -54,6 +55,20 @@ defmodule Druzhok.Ops.ConvertTakeJobTest do
         assert {_, 0} = run(@script, job, swap)
         assert Bitwise.band(File.stat!(victim).mode, 0o777) == 0o755
         assert Bitwise.band(File.stat!(Path.join(dir, "moved")).mode, 0o777) == 0o700
+      end
+
+      test "checks where it really is, not what the name resolves to again",
+           %{job: job, victim: victim} do
+        # The race bash's cd cannot see: its name walk finds the dir, its chdir
+        # lands in the link's target, and its pwd walks the name again.
+        prelude = """
+        cd() { builtin cd -P -- #{victim}; }
+        pwd() { echo #{job}; }
+        """
+
+        assert {out, 2} = run(@script, job, "", prelude)
+        assert out =~ "job dir moved"
+        assert Bitwise.band(File.stat!(victim).mode, 0o777) == 0o755
       end
 
       test "refuses a job dir that is already a link", %{job: job, victim: victim} do
