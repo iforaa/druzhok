@@ -64,9 +64,16 @@ defmodule Druzhok.Ops.DruzhokCtlGvisorTest do
     cat #{dir}/tenant_fs_answer 2>/dev/null || echo '{"jobs": [{"ok": true, "results": [{"ok": false, "error": "enoent"}, {"ok": true}, {"ok": true}]}]}'
     """)
 
+    # sqlite_copy_mode plays a bot that does more than copy: keeps the copy
+    # (a second name stands for an open fd), or leaves a link or a FIFO.
     tool(dir, "sqlite-copy", """
     echo "sqlite-copy $*" >> #{calls}
-    printf 'SQLite format 3' > "$4"
+    case "$(cat #{dir}/sqlite_copy_mode 2>/dev/null)" in
+      held) printf 'SQLite format 3' > "$4"; ln -f "$4" #{dir}/held ;;
+      link) ln -s #{dir}/victim.db "$4" ;;
+      fifo) mkfifo "$4" ;;
+      *) printf 'SQLite format 3' > "$4" ;;
+    esac
     """)
 
     tool(dir, "timeout", ~s(while [ $# -gt 0 ] && { [ "${1#-}" != "$1" ] || [ -z "${1//[0-9]/}" ]; }; do shift; done; exec "$@"))
@@ -815,6 +822,44 @@ defmodule Druzhok.Ops.DruzhokCtlGvisorTest do
       assert {_, 0, log} = gctl(dir, ~w(exec kot /bin/true), wait: 10)
       assert Enum.count(log, &String.starts_with?(&1, "flock -s -w 1 8")) >= 1
       assert "systemd-run holds fd 8" in log
+    end
+
+    test "db-copy takes a copy of its own: a bot holding its file cannot grow root's", %{dir: dir} do
+      image(dir)
+      gctl(dir, ~w(start kot))
+      src = Path.join(dir, "tenants/kot/state.db")
+      File.write!(src, "x")
+      File.mkdir_p!(Path.join(dir, "out"))
+      File.write!(Path.join(dir, "sqlite_copy_mode"), "held")
+      dest = Path.join(dir, "out/state.db")
+      assert {out, 0, _} = gctl(dir, ["db-copy", "kot", src, dest])
+      assert File.read!(dest) == "SQLite format 3", out
+      # The bot keeps writing to what it holds: root's copy does not change.
+      File.write!(Path.join(dir, "held"), String.duplicate("z", 4096), [:append])
+      assert File.read!(dest) == "SQLite format 3"
+      refute File.stat!(dest).inode == File.stat!(Path.join(dir, "held")).inode
+      assert File.stat!(Path.join(dir, "held")).links == 1
+      assert Bitwise.band(File.stat!(dest).mode, 0o777) == 0o600
+      assert File.ls!(Path.join(dir, "sandbox-stage/kot")) == []
+    end
+
+    for mode <- ~w(link fifo) do
+      test "db-copy refuses a #{mode} left in the stage dir, reads nothing through it", %{dir: dir} do
+        image(dir)
+        gctl(dir, ~w(start kot))
+        src = Path.join(dir, "tenants/kot/state.db")
+        File.write!(src, "x")
+        File.write!(Path.join(dir, "victim.db"), "everyone's data")
+        File.mkdir_p!(Path.join(dir, "out"))
+        File.write!(Path.join(dir, "sqlite_copy_mode"), unquote(mode))
+        dest = Path.join(dir, "out/state.db")
+        task = Task.async(fn -> gctl(dir, ["db-copy", "kot", src, dest]) end)
+        assert {out, 1, _} = Task.await(task, 20_000)
+        assert out =~ "not a plain file"
+        refute File.exists?(dest)
+        assert File.ls!(Path.join(dir, "out")) == []
+        assert File.ls!(Path.join(dir, "sandbox-stage/kot")) == []
+      end
     end
 
     test "db-copy refuses a source outside the bot's dir", %{dir: dir} do

@@ -1070,9 +1070,38 @@ sandbox_post() {
 # root owns), under the host-access lock: natively with the root helper that
 # drops to the bot (no sandbox runs), or inside the sandbox with the same
 # helper from bot-tools on the hermes venv's python (the image has none),
-# writing to the stage dir. Then moved here and checked as druzhok-backup
-# always did: the stage dir is the bot's, so only a plain file with one name
-# is taken, and nothing in it is followed.
+# writing to the stage dir. Then root copies it here into a new file of its
+# own (take_copy) and the bot's file goes: never moved, as the bot may hold it
+# open, and its writes to a file made root's would count in no one's quota
+# (a bot filling /data). The stage dir is the bot's, so only a plain file is
+# read, never through a link, and only as many bytes as it had when opened.
+take_copy() {
+  "$PYTHON" -I -c '
+import os, stat, sys
+src, dest = sys.argv[1], sys.argv[2]
+fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+st = os.fstat(fd)
+if not stat.S_ISREG(st.st_mode):
+    sys.exit("not a plain file")
+tmp = "%s.tmp-%d" % (dest, os.getpid())
+out = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+try:
+    left = st.st_size
+    while left > 0:
+        chunk = os.read(fd, min(left, 1 << 20))
+        if not chunk:
+            break
+        os.write(out, chunk)
+        left -= len(chunk)
+    os.fsync(out)
+    os.close(out)
+    os.rename(tmp, dest)
+except BaseException:
+    os.unlink(tmp)
+    raise
+' "$1" "$2"
+}
+
 db_copy() {
   local src=$1 dest=$2 stage tmp uid gid _cwd tree rc=0
   [[ "$src" == "$root"/* ]] && [[ "$src" != *"/../"* ]] && [[ "$src" != *"/./"* ]] || die "db-copy: $src is not below $root"
@@ -1101,12 +1130,11 @@ db_copy() {
   exec 8>&-
   if [ "$rc" -ne 0 ]; then rm -f -- "$stage/$tmp"; die "db-copy: could not copy $src"; fi
   rm -f -- "$dest"
-  mv -f -- "$stage/$tmp" "$dest"
-  if [ -L "$dest" ] || [ ! -f "$dest" ] || [ "$(stat -c %h "$dest")" != 1 ]; then
-    rm -rf -- "$dest"
-    die "db-copy: the copy of $src is not a plain file"
-  fi
-  chown -h root:root "$dest"; chmod 0600 "$dest"
+  rc=0
+  take_copy "$stage/$tmp" "$dest" 2>/dev/null || rc=$?
+  rm -f -- "$stage/$tmp"
+  [ "$rc" -eq 0 ] || die "db-copy: the copy of $src is not a plain file"
+  chmod 0600 "$dest"
 }
 
 # A bot back in the host netns, or destroyed: its netns from an earlier
