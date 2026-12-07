@@ -358,7 +358,7 @@ sudo install -m 0755 -o root -g root apps/druzhok/priv/tenant-fs/tenant_fs.py /u
 sudo install -m 0755 -o root -g root apps/druzhok/priv/sqlite-copy/sqlite_copy.py /usr/local/lib/druzhok/sqlite-copy   # every deploy, before druzhok-backup
 sudo install -m 0644 -o root -g root apps/druzhok/priv/sqlite-copy/sqlite_copy.py /usr/local/lib/bot-tools/sqlite-copy.py   # every deploy (gvisor bots' db-copy)
 sudo ops/install-runsc                                                                                          # once, and when its pin changes (no gvisor bot awake)
-sudo install -m 0755 -o root -g root ops/druzhok-backup /usr/local/sbin/druzhok-backup                          # when it changed
+sudo install -m 0755 -o root -g root ops/druzhok-backup /usr/local/sbin/druzhok-backup                          # when it changed; its S3 keys live in /etc/druzhok-backup/s3.env since 2026-12 (its first run moves /etc/druzhok/backup-s3.env there; check `sudo ls /etc/druzhok-backup` after the next hourly run)
 sudo install -m 0755 -o root -g root ops/druzhok-ctl /usr/local/sbin/druzhok-ctl                                # when it changed
 sudo install -m 0755 -o root -g root ops/nft-apply-confirm.sh /usr/local/sbin/nft-apply-confirm                  # when it changed
 sudo install -m 0644 ops/bot-netns@.service /etc/systemd/system/bot-netns@.service && sudo systemctl daemon-reload   # when it changed
