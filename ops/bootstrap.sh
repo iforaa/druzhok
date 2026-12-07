@@ -140,6 +140,7 @@ step "fetch worker venv (trafilatura + pymupdf for druzhok's page reader)"
 apt-get install -y -q --no-install-recommends python3-venv >/dev/null
 python3 -m venv /opt/druzhok-fetch/.venv
 /opt/druzhok-fetch/.venv/bin/pip install -q -r "$OPS/../apps/druzhok/priv/fetch-worker/requirements.txt"
+/opt/druzhok-fetch/.venv/bin/pip install -q --no-deps -r "$OPS/../apps/druzhok/priv/fetch-worker/requirements-nodeps.txt"
 mkdir -p /etc/druzhok
 grep -q '^FETCH_WORKER_BIN=' /etc/druzhok/druzhok.env 2>/dev/null || echo 'FETCH_WORKER_BIN=/opt/druzhok-fetch/.venv/bin/python' >> /etc/druzhok/druzhok.env
 

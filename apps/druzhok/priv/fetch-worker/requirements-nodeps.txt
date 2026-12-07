@@ -1,0 +1,4 @@
+# Installed with --no-deps. pymupdf 2.x declares pymupdf4llm, pymupdf-layout, onnxruntime and numpy,
+# which the worker never imports (it only reads text); the core module works without them.
+# 2.2 bundles MuPDF 1.28.6 (fixes CVE-2026-25556, CVE-2026-3308, CVE-2026-112036).
+pymupdf==2.2

@@ -12,6 +12,11 @@ import json
 import re
 import struct
 import sys
+import warnings
+
+# trafilatura 2.4 imports urllib3's SOCKS support, which warns on every start
+# without PySocks. The worker has no network, so the warning is only log noise.
+warnings.filterwarnings("ignore", message="SOCKS support in urllib3")
 
 import trafilatura
 from lxml import etree
