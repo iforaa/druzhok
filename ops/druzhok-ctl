@@ -1074,31 +1074,46 @@ sandbox_post() {
 # own (take_copy) and the bot's file goes: never moved, as the bot may hold it
 # open, and its writes to a file made root's would count in no one's quota
 # (a bot filling /data). The stage dir is the bot's, so only a plain file is
-# read, never through a link, and only as many bytes as it had when opened.
+# read, never through a link, and no more than the blocks it really holds: a
+# sparse file (a size with no blocks behind it, outside the bot's quota) is
+# refused, or root would write its holes out as zeros.
 take_copy() {
   "$PYTHON" -I -c '
 import os, stat, sys
 src, dest = sys.argv[1], sys.argv[2]
-fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-st = os.fstat(fd)
+try:
+    fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    st = os.fstat(fd)
+except OSError as e:
+    sys.exit("cannot open the staged copy: %s" % e.strerror)
+# Other names for it do not matter: root takes its bytes, never the file.
 if not stat.S_ISREG(st.st_mode):
-    sys.exit("not a plain file")
+    sys.exit("the staged copy is not a plain file")
+# What the bot really has on disk, in its quota. A dense file has at least
+# its size in blocks; one block of slack for a short tail.
+if st.st_size > st.st_blocks * 512 + 4096:
+    sys.exit("the staged copy is sparse (%d bytes in %d blocks)" % (st.st_size, st.st_blocks))
 tmp = "%s.tmp-%d" % (dest, os.getpid())
-out = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+try:
+    out = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+except OSError as e:
+    sys.exit("cannot write %s: %s" % (tmp, e.strerror))
 try:
     left = st.st_size
     while left > 0:
         chunk = os.read(fd, min(left, 1 << 20))
         if not chunk:
             break
-        os.write(out, chunk)
+        view = memoryview(chunk)
+        while view:
+            view = view[os.write(out, view):]
         left -= len(chunk)
     os.fsync(out)
     os.close(out)
     os.rename(tmp, dest)
-except BaseException:
+except OSError as e:
     os.unlink(tmp)
-    raise
+    sys.exit("copying failed: %s" % e.strerror)
 ' "$1" "$2"
 }
 
@@ -1131,9 +1146,10 @@ db_copy() {
   if [ "$rc" -ne 0 ]; then rm -f -- "$stage/$tmp"; die "db-copy: could not copy $src"; fi
   rm -f -- "$dest"
   rc=0
-  take_copy "$stage/$tmp" "$dest" 2>/dev/null || rc=$?
+  local why
+  why=$(take_copy "$stage/$tmp" "$dest" 2>&1) || rc=$?
   rm -f -- "$stage/$tmp"
-  [ "$rc" -eq 0 ] || die "db-copy: the copy of $src is not a plain file"
+  [ "$rc" -eq 0 ] || die "db-copy: the copy of $src not taken: ${why:-take_copy exited $rc}"
   chmod 0600 "$dest"
 }
 

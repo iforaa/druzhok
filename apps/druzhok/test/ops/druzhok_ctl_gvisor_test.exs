@@ -72,6 +72,7 @@ defmodule Druzhok.Ops.DruzhokCtlGvisorTest do
       held) printf 'SQLite format 3' > "$4"; ln -f "$4" #{dir}/held ;;
       link) ln -s #{dir}/victim.db "$4" ;;
       fifo) mkfifo "$4" ;;
+      sparse) printf 'SQLite format 3' > "$4"; truncate -s 1G "$4" ;;
       *) printf 'SQLite format 3' > "$4" ;;
     esac
     """)
@@ -843,7 +844,7 @@ defmodule Druzhok.Ops.DruzhokCtlGvisorTest do
       assert File.ls!(Path.join(dir, "sandbox-stage/kot")) == []
     end
 
-    for mode <- ~w(link fifo) do
+    for {mode, why} <- [{"link", "cannot open"}, {"fifo", "not a plain file"}, {"sparse", "is sparse"}] do
       test "db-copy refuses a #{mode} left in the stage dir, reads nothing through it", %{dir: dir} do
         image(dir)
         gctl(dir, ~w(start kot))
@@ -855,7 +856,7 @@ defmodule Druzhok.Ops.DruzhokCtlGvisorTest do
         dest = Path.join(dir, "out/state.db")
         task = Task.async(fn -> gctl(dir, ["db-copy", "kot", src, dest]) end)
         assert {out, 1, _} = Task.await(task, 20_000)
-        assert out =~ "not a plain file"
+        assert out =~ unquote(why)
         refute File.exists?(dest)
         assert File.ls!(Path.join(dir, "out")) == []
         assert File.ls!(Path.join(dir, "sandbox-stage/kot")) == []
