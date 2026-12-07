@@ -102,6 +102,19 @@ hand_back() {
   chown -h -R -P "$uid" -- "$1" 2>/dev/null || true
 }
 
+# Hand the job dir to <owner> and close it to everyone else, never through a
+# link. The jobs root is root:druzhok 0771, so druzhok can rename the dir away
+# and put a link in its place at any moment, also right after the checks: chmod
+# would follow it. The dir is entered once, checked to be the one named, and
+# everything after acts on "." (the dir itself, whatever its name points to now).
+take_job() {
+  local job=$1 owner=$2
+  cd -P -- "$job" 2>/dev/null && [ "$(pwd -P)" = "$job" ] || die "job dir moved"
+  chown -h -R -P -- "$owner" .
+  chmod 0700 .
+  cd /
+}
+
 job_re='^/var/lib/cleo-audio/jobs/([A-Za-z0-9_-]{16,})$'
 
 if [ "${1:-}" = --stop ]; then
@@ -130,8 +143,7 @@ mapfile -t inputs < <(find "$job/in" -mindepth 1 -maxdepth 1)
 [ -z "$(find "$job" -mindepth 1 -type l -print -quit)" ] || die "links in the job dir"
 [ -z "$(find "$job/out" -mindepth 1 -print -quit)" ] || die "output dir not empty"
 
-chown -h -R -P "$USER_NAME:$USER_NAME" -- "$job"
-chmod 0700 "$job"
+take_job "$job" "$USER_NAME:$USER_NAME"
 # systemd-run --wait returns when the unit is gone, so by any exit from here
 # on nothing runs as cleo-audio in the dir.
 trap 'hand_back "$job"' EXIT
