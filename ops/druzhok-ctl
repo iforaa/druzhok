@@ -151,6 +151,12 @@ root="$TENANTS/$name"
 envf="$ENVDIR/$name.env"
 
 user_exists() { id -u "$user" >/dev/null 2>&1; }
+# Whether $envf is a bot's env file: every one carries the bot's token
+# (Druzhok.Runtime.Hermes), and nothing else in $ENVDIR does (druzhok.env, the
+# old backup keys). create and destroy act on $envf as root, and the druzhok
+# user may run them with any name, so without the bot's user they only touch
+# a file that is a bot's (one a destroy that died half way left behind).
+bot_envf() { [ -f "$envf" ] && [ ! -L "$envf" ] && grep -q '^TELEGRAM_BOT_TOKEN=' "$envf"; }
 uid_of()      { id -u "$user"; }
 
 write_env() {
@@ -1209,6 +1215,11 @@ fi
 
 case "$cmd" in
   create)
+    # Without its user, the name's env file may only be absent or a bot's left
+    # behind (bot_envf): anything else in $ENVDIR is not create's to overwrite.
+    if ! user_exists && { [ -e "$envf" ] || [ -L "$envf" ]; } && ! bot_envf; then
+      die "$envf exists but $user does not: not a bot's, refusing to overwrite it"
+    fi
     if ! user_exists; then
       useradd --system --no-create-home --shell /usr/sbin/nologin --home-dir "$root" "$user"
     fi
@@ -1371,7 +1382,9 @@ case "$cmd" in
       -- "$@" 2>&1
     ;;
   destroy)
+    had_user=no
     if user_exists; then
+      had_user=yes
       systemctl stop "$unit" 2>/dev/null || true
       systemctl reset-failed "$unit" 2>/dev/null || true
       nft_del
@@ -1402,7 +1415,11 @@ case "$cmd" in
     netns_release
     nft_persist
     remove_bind_lock
-    rm -f "$envf"
+    if [ "$had_user" = yes ] || bot_envf; then
+      rm -f "$envf"
+    elif [ -e "$envf" ] || [ -L "$envf" ]; then
+      echo "druzhok-ctl: kept $envf: $user does not exist and it is not a bot's env file" >&2
+    fi
     ;;
   purge)
     # /data/tenants is root's, so druzhok cannot remove a tenant dir itself.

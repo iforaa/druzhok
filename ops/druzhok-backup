@@ -33,7 +33,13 @@
 set -euo pipefail
 
 CONF=/etc/druzhok
-KEYS=$CONF/backup-s3.env
+# The S3 keys live in their own root-only dir, not in $CONF: `druzhok-ctl
+# create <name>` writes $CONF/<name>.env, and the druzhok user may run it, so a
+# file there must never decide what root does. The old place is migrated once
+# (migrate_keys).
+KEYDIR=/etc/druzhok-backup
+KEYS=$KEYDIR/s3.env
+OLD_KEYS=$CONF/backup-s3.env
 export RESTIC_REPOSITORY=s3:https://s3.ru1.storage.beget.cloud/71e89eb48ab5-druzhok-backups
 export RESTIC_PASSWORD_FILE=$CONF/backup-password
 export RESTIC_CACHE_DIR=/var/cache/restic
@@ -58,9 +64,42 @@ check_helper() {
     || die "$SQLITE_COPY is missing, not root's or writable by others: install it (CLAUDE.md, deploy recipe)"
 }
 
+# Keys still at the old place: moved once, on the first run after the deploy
+# that brought this script, so a deploy that skipped the move does not stop the
+# backups. Only a root-owned 0600 regular file is moved (what set-keys wrote,
+# or a druzhok-ctl env file, which load_keys below then refuses or reads as
+# text: never as code).
+migrate_keys() {
+  [ ! -e "$KEYS" ] && [ ! -L "$KEYS" ] || return 0
+  [ -f "$OLD_KEYS" ] && [ ! -L "$OLD_KEYS" ] || return 0
+  [ "$(stat -c %u "$OLD_KEYS")" = 0 ] && [ $(( 0$(stat -c %a "$OLD_KEYS") & 077 )) = 0 ] \
+    || die "$OLD_KEYS is not root's and 0600: check it, then move it to $KEYS by hand"
+  install -d -m 0700 -o root -g root "$KEYDIR"
+  mv "$OLD_KEYS" "$KEYS"
+  echo "druzhok-backup: moved $OLD_KEYS to $KEYS" >&2
+}
+
+# The keys file is read, never sourced: only the two key lines are taken, as
+# plain text (no shell expansion; split at the first `=` by hand, since
+# `IFS='=' read` drops a value's single trailing `=`), and anything else in it
+# fails the run.
 load_keys() {
-  [ -r "$KEYS" ] || die "no $KEYS: run druzhok-backup set-keys"
-  set -a; . "$KEYS"; set +a
+  migrate_keys
+  [ -f "$KEYS" ] && [ ! -L "$KEYS" ] || die "no $KEYS: run druzhok-backup set-keys"
+  [ "$(stat -c %u "$KEYS")" = 0 ] && [ $(( 0$(stat -c %a "$KEYS") & 077 )) = 0 ] \
+    || die "$KEYS must be root's and 0600"
+  local line k v
+  unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY
+  while IFS= read -r line || [ -n "$line" ]; do
+    [ -n "$line" ] || continue
+    case $line in *=*) ;; *) die "unexpected line in $KEYS" ;; esac
+    k=${line%%=*} v=${line#*=}
+    case $k in
+      AWS_ACCESS_KEY_ID|AWS_SECRET_ACCESS_KEY) export "$k=$v" ;;
+      *) die "unexpected line in $KEYS" ;;
+    esac
+  done < "$KEYS"
+  [ -n "${AWS_ACCESS_KEY_ID:-}" ] && [ -n "${AWS_SECRET_ACCESS_KEY:-}" ] || die "$KEYS lacks a key"
   [ -r "$RESTIC_PASSWORD_FILE" ] || die "no $RESTIC_PASSWORD_FILE"
 }
 
@@ -142,7 +181,7 @@ nightly() {
     --exclude "$TENANTS/**/*.db" --exclude "$TENANTS/**/*.db-wal" \
     --exclude "$TENANTS/**/*.db-shm" --exclude "$TENANTS/**/*.db-journal" \
     --exclude '*.lock' --exclude '*.sock' --exclude '*.pid' \
-    --exclude "$CONF/backup-password" --exclude "$KEYS" \
+    --exclude "$CONF/backup-password" --exclude "$KEYS" --exclude "$OLD_KEYS" \
     "$TENANTS" "$STAGE" "$CONF" /etc/caddy
   rm -rf "$STAGE"
   install -d -m 0755 "$STATE"
@@ -180,7 +219,9 @@ set_keys() {
   read -r -p "S3 access key: " a
   read -r -s -p "S3 secret key: " s; echo
   [ -n "$a" ] && [ -n "$s" ] || die "both keys are needed"
+  case $a$s in *[$'\n\r']*) die "a key cannot hold a line break" ;; esac
   umask 077
+  install -d -m 0700 -o root -g root "$KEYDIR"
   printf 'AWS_ACCESS_KEY_ID=%s\nAWS_SECRET_ACCESS_KEY=%s\n' "$a" "$s" > "$KEYS"
   chmod 0600 "$KEYS"
   if [ ! -s "$RESTIC_PASSWORD_FILE" ]; then

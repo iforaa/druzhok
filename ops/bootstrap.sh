@@ -242,7 +242,12 @@ for u in druzhok-backup.service druzhok-backup.timer druzhok-backup-db.service d
   install -m 0644 -o root -g root "$OPS/$u" "/etc/systemd/system/$u"
 done
 systemctl daemon-reload
-if [ -s /etc/druzhok/backup-s3.env ]; then
+# The keys moved out of /etc/druzhok (druzhok-ctl writes <name>.env there).
+if [ -e /etc/druzhok/backup-s3.env ] && [ ! -e /etc/druzhok-backup/s3.env ]; then
+  install -d -m 0700 -o root -g root /etc/druzhok-backup
+  mv /etc/druzhok/backup-s3.env /etc/druzhok-backup/s3.env
+fi
+if [ -s /etc/druzhok-backup/s3.env ]; then
   systemctl enable --now druzhok-backup.timer druzhok-backup-db.timer
 else
   echo "!! run 'sudo druzhok-backup set-keys', then 'systemctl enable --now druzhok-backup.timer druzhok-backup-db.timer'"

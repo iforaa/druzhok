@@ -258,15 +258,74 @@ defmodule Druzhok.Ops.DruzhokCtlTest do
     assert out =~ "reserved bot name"
   end
 
+  # The druzhok user may run `create` with any name, so a name whose env file is
+  # some other root file (the old backup keys, sourced by root) must not let it
+  # be overwritten: that was druzhok -> root.
+  describe "create with no bot user" do
+    test "refuses to overwrite an env file that is not a bot's, and leaves it as it was", %{dir: dir} do
+      envdir = Path.join(dir, "etc")
+      File.mkdir_p!(envdir)
+      keys = Path.join(envdir, "backup-s3.env")
+      File.write!(keys, "AWS_ACCESS_KEY_ID=a\nAWS_SECRET_ACCESS_KEY=b\n")
+
+      {out, code} =
+        ctl(Path.join(dir, "tenants"), false, ["create", "backup-s3"], envdir: envdir, stdin: ~S<A="$(id)">)
+
+      assert code == 1
+      assert out =~ "refusing to overwrite"
+      assert File.read!(keys) == "AWS_ACCESS_KEY_ID=a\nAWS_SECRET_ACCESS_KEY=b\n"
+    end
+
+    test "refuses a dangling symlink in its place", %{dir: dir} do
+      envdir = Path.join(dir, "etc")
+      File.mkdir_p!(envdir)
+      File.ln_s!(Path.join(dir, "nowhere"), Path.join(envdir, "kot.env"))
+
+      assert {out, 1} = ctl(Path.join(dir, "tenants"), false, ["create", "kot"], envdir: envdir)
+      assert out =~ "refusing to overwrite"
+      refute File.exists?(Path.join(dir, "nowhere"))
+    end
+  end
+
+  # create and destroy touch a user-less name's env file only when it is a bot's.
+  test "bot_envf: only a regular file with the bot's token line", %{dir: dir} do
+    [fun] = Regex.run(~r/^bot_envf\(\) \{[^\n]*\}\n/m, File.read!(@ctl))
+    envf = Path.join(dir, "x.env")
+
+    check = fn ->
+      {_, code} = System.cmd("bash", ["-c", "envf=#{envf}\n#{fun}bot_envf"], stderr_to_stdout: true)
+      code == 0
+    end
+
+    refute check.()
+    File.write!(envf, ~s<TELEGRAM_BOT_TOKEN="1:x"\nTZ="UTC"\n>)
+    assert check.()
+    File.write!(envf, "AWS_ACCESS_KEY_ID=a\n")
+    refute check.()
+    File.write!(Path.join(dir, "real.env"), ~s<TELEGRAM_BOT_TOKEN="1:x"\n>)
+    File.rm!(envf)
+    File.ln_s!(Path.join(dir, "real.env"), envf)
+    refute check.()
+  end
+
   # The script with its root check off, /data/tenants moved to `tenants` and
   # `id` answering for a bot user that is there (`exists`) or not.
-  defp ctl(tenants, exists, args) do
+  defp ctl(tenants, exists, args, opts \\ []) do
     script =
       File.read!(@ctl)
       # the PATH a root run pins; the stubs here are found on the test PATH
       |> String.replace(~r/^export PATH=.*$/m, "")
       |> String.replace(~S<[ "$(id -u)" -eq 0 ] || die "must run as root">, "")
       |> String.replace("TENANTS=/data/tenants", "TENANTS=#{tenants}")
+      |> then(fn s ->
+        if d = opts[:envdir], do: String.replace(s, "ENVDIR=/etc/druzhok", "ENVDIR=#{d}"), else: s
+      end)
+
+    script =
+      case opts[:stdin] do
+        nil -> script
+        input -> "exec <<'STDIN'\n#{input}\nSTDIN\n" <> script
+      end
 
     script = "id() { #{if exists, do: "echo 1234", else: "return 1"}; }\n" <> script
     System.cmd("bash", ["-c", script, "druzhok-ctl" | args], stderr_to_stdout: true)
