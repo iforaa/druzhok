@@ -33,7 +33,12 @@
 set -euo pipefail
 
 CONF=/etc/druzhok
-KEYS=$CONF/backup-s3.env
+# The S3 keys live in their own root-only dir, not in $CONF: `druzhok-ctl
+# create <name>` writes $CONF/<name>.env, and the druzhok user may run it, so a
+# file there must never decide what root does. The old place is refused below.
+KEYDIR=/etc/druzhok-backup
+KEYS=$KEYDIR/s3.env
+OLD_KEYS=$CONF/backup-s3.env
 export RESTIC_REPOSITORY=s3:https://s3.ru1.storage.beget.cloud/71e89eb48ab5-druzhok-backups
 export RESTIC_PASSWORD_FILE=$CONF/backup-password
 export RESTIC_CACHE_DIR=/var/cache/restic
@@ -58,9 +63,25 @@ check_helper() {
     || die "$SQLITE_COPY is missing, not root's or writable by others: install it (CLAUDE.md, deploy recipe)"
 }
 
+# The keys file is read, never sourced: only the two key lines are taken, as
+# plain text (no shell expansion), and anything else in it fails the run.
 load_keys() {
-  [ -r "$KEYS" ] || die "no $KEYS: run druzhok-backup set-keys"
-  set -a; . "$KEYS"; set +a
+  if [ ! -e "$KEYS" ] && [ -e "$OLD_KEYS" ]; then
+    die "keys still in $OLD_KEYS: install -d -m 0700 $KEYDIR && mv $OLD_KEYS $KEYS"
+  fi
+  [ -f "$KEYS" ] && [ ! -L "$KEYS" ] || die "no $KEYS: run druzhok-backup set-keys"
+  [ "$(stat -c %u "$KEYS")" = 0 ] && [ $(( 0$(stat -c %a "$KEYS") & 077 )) = 0 ] \
+    || die "$KEYS must be root's and 0600"
+  local k v
+  unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY
+  while IFS='=' read -r k v || [ -n "$k" ]; do
+    case $k in
+      AWS_ACCESS_KEY_ID|AWS_SECRET_ACCESS_KEY) export "$k=$v" ;;
+      '') ;;
+      *) die "unexpected line in $KEYS" ;;
+    esac
+  done < "$KEYS"
+  [ -n "${AWS_ACCESS_KEY_ID:-}" ] && [ -n "${AWS_SECRET_ACCESS_KEY:-}" ] || die "$KEYS lacks a key"
   [ -r "$RESTIC_PASSWORD_FILE" ] || die "no $RESTIC_PASSWORD_FILE"
 }
 
@@ -142,7 +163,7 @@ nightly() {
     --exclude "$TENANTS/**/*.db" --exclude "$TENANTS/**/*.db-wal" \
     --exclude "$TENANTS/**/*.db-shm" --exclude "$TENANTS/**/*.db-journal" \
     --exclude '*.lock' --exclude '*.sock' --exclude '*.pid' \
-    --exclude "$CONF/backup-password" --exclude "$KEYS" \
+    --exclude "$CONF/backup-password" --exclude "$KEYS" --exclude "$OLD_KEYS" \
     "$TENANTS" "$STAGE" "$CONF" /etc/caddy
   rm -rf "$STAGE"
   install -d -m 0755 "$STATE"
@@ -180,7 +201,9 @@ set_keys() {
   read -r -p "S3 access key: " a
   read -r -s -p "S3 secret key: " s; echo
   [ -n "$a" ] && [ -n "$s" ] || die "both keys are needed"
+  case $a$s in *[$'\n\r']*) die "a key cannot hold a line break" ;; esac
   umask 077
+  install -d -m 0700 -o root -g root "$KEYDIR"
   printf 'AWS_ACCESS_KEY_ID=%s\nAWS_SECRET_ACCESS_KEY=%s\n' "$a" "$s" > "$KEYS"
   chmod 0600 "$KEYS"
   if [ ! -s "$RESTIC_PASSWORD_FILE" ]; then

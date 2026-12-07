@@ -1209,6 +1209,12 @@ fi
 
 case "$cmd" in
   create)
+    # A new bot's env file must not exist yet: one that does without its user
+    # is some other file in $ENVDIR (or a destroy that died half way, which
+    # the operator clears by hand), and create would overwrite it as root.
+    if ! user_exists && { [ -e "$envf" ] || [ -L "$envf" ]; }; then
+      die "$envf exists but $user does not: not a bot's, refusing to overwrite it"
+    fi
     if ! user_exists; then
       useradd --system --no-create-home --shell /usr/sbin/nologin --home-dir "$root" "$user"
     fi
