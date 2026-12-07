@@ -240,23 +240,58 @@ set_keys() {
 # Restores one bot into <dir>/<bot>, with its database copies put back where
 # the bot keeps them. It does not touch the live bot: stop it and swap dirs by
 # hand once the result looks right.
+#
+# The restored tree is the bot's own and may hold links it made, also where a
+# directory was when its database was staged (a bot can swap `x/` for a link
+# to /data/druzhok between the copy and the upload), and cp follows a link in
+# any part of its target. Root puts each database back only through a path
+# with no link in it (no_link_path); one that has a link is left out and named,
+# and the run exits 1. <dir> must be outside $TENANTS, so no running bot can
+# change the tree while root writes into it.
+
+# Whether <base>/<rel> names a place with no link in it: <base> and every part
+# of <rel> are not links, every part but the last is a directory, and the last
+# is not one (it may be missing: cp makes it). No "", "." or ".." part.
+no_link_path() {
+  local p=$1 rest=$2 part
+  [ ! -L "$p" ] && [ -d "$p" ] || return 1
+  while [ -n "$rest" ]; do
+    part=${rest%%/*}
+    if [ "$part" = "$rest" ]; then rest=; else rest=${rest#*/}; fi
+    case $part in ''|.|..) return 1 ;; esac
+    p=$p/$part
+    [ ! -L "$p" ] || return 1
+    if [ -n "$rest" ]; then [ -d "$p" ] || return 1; else [ ! -d "$p" ] || return 1; fi
+  done
+}
+
 restore_bot() {
   local bot=${1:?bot} dir=${2:?dir} snap=${3:-latest}
   case $bot in */*|.*|'') die "bad bot name" ;; esac
+  dir=$(cd -- "$dir" 2>/dev/null && pwd -P) || die "no such dir: $2"
+  case $dir/ in "$TENANTS"/*) die "restore outside $TENANTS: a running bot can reach $dir" ;; esac
   load_keys
-  [ ! -e "$dir/$bot" ] || die "$dir/$bot exists"
+  [ ! -e "$dir/$bot" ] && [ ! -L "$dir/$bot" ] || die "$dir/$bot exists"
   local tmp; tmp=$(mktemp -d "$dir/.restore.XXXXXX")
   restic restore "$snap" --tag nightly --target "$tmp" \
     --include "$TENANTS/$bot" --include "$STAGE/tenants/$bot"
   mv "$tmp$TENANTS/$bot" "$dir/$bot"
+  local skipped=0 f dest
   if [ -d "$tmp$STAGE/tenants/$bot" ]; then
-    (cd "$tmp$STAGE/tenants/$bot" && find . -type f -name '*.db' -print0) |
-      while IFS= read -r -d '' f; do
-        cp "$tmp$STAGE/tenants/$bot/$f" "$dir/$bot/$f"
-      done
+    while IFS= read -r -d '' f; do
+      f=${f#./}
+      dest=$dir/$bot/$f
+      if no_link_path "$dir/$bot" "$f"; then
+        cp -- "$tmp$STAGE/tenants/$bot/$f" "$dest"
+      else
+        echo "druzhok-backup: left out $f: a link in its path in the restored tree" >&2
+        skipped=$((skipped + 1))
+      fi
+    done < <(cd "$tmp$STAGE/tenants/$bot" && find . -type f -name '*.db' -print0)
   fi
   rm -rf "$tmp"
-  echo "Restored $bot ($snap) into $dir/$bot. Owner: chown -R bot-$bot:bot-$bot before use."
+  echo "Restored $bot ($snap) into $dir/$bot. Owner: chown -h -R bot-$bot:bot-$bot before use."
+  [ "$skipped" = 0 ] || die "$skipped database(s) left out, see above: the tree's own copies stay"
 }
 
 case ${1:-} in
