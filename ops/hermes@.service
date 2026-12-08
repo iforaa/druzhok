@@ -56,9 +56,10 @@ BindReadOnlyPaths=/data/opt
 BindPaths=/data/tenants/%i
 # /run and /var hold other units' names, logs, host state. Kept: the socket
 # READY=1 and the watchdog go to. Where /etc/resolv.conf links to, the bots'
-# own resolver file (ops/bot-net/resolv.conf: the stub on the gateway
-# 10.77.0.1, which a bot in its own netns reaches and one in the host's has
-# locally); its path holds no "druzhok", since mountinfo shows it. A bot with
+# own resolver file (ops/bot-net/resolv.conf: bot-dns on the gateway
+# 10.77.0.1, api.telegram.org only, which a bot in its own netns reaches and
+# one in the host's has locally); its path holds no "druzhok", since mountinfo
+# shows it. A bot with
 # BOT_NET_ADDR runs in /run/netns/<name>: druzhok-ctl's netns.conf drop-in
 # adds NetworkNamespacePath= and bot-netns@.service. PrivateTmp still gives a
 # private /var/tmp.

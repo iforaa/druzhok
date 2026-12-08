@@ -35,11 +35,14 @@ Always use `/my-commit` for committing changes.
   30 min of drain it is stopped anyway and the last chat is told. `StartGate`'s memory check is skipped. `max_bots` and
   `min_free_disk_mb` refuse creation (operator exempt). Every bot gets `HERMES_CRON_ONESHOT_LATE_S=86400`.
 - **Never set HTTP_PROXY/HTTPS_PROXY for bots** — breaks multipart uploads.
-- **Bot users have no internet**: `ops/nftables-druzhok.nft` allows only the proxy, DNS and Telegram's CIDRs. Anything a bot needs from the web goes through the proxy (search, `/v2/scrape`).
+- **Bot users have no internet**: `ops/nftables-druzhok.nft` allows only the proxy, DNS (`bot-dns`, `api.telegram.org` only) and Telegram's CIDRs. Anything a bot needs from the web goes through the proxy (search, `/v2/scrape`).
 - **A bot may have its own network** (`instances.net_isolated`, `Druzhok.BotNet`, gVisor phase 1): netns `/run/netns/<name>`, veth `vb<id>`,
   address `10.78.<id div 256>.<id rem 256>/32` (its identity), gateway `10.77.0.1` on the dummy `druzhok0` (and, scope link, on each
   `vb<id>`, so the host's ARP to a bot never names a host address) where druzhok (`PHX_BIND_ALL=1`,
-  0.0.0.0:4000) and resolved (`DNSStubListenerExtra`) answer. `BOT_NET_ADDR` in the env file makes `druzhok-ctl` write the drop-in
+  0.0.0.0:4000) and `bot-dns.service` answer (dnsmasq from `dnsmasq-base`, `ops/bot-net/bot-dns.conf` at `/usr/local/share/bot-net/`, system user
+  `cleo-dns` (never nobody, gVisor's sandbox uid, nor a `bot-*` name, which `druzhok-ctl` would put in `bot_uids`): `api.telegram.org` alone forwarded to resolved's `127.0.0.53`, its subdomains NXDOMAIN, every
+  other name REFUSED, no CHAOS answers, no query log; resolved's stubs stay druzhok's own, which needs every name, and are not in `resolvers4`;
+  `bot_in` drops an isolated bot's DNS over 50 packets/s, burst 100; a host-netns bot is not metered). `BOT_NET_ADDR` in the env file makes `druzhok-ctl` write the drop-in
   `hermes@<name>.service.d/netns.conf` (`Requires=bot-netns@<name>`, `NetworkNamespacePath=`) and run `exec` in the netns; `bot-netns@` stays up across
   stops and sleeps. The switch is stored only (`ops/druzhok set <bot> net_isolated=true`: no restart, no wake): restart the bot when idle.
   What must match the running bot reads `started_net_isolated` (the relay posts to `<addr>:<port>` without `ListenerOwner`; `DocsAuth` knows the bot
@@ -362,6 +365,8 @@ sudo install -m 0755 -o root -g root ops/druzhok-backup /usr/local/sbin/druzhok-
 sudo install -m 0755 -o root -g root ops/druzhok-ctl /usr/local/sbin/druzhok-ctl                                # when it changed
 sudo install -m 0755 -o root -g root ops/nft-apply-confirm.sh /usr/local/sbin/nft-apply-confirm                  # when it changed
 sudo install -m 0644 ops/bot-netns@.service /etc/systemd/system/bot-netns@.service && sudo systemctl daemon-reload   # when it changed
+sudo dnsmasq --test --conf-file=ops/bot-net/bot-dns.conf && sudo install -m 0644 ops/bot-net/bot-dns.conf /usr/local/share/bot-net/bot-dns.conf && sudo systemctl restart bot-dns   # when it changed
+sudo install -m 0644 ops/bot-net/bot-dns.service /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl restart bot-dns   # when it changed
 sudo install -m 0755 -o root -g root ops/soffice-shim /usr/local/bin/soffice && sudo ln -sfn soffice /usr/local/bin/libreoffice
 # once, before the first deploy with the document converter (bootstrap.sh does the same on a new box):
 #   sudo apt-get install -y --no-install-recommends libreoffice-core-nogui libreoffice-writer-nogui libreoffice-calc-nogui \
@@ -384,7 +389,9 @@ sudo install -m 0755 -o root -g root ops/soffice-shim /usr/local/bin/soffice && 
 #   sudo ops/druzhok settings set bot_creation=closed
 #   sudo install -m 0644 ops/systemd-network/50-druzhok0.netdev ops/systemd-network/50-druzhok0.network /etc/systemd/network/ && sudo networkctl reload
 #   ip -4 addr show dev druzhok0            # 10.77.0.1/32
-#   sudo install -d /etc/systemd/resolved.conf.d && sudo install -m 0644 ops/bot-net/resolved-bot-net.conf /etc/systemd/resolved.conf.d/bot-net.conf && sudo systemctl restart systemd-resolved
+#   sudo apt-get install -y --no-install-recommends dnsmasq-base && sudo useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin cleo-dns
+#   sudo install -D -m 0644 ops/bot-net/bot-dns.conf /usr/local/share/bot-net/bot-dns.conf
+#   sudo install -m 0644 ops/bot-net/bot-dns.service /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable --now bot-dns
 #   sudo install -D -m 0644 ops/bot-net/resolv.conf /usr/local/share/bot-net/resolv.conf
 #   (bot-netns@.service, druzhok-ctl, nft-apply-confirm: the "when it changed" lines above)
 #   sudo nft list set inet druzhok bot_uids; sudo nft list set inet druzhok bot_webhook     # note them
@@ -398,6 +405,25 @@ sudo install -m 0755 -o root -g root ops/soffice-shim /usr/local/bin/soffice && 
 #   sudo install -m 0644 ops/hermes@.service /etc/systemd/system/ && sudo systemctl daemon-reload;
 #   sudo install -m 0644 ops/druzhok.service /etc/systemd/system/ && sudo systemctl daemon-reload (PHX_BIND_ALL=1);
 #   the restart below, `ss -ltn` shows 0.0.0.0:4000; only then the soffice-shim line above.
+# once, the move from resolved's extra stub on 10.77.0.1 (it recursed every name: a tunnel out) to bot-dns, independent of
+# the druzhok restart (keep a second ssh session open). First check: `sqlite3 <db> 'select name from instances where active and not started_net_isolated'`
+# (host-netns bots lose 127.0.0.53/54 too, which their resolv.conf never names) and resolved's upstream (`resolvectl status`).
+#   sudo apt-get install -y --no-install-recommends dnsmasq-base        # the base package only: no distro dnsmasq.service
+#   sudo useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin cleo-dns   # its own uid: not nobody (gVisor's), not bot-* (bot_uids)
+#   sudo install -D -m 0644 ops/bot-net/bot-dns.conf /usr/local/share/bot-net/bot-dns.conf && sudo dnsmasq --test --conf-file=/usr/local/share/bot-net/bot-dns.conf
+#   sudo install -m 0644 ops/bot-net/bot-dns.service /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemd-analyze verify bot-dns.service
+#   a trial of the same unit on port 5354 (resolved still holds 53):
+#   sudo systemd-run --unit=bot-dns-trial -p CapabilityBoundingSet="CAP_NET_BIND_SERVICE CAP_SETUID CAP_SETGID" -p NoNewPrivileges=yes \
+#     -p ProtectSystem=strict -p ProtectHome=yes -p PrivateTmp=yes -p MemoryMax=64M -p TasksMax=8 \
+#     /usr/sbin/dnsmasq --keep-in-foreground --conf-file=/usr/local/share/bot-net/bot-dns.conf --port=5354
+#   dig @10.77.0.1 -p 5354 api.telegram.org (an A record); dig @10.77.0.1 -p 5354 example.com (REFUSED); sudo systemctl stop bot-dns-trial
+#   sudo install -m 0644 ops/nftables-druzhok.nft /etc/nftables.d/druzhok.nft.new && sudo druzhok-ctl nft-reload --confirm-timer
+#   sudo rm /etc/systemd/resolved.conf.d/bot-net.conf && sudo systemctl restart systemd-resolved && sudo systemctl enable --now bot-dns
+#   (a few seconds without bot DNS: hermes falls back to Telegram's fixed addresses); `sudo ss -lnup 'sport = :53'` shows dnsmasq on 10.77.0.1
+#   sudo ops/smoke.sh <operator's bot> (and a host-netns bot if any); a Telegram message and a file download by hand; then
+#   sudo nft-apply-confirm confirm inet druzhok && sudo rm /etc/nftables.d/druzhok.nft.new
+# Rollback: sudo systemctl disable --now bot-dns; printf '[Resolve]\nDNSStubListenerExtra=10.77.0.1\n' | sudo tee /etc/systemd/resolved.conf.d/bot-net.conf;
+#   sudo systemctl restart systemd-resolved; the nft table rolls back by itself unless confirmed (else nft-reload the previous file).
 sudo systemctl restart druzhok
 # once, on a box that still runs druzhok as ubuntu (cleo-demo was switched 2026-11-16). Until this is done the new
 # ops/druzhok, druzhok-run.sh and druzhok-migrate fail there with "setpriv: invalid user":

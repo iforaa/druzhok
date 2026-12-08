@@ -152,12 +152,28 @@ install -m 0644 "$OPS/systemd-network/50-druzhok0.network" /etc/systemd/network/
 networkctl reload
 for _ in $(seq 1 20); do ip -4 addr show dev druzhok0 2>/dev/null | grep -q 'inet 10\.77\.0\.1/32' && break; sleep 0.5; done
 ip -4 addr show dev druzhok0 | grep -q 'inet 10\.77\.0\.1/32' || { echo "!! druzhok0 has no 10.77.0.1"; exit 1; }
-# resolved binds its extra stub only to an address that exists: after druzhok0.
-install -d -m 0755 /etc/systemd/resolved.conf.d
-install -m 0644 "$OPS/bot-net/resolved-bot-net.conf" /etc/systemd/resolved.conf.d/bot-net.conf
-systemctl restart systemd-resolved
 install -d -m 0755 /usr/local/share/bot-net
 install -m 0644 -o root -g root "$OPS/bot-net/resolv.conf" /usr/local/share/bot-net/resolv.conf
+# The bots' resolver: dnsmasq on 10.77.0.1, api.telegram.org only (forwarded to
+# resolved's stub, which stays druzhok's own and answers every name). The base
+# package only: the distro's dnsmasq.service would answer everything.
+apt-get install -y -q --no-install-recommends dnsmasq-base >/dev/null
+# Not bot-*: druzhok-ctl puts every bot-* uid in bot_uids, whose DNS may go
+# only to 10.77.0.1, so dnsmasq's own lookups to 127.0.0.53 would be dropped.
+id -u cleo-dns >/dev/null 2>&1 || useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin cleo-dns
+install -m 0644 -o root -g root "$OPS/bot-net/bot-dns.conf" /usr/local/share/bot-net/bot-dns.conf
+/usr/sbin/dnsmasq --test --conf-file=/usr/local/share/bot-net/bot-dns.conf
+install -m 0644 "$OPS/bot-net/bot-dns.service" /etc/systemd/system/bot-dns.service
+# A box set up before bot-dns: resolved's extra stub on 10.77.0.1 recursed
+# every name and holds the port.
+if [ -e /etc/systemd/resolved.conf.d/bot-net.conf ]; then
+  rm -f /etc/systemd/resolved.conf.d/bot-net.conf
+  systemctl restart systemd-resolved
+fi
+systemctl daemon-reload
+# restart, not enable --now: a re-run must load a changed config.
+systemctl enable bot-dns.service
+systemctl restart bot-dns.service
 install -m 0644 "$OPS/bot-netns@.service" /etc/systemd/system/bot-netns@.service
 install -m 0755 -o root -g root "$OPS/nft-apply-confirm.sh" /usr/local/sbin/nft-apply-confirm
 
@@ -186,7 +202,7 @@ fi
 install -m 0644 "$OPS/sysctl/60-bot-net.conf" /etc/sysctl.d/60-bot-net.conf
 sysctl -q -p /etc/sysctl.d/60-bot-net.conf
 systemctl daemon-reload
-systemd-analyze verify /etc/systemd/system/hermes@.service /etc/systemd/system/bot-netns@.service /etc/systemd/system/druzhok.service || true
+systemd-analyze verify /etc/systemd/system/hermes@.service /etc/systemd/system/bot-netns@.service /etc/systemd/system/druzhok.service /etc/systemd/system/bot-dns.service || true
 
 step "panel save script"
 # Runs as each bot's uid (Druzhok.Panel.Editor): root's, so no bot can change it.

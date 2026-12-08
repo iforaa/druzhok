@@ -318,6 +318,101 @@ print(json.dumps(out))'
   echo "netns $name: $netaddr, gateway and Telegram only"
 fi
 
+# The bots' resolver (bot-dns.service, dnsmasq on 10.77.0.1): api.telegram.org
+# and nothing else, and resolved's stub on 127.0.0.53 (which recurses every
+# name) out of a bot's reach. As the bot, through exec, which runs in its netns
+# or sandbox (asleep too); a host-netns bot is held to the same by nft (uid).
+echo "== bot DNS"
+systemctl is-active --quiet bot-dns.service || { echo "bot-dns.service is not active"; exit 1; }
+cmp -s "$ops/bot-net/bot-dns.conf" /usr/local/share/bot-net/bot-dns.conf || { echo "/usr/local/share/bot-net/bot-dns.conf is missing or stale"; exit 1; }
+[ ! -e /etc/systemd/resolved.conf.d/bot-net.conf ] || { echo "resolved still answers on 10.77.0.1 (/etc/systemd/resolved.conf.d/bot-net.conf)"; exit 1; }
+dns_owner=$(ss -lnupH 'sport = :53' | awk '$4 == "10.77.0.1:53"' | grep -o '"[^"]*"' | sort -u | tr -d '"' | tr '\n' ' ')
+[ "$dns_owner" = "dnsmasq " ] || { echo "10.77.0.1:53 (udp) is answered by '${dns_owner:-nobody}', expected dnsmasq"; exit 1; }
+dns_user=$(ps -o user= -p "$(systemctl show -p MainPID --value bot-dns.service)" | tr -d ' ')
+[ "$dns_user" = cleo-dns ] || { echo "bot-dns runs as '$dns_user', expected cleo-dns"; exit 1; }
+[ "$(nft list set inet druzhok resolvers4 | tr -d ' \n' | sed -n 's/.*elements={\([^}]*\)}.*/\1/p')" = 10.77.0.1 ] ||
+  { echo "nft resolvers4 holds more than 10.77.0.1: nft-reload the current ops/nftables-druzhok.nft"; exit 1; }
+# The host keeps every name (the page fetcher).
+getent hosts example.com >/dev/null || { echo "the host itself no longer resolves example.com"; exit 1; }
+dnsprobe='
+import json, os, socket, struct, sys
+
+def ask(server, name, tcp, qtype=1, qclass=1):
+    qid = os.urandom(2)
+    q = qid + struct.pack(">HHHHH", 0x0100, 1, 0, 0, 0)
+    for label in name.rstrip(".").split("."):
+        q += bytes([len(label)]) + label.encode()
+    q += b"\0" + struct.pack(">HH", qtype, qclass)
+    try:
+        if tcp:
+            s = socket.create_connection((server, 53), timeout=3)
+            s.sendall(struct.pack(">H", len(q)) + q)
+            r = b""
+            while len(r) < 14:
+                c = s.recv(4096)
+                if not c:
+                    break
+                r += c
+            r = r[2:]
+        else:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(3)
+            s.sendto(q, (server, 53))
+            r = s.recv(4096)
+        s.close()
+    except socket.timeout:
+        return "timeout"
+    except OSError as e:
+        return "refused" if e.errno == 111 else "unreachable"
+    if len(r) < 12 or r[:2] != qid:
+        return "closed"
+    rcode, ancount = r[3] & 15, struct.unpack(">H", r[6:8])[0]
+    return "answer" if rcode == 0 and ancount > 0 else "rcode%d" % rcode
+
+out = {}
+for server, names in (("10.77.0.1", ["api.telegram.org", "example.com", "druzhok.oldey.dev", "localhost."]),
+                      ("127.0.0.53", ["api.telegram.org", "example.com"])):
+    for name in names:
+        for proto in ("udp", "tcp"):
+            out["%s %s %s" % (server, proto, name)] = ask(server, name, proto == "tcp")
+out["10.77.0.1 udp x.api.telegram.org"] = ask("10.77.0.1", os.urandom(4).hex() + ".api.telegram.org", False)
+out["10.77.0.1 udp CH TXT version.bind"] = ask("10.77.0.1", "version.bind", False, 16, 3)
+try:
+    socket.gethostbyname("api.telegram.org"); out["getent api.telegram.org"] = "answer"
+except OSError:
+    out["getent api.telegram.org"] = "failed"
+try:
+    socket.gethostbyname("example.com"); out["getent example.com"] = "answer"
+except OSError:
+    out["getent example.com"] = "failed"
+print(json.dumps(out))'
+dres=$(druzhok-ctl exec "$name" "$venv_bin/python" -I -c "$dnsprobe" || true)
+echo "$dres"
+case "$dres" in '{'*) ;; *) echo "the DNS probe did not run as the bot"; exit 1 ;; esac
+dfield() { printf '%s' "$dres" | "$venv_bin/python" -I -c 'import json, sys; print(json.load(sys.stdin).get(sys.argv[1], "missing"))' "$1"; }
+for key in "10.77.0.1 udp api.telegram.org" "10.77.0.1 tcp api.telegram.org" "getent api.telegram.org"; do
+  v=$(dfield "$key")
+  [ "$v" = answer ] || { echo "$key: $v, expected an answer"; exit 1; }
+done
+while IFS= read -r key; do
+  v=$(dfield "$key")
+  [ "$v" != answer ] && [ "$v" != missing ] || { echo "$key: $v, expected no answer"; exit 1; }
+done <<'KEYS'
+10.77.0.1 udp example.com
+10.77.0.1 tcp example.com
+10.77.0.1 udp druzhok.oldey.dev
+10.77.0.1 tcp druzhok.oldey.dev
+10.77.0.1 udp localhost.
+10.77.0.1 tcp localhost.
+127.0.0.53 udp api.telegram.org
+127.0.0.53 tcp api.telegram.org
+127.0.0.53 udp example.com
+127.0.0.53 tcp example.com
+10.77.0.1 udp x.api.telegram.org
+10.77.0.1 udp CH TXT version.bind
+KEYS
+[ "$(dfield "getent example.com")" = failed ] || { echo "the bot resolves example.com"; exit 1; }
+echo "api.telegram.org only (udp and tcp; no subdomains, no CHAOS), resolved's stub out of reach"
+
 # A bot on its own minimal root (gVisor phase 2, ops/build-root): only its own
 # name, no host software, no druzhok in what it can read. As the bot, in its
 # unit's namespaces (exec when asleep, which runs on the same root).
