@@ -577,6 +577,18 @@ echo "== mnemosyne embeddings allowed on loopback and the bots' gateway"
 "$venv_bin/python" "$ops/patch-mnemosyne.py" --verify "$hermes_tree" || exit 1
 
 echo "== page fetch (/v2/scrape via ruoc)"
+# Every page is parsed in its own sandboxed unit (ops/fetch-extract), from
+# root's copies only. A bad id is refused (from druzhok, through its sudo
+# rule), and the probe proves the unit's limits on this systemd.
+cmp -s "$ops/fetch-extract" /usr/local/lib/druzhok/fetch-extract || { echo "/usr/local/lib/druzhok/fetch-extract is missing or stale: install it (CLAUDE.md, deploy recipe)"; exit 1; }
+[ "$(stat -c %U /usr/local/lib/druzhok/fetch-extract)" = root ] || { echo "the fetch-extract helper is not root's"; exit 1; }
+cmp -s "$ops/../apps/druzhok/priv/fetch-worker/worker.py" /usr/local/lib/druzhok/fetch-worker.py || { echo "/usr/local/lib/druzhok/fetch-worker.py is missing or stale: install it (CLAUDE.md, deploy recipe)"; exit 1; }
+id -u cleo-fetch >/dev/null 2>&1 || { echo "no cleo-fetch user"; exit 1; }
+fx=0; sudo -u druzhok sudo -n /usr/local/lib/druzhok/fetch-extract x >/dev/null 2>&1 || fx=$?
+[ "$fx" = 2 ] || { echo "fetch-extract with a bad id exited $fx, not 2"; exit 1; }
+probe=$(/usr/local/lib/druzhok/fetch-extract --self-check) || { echo "fetch-extract --self-check failed: $probe"; exit 1; }
+[ "$probe" = "net:none unix:refused data:hidden etc-druzhok:hidden user:cleo-fetch tmp:capped shm:closed" ] || { echo "fetch-extract --self-check: $probe"; exit 1; }
+echo "fetch sandbox ok"
 key=$(run "IO.puts(Druzhok.Repo.get_by!(Druzhok.Instance, name: \"$name\").tenant_key)" | tail -1)
 scrape=$(curl -s -m 60 -H "Authorization: Bearer $key" -H 'Content-Type: application/json' \
   -d '{"url":"https://example.com","formats":["markdown"]}' http://127.0.0.1:4000/v2/scrape)

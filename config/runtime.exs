@@ -150,6 +150,13 @@ if System.get_env("DRUZHOK_HOST") == "systemd" do
   config :druzhok, :audio_convert,
     runner: Druzhok.Music.Convert.Runner.Systemd,
     jobs_root: "/var/lib/cleo-audio/jobs"
+
+  # The page reader parses hostile bytes: each page in its own sandboxed unit
+  # as cleo-fetch (ops/fetch-extract), never the long-lived Python as druzhok.
+  # FETCH_WORKER_BIN still switches page reading on; its value is not run here.
+  config :druzhok, :fetch_sandbox,
+    sudo: "/usr/bin/sudo",
+    helper: "/usr/local/lib/druzhok/fetch-extract"
 end
 
 # Dev: point at a local hermes venv. Tests keep the fake from config/test.exs.
