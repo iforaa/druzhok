@@ -89,8 +89,11 @@ stop_unit() {
 # seccomp filter (EPERM). Not RestrictAddressFamilies=none: systemd-run on 255
 # refuses that property ("Failed to set unit properties: Invalid argument").
 # SystemCallArchitectures=native shuts the 32-bit socketcall, the io_uring
-# deny shuts IORING_OP_SOCKET, and the host's bus and systemd sockets are
-# hidden besides. --self-check proves the EPERM (net:none, unix:refused).
+# deny shuts IORING_OP_SOCKET, and the host's bus is hidden besides.
+# --self-check proves the EPERM (net:none, unix:refused). /run/systemd is NOT
+# hidden: systemd builds every InaccessiblePaths= mount from
+# /run/systemd/inaccessible, so hiding it fails the unit with 226/NAMESPACE
+# (seen on 255); its sockets are unreachable anyway, since socket(2) is denied.
 # OOMScoreAdjust=1000: on a system-hermes.slice OOM the kernel kills the parser,
 # not a bot mid-turn.
 unit_props() {
@@ -118,7 +121,7 @@ unit_props() {
     -p "SystemCallFilter=~io_uring_setup io_uring_enter io_uring_register"
     -p "SystemCallFilter=~socket socketpair"
     -p SystemCallArchitectures=native
-    -p InaccessiblePaths=-/run/dbus -p InaccessiblePaths=-/run/systemd
+    -p InaccessiblePaths=-/run/dbus
     -p UMask=0077
     -p MemoryMax=400M -p MemorySwapMax=0 -p OOMScoreAdjust=1000
     -p TasksMax=16 -p CPUWeight=20
