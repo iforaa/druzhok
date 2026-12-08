@@ -85,9 +85,12 @@ stop_unit() {
 # bind-mounts the host's writable /dev/shm into the private /dev, hence the
 # mask over it (--self-check proves it holds: shm:closed). tmpfs pages count
 # toward MemoryMax, so nothing here can fill a host disk.
-# RestrictAddressFamilies binds only socket(2) on the native ABI: io_uring and
-# the 32-bit socketcall would get around it, so both are shut, and the host's
-# bus and systemd sockets are hidden besides.
+# No socket of any family: socket(2) and socketpair(2) are denied in the
+# seccomp filter (EPERM). Not RestrictAddressFamilies=none: systemd-run on 255
+# refuses that property ("Failed to set unit properties: Invalid argument").
+# SystemCallArchitectures=native shuts the 32-bit socketcall, the io_uring
+# deny shuts IORING_OP_SOCKET, and the host's bus and systemd sockets are
+# hidden besides. --self-check proves the EPERM (net:none, unix:refused).
 # OOMScoreAdjust=1000: on a system-hermes.slice OOM the kernel kills the parser,
 # not a bot mid-turn.
 unit_props() {
@@ -98,7 +101,7 @@ unit_props() {
     --uid="$USER_NAME" --gid="$USER_NAME"
     -E LANG=C.UTF-8 -E HOME=/nonexistent
     -p WorkingDirectory=/
-    -p PrivateNetwork=yes -p RestrictAddressFamilies=none
+    -p PrivateNetwork=yes
     -p ProtectSystem=strict -p ProtectHome=yes
     -p PrivateTmp=no
     -p "TemporaryFileSystem=/tmp:size=16M,mode=1777 /var/tmp:size=16M,mode=1777"
@@ -113,6 +116,7 @@ unit_props() {
     -p NoNewPrivileges=yes -p CapabilityBoundingSet=
     -p SystemCallFilter=@system-service -p SystemCallErrorNumber=EPERM
     -p "SystemCallFilter=~io_uring_setup io_uring_enter io_uring_register"
+    -p "SystemCallFilter=~socket socketpair"
     -p SystemCallArchitectures=native
     -p InaccessiblePaths=-/run/dbus -p InaccessiblePaths=-/run/systemd
     -p UMask=0077
@@ -125,16 +129,26 @@ unit_props() {
 
 # What --self-check runs inside the unit. Each check names its own failure.
 read -r -d '' PROBE <<'EOF' || true
-import ctypes, os, pwd, socket
+import ctypes, errno, os, pwd, socket
 
 out = []
 
+# Only EPERM counts: that is the seccomp deny, not a missing family or module.
 def refused(family, kind=socket.SOCK_STREAM):
     try:
         socket.socket(family, kind).close()
         return False
-    except OSError:
-        return True
+    except OSError as e:
+        return e.errno == errno.EPERM
+
+def pair_refused():
+    try:
+        a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    except OSError as e:
+        return e.errno == errno.EPERM
+    a.close()
+    b.close()
+    return False
 
 def hidden(path):
     try:
@@ -160,11 +174,11 @@ def uring_refused():
     if fd >= 0:
         os.close(fd)
         return False
-    return True
+    return ctypes.get_errno() == errno.EPERM
 
 net = refused(socket.AF_INET) and refused(socket.AF_INET6) and refused(socket.AF_NETLINK, socket.SOCK_RAW) and uring_refused()
 out.append("net:none" if net else "net:OPEN")
-out.append("unix:refused" if refused(socket.AF_UNIX) else "unix:OPEN")
+out.append("unix:refused" if refused(socket.AF_UNIX) and pair_refused() else "unix:OPEN")
 out.append("data:hidden" if hidden("/data") else "data:VISIBLE")
 etc_druzhok = hidden("/etc/druzhok") and cannot_create("/etc/druzhok/x")
 try:
