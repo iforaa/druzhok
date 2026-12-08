@@ -89,7 +89,6 @@ defmodule Druzhok.Ops.HermesUnitTest do
     assert "Address=10.77.0.1/32" in network
     assert "Destination=10.78.0.0/16" in network
     assert "Type=unreachable" in network
-    assert "DNSStubListenerExtra=10.77.0.1" in directives("bot-net/resolved-bot-net.conf")
     assert directives("sysctl/60-bot-net.conf") == ["net.ipv4.ip_forward = 1"]
   end
 

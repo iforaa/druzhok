@@ -57,15 +57,10 @@ defmodule Druzhok.Ops.NftablesTest do
     assert File.read!(@ruleset) =~ "set bot_webhook { type uid . inet_service; }"
   end
 
-  # resolved's stubs on loopback, and its extra one on the bots' gateway.
-  test "the resolver set holds loopback addresses and the bots' gateway only" do
-    assert [_ | _] = resolvers = set_elements("resolvers4")
-    assert "10.77.0.1" in resolvers
-
-    for addr <- resolvers do
-      assert addr =~ ~r/^127\.\d+\.\d+\.\d+$/ or addr == "10.77.0.1",
-             "#{addr} is not a local resolver"
-    end
+  # bot-dns.service on the bots' gateway answers api.telegram.org only.
+  # resolved's stubs on loopback recurse every name, so no bot may ask them.
+  test "the resolver set is the bots' gateway only, not resolved's stubs" do
+    assert set_elements("resolvers4") == ["10.77.0.1"]
   end
 
   test "a bot in the host netns reaches the proxy on loopback and on the gateway" do
@@ -124,6 +119,19 @@ defmodule Druzhok.Ops.NftablesTest do
 
     # Anti-spoof, after the pass-through: a drop before it would hit sshd.
     assert "fib saddr . iif oif missing drop" in rest
+  end
+
+  # A bot's DNS is limited per source address. The meter comes after the
+  # anti-spoof check (a bot cannot spend another's allowance) and before the
+  # established accept (a UDP flow on one port or a TCP connection is counted).
+  test "bot_in meters each bot's DNS before anything is accepted" do
+    rules = chain("bot_in")
+
+    meter =
+      ~s(ip daddr 10.77.0.1 meta l4proto { tcp, udp } th dport 53 meter bot_dns { ip saddr limit rate over 50/second burst 100 packets } drop)
+
+    assert [_hook, ~s(iifname != "vb*" accept), "fib saddr . iif oif missing drop", ^meter, "ct state established,related accept" | _] =
+             rules
   end
 
   test "bot_fwd passes traffic that touches no veth and lets bots out to Telegram 443 only" do
