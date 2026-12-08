@@ -143,6 +143,14 @@ python3 -m venv /opt/druzhok-fetch/.venv
 /opt/druzhok-fetch/.venv/bin/pip install -q --no-deps -r "$OPS/../apps/druzhok/priv/fetch-worker/requirements-nodeps.txt"
 mkdir -p /etc/druzhok
 grep -q '^FETCH_WORKER_BIN=' /etc/druzhok/druzhok.env 2>/dev/null || echo 'FETCH_WORKER_BIN=/opt/druzhok-fetch/.venv/bin/python' >> /etc/druzhok/druzhok.env
+# Each page is parsed in its own sandboxed unit as cleo-fetch (ops/fetch-extract,
+# Druzhok.Fetch.Worker), from root's copy of the worker, never druzhok's tree.
+# FETCH_WORKER_BIN above only switches page reading on; the venv is root's.
+id -u cleo-fetch >/dev/null 2>&1 || useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin cleo-fetch
+chown -R root:root /opt/druzhok-fetch; chmod -R go-w /opt/druzhok-fetch
+install -d -m 0755 -o root -g root /usr/local/lib/druzhok
+install -m 0644 -o root -g root "$OPS/../apps/druzhok/priv/fetch-worker/worker.py" /usr/local/lib/druzhok/fetch-worker.py
+install -m 0755 -o root -g root "$OPS/fetch-extract" /usr/local/lib/druzhok/fetch-extract
 
 step "bot network (a private netns per bot, gateway 10.77.0.1 on druzhok0)"
 # Before hermes@.service: every bot binds the resolv file below, and an

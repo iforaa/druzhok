@@ -147,3 +147,196 @@ defmodule Druzhok.Fetch.WorkerListingTest do
     refute md =~ "Заголовки на странице"
   end
 end
+
+defmodule Druzhok.Fetch.WorkerSandboxTest do
+  # Sandbox mode (DRUZHOK_HOST=systemd) against a fake ops/fetch-extract: one
+  # helper run per page, and every call ends with `--stop <id>` before the
+  # next page starts. No sudo and no systemd here.
+  use ExUnit.Case, async: true
+
+  alias Druzhok.Fetch.Worker
+
+  @fake Path.expand("../../fixtures/fetch/fake-fetch-extract.py", __DIR__)
+  @id ~r/\A[A-Za-z0-9_-]{16,64}\z/
+
+  setup do
+    dir = Path.join(System.tmp_dir!(), "fetch-sandbox-#{System.unique_integer([:positive])}")
+    File.mkdir_p!(dir)
+    on_exit(fn -> File.rm_rf!(dir) end)
+
+    helper = Path.join(dir, "fetch-extract")
+    File.cp!(@fake, helper)
+    File.chmod!(helper, 0o755)
+
+    # fetch_worker_bin must only switch reading on: running it is a failure.
+    bin = Path.join(dir, "python")
+    File.write!(bin, "#!/bin/sh\ntouch #{dir}/bin-ran\nexec sleep 30\n")
+    File.chmod!(bin, 0o755)
+
+    %{dir: dir, helper: helper, bin: bin}
+  end
+
+  defp start(ctx, extra \\ []) do
+    sandbox = Keyword.merge([sudo: nil, helper: ctx.helper], extra)
+    name = :"sandbox_#{System.unique_integer([:positive])}"
+    start_supervised!({Worker, name: name, bin: ctx.bin, sandbox: sandbox}, id: name)
+    name
+  end
+
+  defp mode(ctx, mode), do: File.write!(Path.join(ctx.dir, "mode"), mode)
+
+  # Waits for the worker to finish the call it is on (its --stop included).
+  defp calls(ctx, server) do
+    :sys.get_state(server)
+
+    case File.read(Path.join(ctx.dir, "calls")) do
+      {:ok, text} -> text |> String.split("\n", trim: true) |> Enum.map(&String.split(&1, " "))
+      _ -> []
+    end
+  end
+
+  defp extract(server, opts \\ []),
+    do: Worker.extract(:text, "u", "x", Keyword.put_new(opts, :server, server))
+
+  # The first call (in the given mode), then a good one: each page was its own
+  # helper run, stopped before the next started.
+  defp assert_stopped_before_next(ctx, server, first_result, opts \\ []) do
+    assert first_result == extract(server, opts)
+    mode(ctx, "good")
+    assert {:ok, %{markdown: "page u"}} = extract(server)
+
+    assert [["start", a], ["stop", a], ["start", b], ["stop", b]] = calls(ctx, server)
+    assert a != b
+    assert a =~ @id and b =~ @id
+    refute File.exists?(Path.join(ctx.dir, "bin-ran"))
+    a
+  end
+
+  test "a good reply comes back and the page's unit is stopped", ctx do
+    server = start(ctx)
+    assert_stopped_before_next(ctx, server, {:ok, %{title: "t", markdown: "page u"}})
+  end
+
+  test "a reply that is not JSON fails the page and the unit is stopped", ctx do
+    server = start(ctx)
+    mode(ctx, "bad_json")
+    assert_stopped_before_next(ctx, server, {:error, :extract_failed})
+  end
+
+  test "a reply whose title is not a string fails the page, not the worker", ctx do
+    server = start(ctx)
+    mode(ctx, "bad_title")
+    assert_stopped_before_next(ctx, server, {:error, :extract_failed})
+  end
+
+  test "an extractor that dies before answering is worker_down, then stopped", ctx do
+    server = start(ctx)
+    mode(ctx, "crash")
+    assert_stopped_before_next(ctx, server, {:error, :worker_down})
+  end
+
+  test "an extractor that dies mid-reply fails the page, then is stopped", ctx do
+    server = start(ctx)
+    mode(ctx, "crash_mid_reply")
+    assert_stopped_before_next(ctx, server, {:error, :extract_failed})
+  end
+
+  test "an extractor over its budget is killed and stopped", ctx do
+    server = start(ctx)
+    mode(ctx, "hang")
+    page = assert_stopped_before_next(ctx, server, {:error, :extract_failed}, timeout: 1_000)
+    pid = File.read!(Path.join(ctx.dir, "pid." <> page))
+    {_, status} = System.cmd("kill", ["-0", pid], stderr_to_stdout: true)
+    assert status != 0, "the helper #{pid} is still alive after the timeout"
+  end
+
+  test "an extractor that never reads a large request still meets the deadline", ctx do
+    server = start(ctx)
+    mode(ctx, "no_read")
+    started = System.monotonic_time(:millisecond)
+    body = :binary.copy("z", 2 * 1024 * 1024)
+
+    assert {:error, :extract_failed} =
+             Worker.extract(:text, "u", body, server: server, timeout: 1_000)
+
+    assert System.monotonic_time(:millisecond) - started < 3_000
+    mode(ctx, "good")
+    assert {:ok, _} = extract(server)
+    assert [["start", a], ["stop", a], ["start", b], ["stop", b]] = calls(ctx, server)
+    assert a != b
+  end
+
+  test "a declared length over 4 MiB ends the call before it is read", ctx do
+    server = start(ctx)
+    mode(ctx, "huge")
+    # Cut at once, not at the deadline (the fake then sleeps 30 s).
+    started = System.monotonic_time(:millisecond)
+    assert_stopped_before_next(ctx, server, {:error, :extract_failed}, timeout: 10_000)
+    assert System.monotonic_time(:millisecond) - started < 5_000
+  end
+
+  test "more bytes than the frame declared end the call", ctx do
+    server = start(ctx)
+    mode(ctx, "extra")
+    # Cut at once, not at the deadline (the fake then sleeps 30 s).
+    started = System.monotonic_time(:millisecond)
+    assert_stopped_before_next(ctx, server, {:error, :extract_failed}, timeout: 10_000)
+    assert System.monotonic_time(:millisecond) - started < 5_000
+  end
+
+  test "a flooding extractor is cut off and nothing of it stays queued", ctx do
+    server = start(ctx)
+    mode(ctx, "flood")
+    assert {:error, :extract_failed} = extract(server)
+    # The answer comes before --stop, which keeps the worker busy a while: what
+    # the port had queued must already be gone, not left for handle_info.
+    # (The port's own EXIT may still come in after the close; it carries no data.)
+    {:messages, queued} = Process.info(Process.whereis(server), :messages)
+    assert Enum.filter(queued, &match?({port, {:data, _}} when is_port(port), &1)) == []
+    assert [["start", a], ["stop", a]] = calls(ctx, server)
+  end
+
+  test "a missing helper is worker_down and the unsandboxed worker never runs", ctx do
+    server = start(ctx, helper: Path.join(ctx.dir, "no-such-helper"))
+    assert {:error, :worker_down} = extract(server)
+    assert {:error, :worker_down} = extract(server)
+    refute File.exists?(Path.join(ctx.dir, "bin-ran"))
+  end
+
+  test "a helper that refuses is worker_down and the unsandboxed worker never runs", ctx do
+    server = start(ctx)
+    mode(ctx, "refuse")
+    assert {:error, :worker_down} = extract(server)
+    assert [["start", a], ["stop", a]] = calls(ctx, server)
+    refute File.exists?(Path.join(ctx.dir, "bin-ran"))
+  end
+
+  test "a stop that fails keeps every page off until a later stop succeeds", ctx do
+    server = start(ctx, stop_retry_ms: 300)
+    File.write!(Path.join(ctx.dir, "stop"), "fail")
+    assert {:ok, _} = extract(server)
+    # Refused at once: nothing started while the last unit may still run.
+    assert {:error, :worker_down} = extract(server)
+    assert [["start", a], ["stop", a]] = calls(ctx, server)
+
+    File.write!(Path.join(ctx.dir, "stop"), "ok")
+    Process.sleep(350)
+    assert {:ok, _} = extract(server)
+
+    assert [["start", ^a], ["stop", ^a], ["stop", ^a], ["start", b], ["stop", b]] =
+             calls(ctx, server)
+
+    assert a != b
+  end
+
+  test "page reading off (no fetch_worker_bin) never starts the helper", ctx do
+    name = :"sandbox_off_#{System.unique_integer([:positive])}"
+
+    start_supervised!({Worker, name: name, bin: nil, sandbox: [sudo: nil, helper: ctx.helper]},
+      id: name
+    )
+
+    assert {:error, :worker_down} = extract(name)
+    assert calls(ctx, name) == []
+  end
+end

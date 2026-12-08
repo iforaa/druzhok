@@ -174,7 +174,7 @@ Spec: `docs/superpowers/specs/2026-09-05-ruoc-gateway-migration-design.md`.
 | `POST /v1/chat/completions` | ruoc-gateway `/v1/chat/completions` |
 | `POST /v1/audio/transcriptions` | ruoc-gateway `/v1/transcribe` (base64 wav/mp3/ogg) |
 | `POST /v2/search` | ruoc-gateway `/v1/search` (Tavily), Firecrawl-shaped reply |
-| `POST /v2/scrape` | ruoc-gateway `/v1/fetch`, which routes back to druzhok `POST /internal/fetch` (shared secret `fetch_secret` / `FETCH_SECRET`); `Druzhok.Fetch` reads the page (SSRF policy, 5 MiB, 30 s) and the Python worker at `FETCH_WORKER_BIN` (venv `/opt/druzhok-fetch`, `apps/druzhok/priv/fetch-worker`) turns it into markdown. Priced per page in ruoc (`ruocd fetch setup -rub 0`, free at launch) |
+| `POST /v2/scrape` | ruoc-gateway `/v1/fetch`, which routes back to druzhok `POST /internal/fetch` (shared secret `fetch_secret` / `FETCH_SECRET`); `Druzhok.Fetch` reads the page (SSRF policy, 5 MiB, 30 s) and the Python worker (`apps/druzhok/priv/fetch-worker`, venv `/opt/druzhok-fetch`, root's) turns it into markdown. Under systemd every page runs in its own unit `cleo-fetch-<id>` through `sudo -n /usr/local/lib/druzhok/fetch-extract <id>` (`ops/fetch-extract`, root's: user `cleo-fetch`, no network and no socket family, only a 16M tmpfs `/tmp` `/var/tmp` writable, `/dev/shm` masked, `/data` and `/etc/druzhok` hidden, 400M, 45 s; root's copy `/usr/local/lib/druzhok/fetch-worker.py`, never druzhok's tree); `Fetch.Worker` frames the request itself, refuses a reply over 4 MiB, and ends every call with close, then `fetch-extract --stop <id>` before the next page (a failed stop: `worker_down` for 60 s). Never a fallback to the unsandboxed worker: `FETCH_WORKER_BIN` only switches reading on there. `sudo fetch-extract --self-check` prints the limits (`ops/smoke.sh`). Dev/test: the long-lived Python as before. Priced per page in ruoc (`ruocd fetch setup -rub 0`, free at launch) |
 | `GET /v1/images/models` | ruoc-gateway `/v1/images/models`, with the bot's own ruoc key; JSON passed through unchanged, including `edits` and any optional reference-limit metadata; no plan admission or error-status remapping |
 | `POST /v1/images/generations` | ruoc-gateway `/v1/images` (per-image price, model = `instances.image_gen_model`, nil = ruoc default, `size` passed on; catalogue from `GET /v1/images/models` via `Druzhok.Ruoc.image_models/0`) |
 | `POST /v1/images/edits` | ruoc-gateway `/v1/images` with the pictures as `images` data URIs (multipart `image`/`image[]`, order kept, `size` passed on, mask refused). Model = `instances.image_gen_model` if its catalogue entry (`GET /v1/images/models`, bot's key) has `edits`, else the first model that does, so an edit can be charged at a different model than the one picked in 🎨; catalogue unreadable = the bot's model as is, ruoc refuses a non-editing one. Hermes calls this when `image_generate` gets a reference picture |
@@ -354,6 +354,8 @@ sudo install -D -m 0644 -o root -g root apps/druzhok/priv/panel-save/save.py /us
 sudo install -d -m 0755 -o root -g root /var/lib/bot-root                                                         # once (root images)
 sudo install -m 0755 -o root -g root ops/docs-convert /usr/local/lib/druzhok/docs-convert                       # every deploy
 sudo install -m 0755 -o root -g root ops/audio-convert /usr/local/lib/druzhok/audio-convert                     # every deploy
+sudo install -m 0755 -o root -g root ops/fetch-extract /usr/local/lib/druzhok/fetch-extract                     # every deploy
+sudo install -m 0644 -o root -g root apps/druzhok/priv/fetch-worker/worker.py /usr/local/lib/druzhok/fetch-worker.py   # every deploy
 sudo install -m 0755 -o root -g root apps/druzhok/priv/tenant-fs/tenant_fs.py /usr/local/lib/druzhok/tenant-fs   # every deploy
 sudo install -m 0755 -o root -g root apps/druzhok/priv/sqlite-copy/sqlite_copy.py /usr/local/lib/druzhok/sqlite-copy   # every deploy, before druzhok-backup
 sudo install -m 0644 -o root -g root apps/druzhok/priv/sqlite-copy/sqlite_copy.py /usr/local/lib/bot-tools/sqlite-copy.py   # every deploy (gvisor bots' db-copy)
@@ -369,6 +371,11 @@ sudo install -m 0755 -o root -g root ops/soffice-shim /usr/local/bin/soffice && 
 #   sudo useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin cleo-docs
 #   sudo install -d -m 0711 -o root -g root /var/lib/cleo-docs && sudo install -d -m 0771 -o root -g druzhok /var/lib/cleo-docs/jobs
 #   sudo install -m 0440 ops/sudoers-druzhok /etc/sudoers.d/druzhok && sudo visudo -cf /etc/sudoers.d/druzhok
+# once, before the first deploy with the sandboxed page reader (bootstrap.sh does the same on a new box); the venv must be
+# root's and not under /data (the unit hides /data): `readlink -f /opt/druzhok-fetch` and its site-packages:
+#   sudo useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin cleo-fetch
+#   sudo install -m 0440 ops/sudoers-druzhok /etc/sudoers.d/druzhok && sudo visudo -cf /etc/sudoers.d/druzhok
+#   (the two fetch lines above, then) sudo /usr/local/lib/druzhok/fetch-extract --self-check   # before the restart
 # once, before the first deploy with songs from a recording (bootstrap.sh does the same on a new box; ffmpeg is already there):
 #   sudo useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin cleo-audio
 #   sudo install -d -m 0711 -o root -g root /var/lib/cleo-audio && sudo install -d -m 0771 -o root -g druzhok /var/lib/cleo-audio/jobs

@@ -1,0 +1,249 @@
+#!/bin/bash
+# fetch-extract <id>: one page through druzhok's page reader (Druzhok.Fetch.Worker
+# under DRUZHOK_HOST=systemd), installed root-owned at
+# /usr/local/lib/druzhok/fetch-extract and run through sudo (ops/sudoers-druzhok).
+#
+# The reader (priv/fetch-worker/worker.py: trafilatura, lxml, MuPDF) parses
+# hostile bytes from any public URL, for any bot and any ruoc-gateway account.
+# So each page gets a fresh transient unit, cleo-fetch-<id>, as the fixed user
+# cleo-fetch: no network and no socket of any family, nothing writable but a
+# 16M tmpfs /tmp and /var/tmp, /data and druzhok's config hidden, and gone when
+# the page is done. A hijacked parser never sees druzhok's database, env file
+# or sudo, and never a later page. stdin and stdout are druzhok's pipes
+# (systemd-run --pipe); the framing is the worker's own ({:packet,4}-style:
+# a 4-byte big-endian length, then JSON). The unit's exit status is this
+# script's. Only fixed paths run: the root-owned venv and a root-owned copy of
+# the worker installed every deploy, never anything under /data or named by
+# druzhok, whose only input is the id.
+#
+# fetch-extract --stop <id>: kill that page's unit (KILL first: an extractor
+# ignoring SIGTERM gets no grace). Exit 0 when it is gone, also when it was gone
+# already; exit 1 when it is still there.
+#
+# fetch-extract --self-check: the same unit running a fixed probe instead of
+# the worker; prints the line in EXPECTED below and exits 0 when every limit
+# holds, else what failed and exit 1. ops/smoke.sh runs it.
+#
+# Exit 2 on bad arguments, 5 when the venv or the worker copy is missing or the
+# venv resolves under /data.
+set -euo pipefail
+
+# The caller's environment counts for nothing (sudo resets most of it anyway):
+# systemd-run and systemctl read DBUS_*/SYSTEMD_* variables, bash some more.
+for v in $(compgen -e); do
+  case "$v" in SUDO_UID) ;; *) unset "$v" 2>/dev/null || true;; esac
+done
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8
+
+PYTHON=/opt/druzhok-fetch/.venv/bin/python
+WORKER=/usr/local/lib/druzhok/fetch-worker.py
+USER_NAME=cleo-fetch
+EXPECTED='net:none unix:refused data:hidden etc-druzhok:hidden user:cleo-fetch tmp:capped shm:closed'
+
+die() { echo "fetch-extract: $1" >&2; exit "${2:-2}"; }
+
+[ "$(id -u)" -eq 0 ] || die "must run as root"
+
+id_re='^[A-Za-z0-9_-]{16,64}$'
+
+# The unit hides /data, so a venv that lives there (a link into /data/opt, as
+# the small root disk once made common) would fail every page inside it.
+venv_ok() {
+  local py site
+  [ -x "$PYTHON" ] || die "no fetch venv ($PYTHON)" 5
+  py=$(readlink -f -- "$PYTHON")
+  site=$(readlink -f -- /opt/druzhok-fetch/.venv/lib)
+  case "$py/ $site/" in
+    /data/*|*" /data/"*) die "the fetch venv resolves under /data ($py, $site), which the unit hides: move it off /data" 5;;
+  esac
+}
+
+# Stop a page wherever it is. A call cut short just after sudo forked may still
+# be this script or systemd-run, not yet a unit: they are killed first, so no
+# late StartTransientUnit can make the unit after the check below. Then the
+# unit, KILL first. Gone only when systemd answers inactive/failed (also what
+# it says of a collected unit); no answer counts as still there.
+stop_unit() {
+  local id=$1 unit="cleo-fetch-$1.service" state
+  pkill -KILL -u root -f -- "^/bin/bash /usr/local/lib/druzhok/fetch-extract $id\$" >/dev/null 2>&1 || true
+  pkill -KILL -u root -f -- "^/usr/bin/systemd-run .*--unit=cleo-fetch-$id " >/dev/null 2>&1 || true
+  systemctl kill -s KILL "$unit" >/dev/null 2>&1 || true
+  systemctl stop "$unit" >/dev/null 2>&1 || true
+  state=$(systemctl is-active "$unit" 2>/dev/null || true)
+  case "$state" in
+    inactive|failed) return 0;;
+  esac
+  echo "fetch-extract: $unit is ${state:-not known (no answer from systemd)}" >&2
+  return 1
+}
+
+# The sandbox. A fixed system user, not DynamicUser: on systemd 255 DynamicUser
+# forces PrivateTmp, whose host-backed /tmp wins over TemporaryFileSystem, so
+# the 16M cap would be gone. Two pages never run at once (druzhok starts the
+# next only after --stop said the last one is gone), so RemoveIPC, which
+# DynamicUser implied, is safe to set by hand. PrivateDevices on 255 still
+# bind-mounts the host's writable /dev/shm into the private /dev, hence the
+# mask over it (--self-check proves it holds: shm:closed). tmpfs pages count
+# toward MemoryMax, so nothing here can fill a host disk.
+# RestrictAddressFamilies binds only socket(2) on the native ABI: io_uring and
+# the 32-bit socketcall would get around it, so both are shut, and the host's
+# bus and systemd sockets are hidden besides.
+# OOMScoreAdjust=1000: on a system-hermes.slice OOM the kernel kills the parser,
+# not a bot mid-turn.
+unit_props() {
+  props=(
+    --pipe --quiet --wait --collect --service-type=exec
+    --unit="cleo-fetch-$1"
+    --slice=system-hermes.slice
+    --uid="$USER_NAME" --gid="$USER_NAME"
+    -E LANG=C.UTF-8 -E HOME=/nonexistent
+    -p WorkingDirectory=/
+    -p PrivateNetwork=yes -p RestrictAddressFamilies=none
+    -p ProtectSystem=strict -p ProtectHome=yes
+    -p PrivateTmp=no
+    -p "TemporaryFileSystem=/tmp:size=16M,mode=1777 /var/tmp:size=16M,mode=1777"
+    -p PrivateDevices=yes -p InaccessiblePaths=/dev/shm -p RemoveIPC=yes
+    -p InaccessiblePaths=-/data -p InaccessiblePaths=-/etc/druzhok -p InaccessiblePaths=-/etc/druzhok-backup
+    -p InaccessiblePaths=-/etc/caddy -p InaccessiblePaths=-/var/lib/cleo-docs -p InaccessiblePaths=-/var/lib/cleo-audio
+    -p InaccessiblePaths=-/run/bot-sandbox
+    -p ProtectKernelTunables=yes -p ProtectKernelModules=yes -p ProtectKernelLogs=yes
+    -p ProtectControlGroups=yes -p ProtectClock=yes -p ProtectHostname=yes
+    -p ProtectProc=invisible -p PrivateIPC=yes
+    -p RestrictSUIDSGID=yes -p RestrictRealtime=yes -p RestrictNamespaces=yes -p LockPersonality=yes
+    -p NoNewPrivileges=yes -p CapabilityBoundingSet=
+    -p SystemCallFilter=@system-service -p SystemCallErrorNumber=EPERM
+    -p "SystemCallFilter=~io_uring_setup io_uring_enter io_uring_register"
+    -p SystemCallArchitectures=native
+    -p InaccessiblePaths=-/run/dbus -p InaccessiblePaths=-/run/systemd
+    -p UMask=0077
+    -p MemoryMax=400M -p MemorySwapMax=0 -p OOMScoreAdjust=1000
+    -p TasksMax=16 -p CPUWeight=20
+    -p RuntimeMaxSec=45 -p TimeoutStopSec=1
+    -p LimitFSIZE=16M -p LimitCORE=0
+  )
+}
+
+# What --self-check runs inside the unit. Each check names its own failure.
+read -r -d '' PROBE <<'EOF' || true
+import ctypes, os, pwd, socket
+
+out = []
+
+def refused(family, kind=socket.SOCK_STREAM):
+    try:
+        socket.socket(family, kind).close()
+        return False
+    except OSError:
+        return True
+
+def hidden(path):
+    try:
+        os.listdir(path)
+        return False
+    except OSError:
+        return True
+
+def cannot_create(path):
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except OSError:
+        return True
+    os.close(fd)
+    os.unlink(path)
+    return False
+
+def uring_refused():
+    # io_uring_setup is 425 on x86_64 and aarch64 alike.
+    libc = ctypes.CDLL(None, use_errno=True)
+    params = ctypes.create_string_buffer(120)
+    fd = libc.syscall(425, 1, params)
+    if fd >= 0:
+        os.close(fd)
+        return False
+    return True
+
+net = refused(socket.AF_INET) and refused(socket.AF_INET6) and refused(socket.AF_NETLINK, socket.SOCK_RAW) and uring_refused()
+out.append("net:none" if net else "net:OPEN")
+out.append("unix:refused" if refused(socket.AF_UNIX) else "unix:OPEN")
+out.append("data:hidden" if hidden("/data") else "data:VISIBLE")
+etc_druzhok = hidden("/etc/druzhok") and cannot_create("/etc/druzhok/x")
+try:
+    open("/etc/druzhok/druzhok.env", "rb").close()
+    etc_druzhok = False
+except OSError:
+    pass
+out.append("etc-druzhok:hidden" if etc_druzhok else "etc-druzhok:VISIBLE")
+try:
+    name = pwd.getpwuid(os.getuid()).pw_name
+except KeyError:
+    name = str(os.getuid())
+same = os.getuid() == os.geteuid() and os.getgid() == os.getegid() and os.getuid() != 0
+out.append("user:cleo-fetch" if name == "cleo-fetch" and same else "user:WRONG(%s)" % name)
+
+# Both tmp dirs are 16M tmpfs mounts, filling /tmp stops before 20 MB, and
+# nothing else is writable.
+mounts = {}
+with open("/proc/self/mountinfo") as f:
+    for line in f:
+        left, right = line.split(" - ", 1)
+        fstype, _src, opts = right.split()[:3]
+        fields = left.split()
+        # mount point -> (fs type, superblock options, this mount's options)
+        mounts[fields[4]] = (fstype, opts.split(","), fields[5].split(","))
+capped = all(mounts.get(p, ("", [], []))[0] == "tmpfs" and "size=16384k" in mounts[p][1] for p in ("/tmp", "/var/tmp"))
+written = []
+try:
+    for i in range(5):
+        p = "/tmp/fill%d" % i
+        with open(p, "wb") as f:
+            written.append(p)
+            f.write(b"\0" * (4 * 1024 * 1024))
+    capped = False
+except OSError:
+    pass
+for p in written:
+    os.unlink(p)
+# A read-only root, by its mount, and a world-writable host dir that only
+# ProtectSystem=strict keeps closed.
+root_ro = "ro" in mounts.get("/", ("", [], []))[2]
+var_crash = not os.path.isdir("/var/crash") or cannot_create("/var/crash/probe")
+capped = capped and root_ro and var_crash
+out.append("tmp:capped" if capped else "tmp:OPEN")
+out.append("shm:closed" if cannot_create("/dev/shm/probe") else "shm:OPEN")
+print(" ".join(out))
+EOF
+
+if [ "${1:-}" = --stop ]; then
+  [ $# -eq 2 ] && [[ "$2" =~ $id_re ]] || die "usage: fetch-extract --stop <id>"
+  stop_unit "$2" || exit 1
+  exit 0
+fi
+
+if [ "${1:-}" = --self-check ]; then
+  [ $# -eq 1 ] || die "usage: fetch-extract --self-check"
+  venv_ok
+  # The probe runs as cleo-fetch too, and RemoveIPC clears that user's IPC
+  # when a unit ends: never beside a page.
+  if [ -n "$(systemctl list-units --no-legend --plain --state=active,activating,deactivating 'cleo-fetch-*' 2>/dev/null)" ]; then
+    die "a page is being read; run the self-check again in a minute" 1
+  fi
+  id="selfcheck-$$"
+  unit_props "$id"
+  status=0
+  got=$(/usr/bin/systemd-run "${props[@]}" -- "$PYTHON" -I -B -c "$PROBE" </dev/null) || status=$?
+  stop_unit "$id" >/dev/null 2>&1 || true
+  echo "$got"
+  [ "$status" -eq 0 ] && [ "$got" = "$EXPECTED" ] || { [ "$status" -eq 0 ] || echo "fetch-extract: probe exited $status" >&2; exit 1; }
+  exit 0
+fi
+
+[ $# -eq 1 ] && [[ "$1" =~ $id_re ]] || die "usage: fetch-extract <id> | --stop <id> | --self-check"
+venv_ok
+[ -f "$WORKER" ] || die "no worker copy ($WORKER)" 5
+
+unit_props "$1"
+# stderr must not reach druzhok's: --pipe hands the unit this script's stderr,
+# which goes to the journal tagged cleo-fetch, at most 64 KiB a page. The rest
+# is read and dropped, so a chatty page never fails on a closed stderr.
+exec /usr/bin/systemd-run "${props[@]}" -- "$PYTHON" -I -B "$WORKER" \
+  2> >({ head -c 65536 | systemd-cat -t cleo-fetch -p warning; cat >/dev/null; })
