@@ -9,13 +9,16 @@ defmodule DruzhokWebWeb.LlmProxy.AuxShapes do
 
   The gate recognises auxiliary calls, never agent calls, so anything
   unrecognised still gets the notice. An auxiliary call carries no `tools`
-  and either no system message at all (the compressor and vision send a
-  single user message) or a first system message starting with one of the
-  prefixes below, taken from hermes 0.22.2. The `update-hermes` skill checks
-  they still match; a changed prompt only brings back the old behaviour.
+  and either no system message at all (vision sends a single user message,
+  as did the compressor before hermes 1.0.0) or a first system message
+  starting with one of the prefixes below, taken from hermes 1.0.0. The
+  `update-hermes` skill checks they still match; a changed prompt only brings
+  back the old behaviour.
   """
 
   @prefixes [
+    # agent/context_compressor.py _summarizer_preamble (system message since 1.0.0)
+    "You are a summarization agent creating a context checkpoint.",
     # agent/title_generator.py _TITLE_PROMPT_TEMPLATE
     "You name chat sessions.",
     # plugins/memory/query_rewrite.py _SYSTEM_PROMPT
