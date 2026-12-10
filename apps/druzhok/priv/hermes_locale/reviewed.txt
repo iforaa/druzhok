@@ -109,6 +109,7 @@ gateway.errors.interrupted_before_start	clean
 gateway.errors.no_response	clean
 gateway.errors.previous_turn_cleanup	clean
 gateway.errors.processing_incomplete	clean
+gateway.errors.workspace_recreated	unreachable: worktree recovery of a CLI-recorded tree, shown only on the desktop event stream
 gateway.exec_approval.action_always	clean
 gateway.exec_approval.action_deny	clean
 gateway.exec_approval.action_once	clean
@@ -147,7 +148,9 @@ gateway.kanban.*	unreachable: /kanban and its replies are admin-only for tenants
 gateway.learn.*	unreachable: /learn and its replies are admin-only for tenants
 gateway.loop.*	unreachable: /loop and its replies are admin-only for tenants
 gateway.memory.*	unreachable: /memory and its replies are admin-only for tenants
+gateway.moa.managed_session	unreachable: /moa is admin-only, and bots run no managed-worker sessions
 gateway.model.*	unreachable: /model and its replies are admin-only for tenants
+gateway.mute.*	unreachable: /mute and its replies are admin-only for tenants
 gateway.no_active_goal	unreachable: /goal admin-only
 gateway.notify.context_injection_refused	clean
 gateway.notify.delivery_failed_retry	clean
@@ -159,8 +162,8 @@ gateway.notify.media_kind.image	clean
 gateway.notify.media_kind.video	clean
 gateway.notify.no_home_channel	unreachable: druzhok sets the home channel
 gateway.notify.plain_fallback_prefix	clean
-gateway.notify.turn_error	clean
 gateway.notify.turn_error_no_details	clean
+gateway.nous_grant.*	unreachable: bots have no Nous Portal sign-in (custom provider through the proxy)
 gateway.pairing.*	unreachable: strangers are ignored (allowlist, unauthorized_dm_behavior ignore)
 gateway.pause.*	unreachable: /pause and its replies are admin-only for tenants
 gateway.personality.*	unreachable: /personality and its replies are admin-only for tenants
@@ -201,6 +204,7 @@ gateway.session.info_provider	hidden: session info is not shown with display.end
 gateway.sessions.*	unreachable: /sessions and its replies are admin-only for tenants
 gateway.set_home.*	unreachable: /set_home and its replies are admin-only for tenants
 gateway.shared.error_prefix	clean
+gateway.shared.fallback_model_suffix	unreachable: shown only by /status and /usage, admin-only
 gateway.shared.none_marker	clean
 gateway.shared.none_value	clean
 gateway.shared.session_db_unavailable	unreachable: session database lookups of admin-only commands
@@ -281,15 +285,21 @@ platform.telegram.prompt.affirm_word	clean
 platform.telegram.prompt.awaiting_typed	clean
 platform.telegram.prompt.default_hint	clean
 platform.telegram.prompt.invalid_choice	clean
+platform.telegram.prompt.multi_hint	clean
 platform.telegram.prompt.negate	clean
 platform.telegram.prompt.negate_word	clean
 platform.telegram.prompt.other	clean
+platform.telegram.prompt.select_one	clean
+platform.telegram.prompt.selected_count	clean
+platform.telegram.prompt.send	clean
+platform.telegram.prompt.toggle_failed	clean
 platform.telegram.prompt.type_answer	clean
 platform.telegram.prompt.update_answered	unreachable: /update is admin-only
 platform.telegram.prompt.update_header	unreachable: /update is admin-only
 platform.telegram.prompt.update_sent	unreachable: /update is admin-only
 platform.telegram.slash_confirm.*	unreachable: approvals.destructive_slash_confirm is false
 platform.telegram.user_fallback	clean
+platform.telegram.vault_code.*	unreachable: vault codes come from browser logins, and the browser toolset is disabled
 gateway.approvals.admin_only	unreachable: /approvals is admin-only
 gateway.login.free_tier_remaining	unreachable: /login is admin-only
 gateway.moa.prepare_failed	unreachable: /moa is admin-only

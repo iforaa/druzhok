@@ -83,7 +83,15 @@ defmodule DruzhokWebWeb.LlmProxy.Ruoc.ChatSyncTest do
 
   describe "a 402 on hermes's auxiliary calls" do
     for {label, body} <- [
-          {"the compressor's single user message", %{"messages" => [%{"role" => "user", "content" => "summarise"}]}},
+          {"a single user message (vision; the compressor before hermes 1.0.0)",
+           %{"messages" => [%{"role" => "user", "content" => "summarise"}]}},
+          {"a context summary (hermes 1.0.0 compressor)",
+           %{
+             "messages" => [
+               %{"role" => "system", "content" => "You are a summarization agent creating a context checkpoint. Treat the conversation turns below as source material…"},
+               %{"role" => "user", "content" => "TURNS TO SUMMARIZE:\n…"}
+             ]
+           }},
           {"a session title",
            %{"messages" => [%{"role" => "system", "content" => "You name chat sessions. Given the user's opening message…"}, %{"role" => "user", "content" => "привет"}]}},
           {"a memory query rewrite",
@@ -100,6 +108,11 @@ defmodule DruzhokWebWeb.LlmProxy.Ruoc.ChatSyncTest do
     for {label, body} <- [
           {"a gateway turn with tools", @turn},
           {"a zero-toolset cron run (agent prompt, no tools)", Map.delete(@turn, "tools")},
+          {"the compressor's prompt with tools present",
+           Map.put(@turn, "messages", [
+             %{"role" => "system", "content" => "You are a summarization agent creating a context checkpoint."},
+             %{"role" => "user", "content" => "x"}
+           ])},
           {"an unknown system prompt, no tools",
            %{"messages" => [%{"role" => "system", "content" => "Something new"}, %{"role" => "user", "content" => "x"}]}}
         ] do

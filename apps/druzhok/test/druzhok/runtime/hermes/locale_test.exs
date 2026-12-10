@@ -163,6 +163,11 @@ defmodule Druzhok.Runtime.Hermes.LocaleTest do
 
     @awaiting_hermes ~w(gateway.storage_file_refused)
 
+    # Keys an older hermes still in service reads and the current one dropped: kept
+    # while bots run it (hermes 1.0.0 folded the detailed turn error into
+    # `gateway.notify.turn_error`). Checked against the catalog only where it has them.
+    @older_hermes ~w(gateway.notify.turn_error_detailed)
+
     for lang <- ~w(ru en) do
       @lang lang
 
@@ -180,7 +185,8 @@ defmodule Druzhok.Runtime.Hermes.LocaleTest do
               assert text =~ "{free_mb}" and text =~ "{limit_mb}", key
             end
 
-            for {key, text} <- rendered, not (key in @awaiting_hermes and not Map.has_key?(bundled, key)) do
+            for {key, text} <- rendered,
+                not ((key in @awaiting_hermes or key in @older_hermes) and not Map.has_key?(bundled, key)) do
               assert Map.has_key?(bundled, key), "#{key} is not in hermes's #{@lang}.yaml"
 
               extra = MapSet.difference(placeholders(text), placeholders(bundled[key]))
