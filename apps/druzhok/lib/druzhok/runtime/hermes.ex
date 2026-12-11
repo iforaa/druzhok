@@ -253,6 +253,7 @@ defmodule Druzhok.Runtime.Hermes do
           |> drop_start_alias()
           |> sync_streaming_block()
           |> sync_plugins_block()
+          |> sync_dashboard_block()
           |> sync_gateway_block()
           |> sync_telegram_extra(instance)
           |> sync_mcp_servers()
@@ -967,8 +968,24 @@ defmodule Druzhok.Runtime.Hermes do
   # imports a bundled platform at gateway start unless `plugins.disabled` names it,
   # by its registry key `<category>/<dir>` (`plugin_identity.manifest_identity`;
   # the manifest names `discord-platform`/`slack-platform` would match too):
-  # discord.py, nacl, davey and slack_bolt/slack_sdk are ~25 MB of every bot.
-  @disabled_plugins ["platforms/discord", "platforms/slack"]
+  # discord.py, nacl, davey and slack_bolt/slack_sdk are ~25 MB of every bot;
+  # the others (a2a, signal, matrix, email, whatsapp, ...) ~6 MB together. Every
+  # bundled platform but telegram, as of 1.0.0: compare the tree's
+  # `plugins/platforms/` with this list on each upstream update.
+  @disabled_plugins ~w(
+    platforms/discord platforms/slack platforms/a2a platforms/bluebubbles platforms/buzz
+    platforms/email platforms/google_chat platforms/irc platforms/line platforms/matrix
+    platforms/mattermost platforms/ntfy platforms/photon platforms/raft platforms/signal
+    platforms/simplex platforms/sms platforms/teams platforms/whatsapp platforms/whatsapp_cloud
+  )
+
+  # Both host policy, written on every start whatever the bot's config holds.
+  # `auto_update_check_hours: 0` turns off the plugin-update check (bots reach no
+  # plugin source anyway), and a hermes that reads it first skips importing the
+  # plugin manager. `dashboard.warm_on_start: false` keeps the web dashboard
+  # unbuilt until its first request (~25 MB at idle); a hermes without the key
+  # ignores it.
+  @plugin_update_check_hours "0"
 
   defp sync_plugins_block(content) do
     content =
@@ -980,9 +997,13 @@ defmodule Druzhok.Runtime.Hermes do
       end
 
     put_block(content, "plugins", [
+      {"auto_update_check_hours", @plugin_update_check_hours},
       {"entries", {:merge, [{@host_events_plugin, {:merge, [{"allow_gateway_injection", "true"}]}}]}}
     ])
   end
+
+  defp sync_dashboard_block(content),
+    do: put_block(content, "dashboard", [{"warm_on_start", "false"}])
 
   defp put_plugin_lists(content) do
     content
@@ -1486,11 +1507,14 @@ defmodule Druzhok.Runtime.Hermes do
       - web/firecrawl
       - host-events
       disabled:
-      - platforms/discord
-      - platforms/slack
+    #{Enum.map_join(@disabled_plugins, "\n", &("  - " <> &1))}
+      auto_update_check_hours: #{@plugin_update_check_hours}
       entries:
         host-events:
           allow_gateway_injection: true
+
+    dashboard:
+      warm_on_start: false
 
     group_sessions_per_user: true
 

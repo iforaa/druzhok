@@ -228,8 +228,11 @@ acked, for 2 h) and acked with `POST /hooks/events/ack {"ids": ["<job>:<seq>"]}`
 completed. The `/hooks/*` routes take the tenant key, never enter `Druzhok.Inflight`, write no usage row and wake no bot; Telegram ids are strings
 on the wire. `sync_config` keeps `plugins.enabled` with `host-events` and `plugins.entries.host-events.allow_gateway_injection: true`.
 It also keeps `plugins.disabled` with `platforms/discord` and `platforms/slack` (the registry keys hermes's `manifest_identity`
-matches): hermes imports every bundled platform at gateway start otherwise, ~25 MB of discord.py/slack_bolt a bot never uses.
+matches) and every other bundled platform but telegram (`@disabled_plugins`, 20 as of hermes 1.0.0: on an upstream update, compare the tree's `plugins/platforms/` with it): hermes imports every bundled
+platform at gateway start otherwise, ~25 MB of discord.py/slack_bolt and ~6 MB of the rest a bot never uses.
 The same merge rules as `enabled` (missing entries added, others kept, a flow mapping left alone); new bots get it in the seed.
+Host policy on every start, as `allow_gateway_injection`: `plugins.auto_update_check_hours: 0` (no plugin-update check) and
+`dashboard.warm_on_start: false` (the web dashboard is built on its first request, not after READY, on a fork that reads the key; older trees ignore it).
 Only models whose catalogue entry has `reference: true` (Mureka) are listed and accepted. A song «по записи» (`reference` 1–3, lyrics
 required, webhook bots only): the webhook keeps the owner's last 3 private voice/audio/audio-document messages per bot
 (`Druzhok.Music.Recordings`, ETS, by `message_id`, 2 h, lost on restart); the row keeps `reference_file_id`/`reference_message_id`, the
