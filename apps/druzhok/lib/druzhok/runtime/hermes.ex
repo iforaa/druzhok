@@ -186,6 +186,11 @@ defmodule Druzhok.Runtime.Hermes do
   # other word forms, against 7-9 and 11 with 0. The provider's `prefetch` keeps
   # its own shared-words check, so automatic context stayed the same in that
   # test, importance 0.7 rows and short messages included.
+  # `MNEMOSYNE_EMBEDDING_MAX_CHARS` 8000 matches the gateway, which refuses any
+  # text over 8000 characters at /v1/embeddings; without it a long episode
+  # summary (seen up to 14k) was stored with no vector and never found by
+  # meaning. Only the text sent to embed is cut (prefix included), never the
+  # stored memory.
   defp mnemosyne_env(instance) do
     if memory_provider(instance) == "mnemosyne" do
       %{
@@ -196,6 +201,7 @@ defmodule Druzhok.Runtime.Hermes do
         "MNEMOSYNE_EMBEDDING_DIM" => @embedding_dim,
         "MNEMOSYNE_EMBEDDING_QUERY_PREFIX" => "query: ",
         "MNEMOSYNE_EMBEDDING_DOC_PREFIX" => "passage: ",
+        "MNEMOSYNE_EMBEDDING_MAX_CHARS" => "8000",
         "MNEMOSYNE_LEXICAL_GATE_MIN" => "0",
         "MNEMOSYNE_LLM_ENABLED" => "false",
         "MNEMOSYNE_HOST_LLM_ENABLED" => "false"
