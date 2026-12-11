@@ -510,6 +510,14 @@ defmodule Druzhok.Runtime.HermesTest do
   end
 
   describe "sync_config/2 — the host-events plugin" do
+    @new_platforms ~w(
+      platforms/a2a platforms/bluebubbles platforms/buzz platforms/email platforms/google_chat
+      platforms/irc platforms/line platforms/matrix platforms/mattermost platforms/ntfy
+      platforms/photon platforms/raft platforms/signal platforms/simplex platforms/sms
+      platforms/teams platforms/whatsapp platforms/whatsapp_cloud
+    )
+    @all_disabled ["platforms/discord", "platforms/slack" | @new_platforms]
+
     defp plugins_after(tmp_dir, start) do
       path = Path.join(tmp_dir, "config.yaml")
       File.write!(path, start)
@@ -525,8 +533,9 @@ defmodule Druzhok.Runtime.HermesTest do
     test "a config without plugins gets both, and injection allowed", %{tmp_dir: tmp_dir} do
       plugins = plugins_after(tmp_dir, "model:\n  default: \"x\"\n")
       assert Enum.sort(plugins["enabled"]) == ["host-events", "web/firecrawl"]
-      assert plugins["disabled"] == ["platforms/discord", "platforms/slack"]
+      assert plugins["disabled"] == @all_disabled
       assert plugins["entries"] == %{"host-events" => %{"allow_gateway_injection" => true}}
+      assert plugins["auto_update_check_hours"] == 0
     end
 
     @tag :tmp_dir
@@ -573,14 +582,14 @@ defmodule Druzhok.Runtime.HermesTest do
     test "enabled: [] is expanded", %{tmp_dir: tmp_dir} do
       plugins = plugins_after(tmp_dir, "plugins:\n  enabled: []\n")
       assert Enum.sort(plugins["enabled"]) == ["host-events", "web/firecrawl"]
-      assert plugins["disabled"] == ["platforms/discord", "platforms/slack"]
+      assert plugins["disabled"] == @all_disabled
     end
 
     @tag :tmp_dir
     test "plugins: {} gets both lists", %{tmp_dir: tmp_dir} do
       plugins = plugins_after(tmp_dir, "plugins: {}\n")
       assert Enum.sort(plugins["enabled"]) == ["host-events", "web/firecrawl"]
-      assert plugins["disabled"] == ["platforms/discord", "platforms/slack"]
+      assert plugins["disabled"] == @all_disabled
     end
 
     @tag :tmp_dir
@@ -599,14 +608,14 @@ defmodule Druzhok.Runtime.HermesTest do
       """
 
       plugins = plugins_after(tmp_dir, start)
-      assert plugins["disabled"] == ["other/thing", "platforms/slack", "platforms/discord"]
+      assert plugins["disabled"] == ["other/thing", "platforms/slack", "platforms/discord" | @new_platforms]
       assert plugins["enabled"] == ["web/firecrawl", "host-events"]
     end
 
     @tag :tmp_dir
     test "an inline disabled list is merged", %{tmp_dir: tmp_dir} do
       plugins = plugins_after(tmp_dir, "plugins:\n  enabled: [web/firecrawl]\n  disabled: [\"x/y\", platforms/discord]\n")
-      assert plugins["disabled"] == ["x/y", "platforms/discord", "platforms/slack"]
+      assert plugins["disabled"] == ["x/y", "platforms/discord", "platforms/slack" | @new_platforms]
       assert plugins["enabled"] == ["web/firecrawl", "host-events"]
     end
 
@@ -625,7 +634,7 @@ defmodule Druzhok.Runtime.HermesTest do
       plugins = plugins_after(tmp_dir, start)
       after_ = YamlElixir.read_from_string!(File.read!(Path.join(tmp_dir, "config.yaml")))
       assert after_["toolsets"]["disabled"] == ["a"]
-      assert plugins["disabled"] == ["platforms/discord", "platforms/slack"]
+      assert plugins["disabled"] == @all_disabled
     end
 
     @tag :tmp_dir
@@ -639,8 +648,70 @@ defmodule Druzhok.Runtime.HermesTest do
     test "a new bot's seed has them" do
       plugins = YamlElixir.read_from_string!(Hermes.build_config_yaml(@instance))["plugins"]
       assert Enum.sort(plugins["enabled"]) == ["host-events", "web/firecrawl"]
-      assert plugins["disabled"] == ["platforms/discord", "platforms/slack"]
+      assert plugins["disabled"] == @all_disabled
       assert plugins["entries"]["host-events"]["allow_gateway_injection"] == true
+      refute "platforms/telegram" in plugins["disabled"]
+      assert plugins["auto_update_check_hours"] == 0
+      assert YamlElixir.read_from_string!(Hermes.build_config_yaml(@instance))["dashboard"] == %{
+               "warm_on_start" => false
+             }
+    end
+
+    @tag :tmp_dir
+    test "the update check and the dashboard warm-up are off whatever the config held, other keys kept",
+         %{tmp_dir: tmp_dir} do
+      start = """
+      plugins:
+        auto_update_check_hours: 24
+        other_key: x
+      dashboard:
+        warm_on_start: true
+        theme: dark
+      """
+
+      plugins = plugins_after(tmp_dir, start)
+      cfg = YamlElixir.read_from_string!(File.read!(Path.join(tmp_dir, "config.yaml")))
+      assert plugins["auto_update_check_hours"] == 0
+      assert plugins["other_key"] == "x"
+      assert plugins["disabled"] == @all_disabled
+      assert cfg["dashboard"] == %{"warm_on_start" => false, "theme" => "dark"}
+    end
+
+    @tag :tmp_dir
+    test "an old config gets both keys", %{tmp_dir: tmp_dir} do
+      start = """
+      plugins:
+        enabled:
+        - web/firecrawl
+        - host-events
+        disabled:
+        - platforms/discord
+        - platforms/slack
+        entries:
+          host-events:
+            allow_gateway_injection: true
+      """
+
+      plugins = plugins_after(tmp_dir, start)
+      cfg = YamlElixir.read_from_string!(File.read!(Path.join(tmp_dir, "config.yaml")))
+      assert plugins["auto_update_check_hours"] == 0
+      assert plugins["disabled"] == @all_disabled
+      assert cfg["dashboard"] == %{"warm_on_start" => false}
+    end
+
+    @tag :tmp_dir
+    test "a flow-mapped dashboard is left alone", %{tmp_dir: tmp_dir} do
+      plugins_after(tmp_dir, "dashboard: {theme: dark}
+")
+      assert File.read!(Path.join(tmp_dir, "config.yaml")) =~ ~r/^dashboard: \{theme: dark\}$/m
+    end
+
+    @tag :tmp_dir
+    test "a flow-mapped plugins block gets no update-check key", %{tmp_dir: tmp_dir} do
+      path = Path.join(tmp_dir, "config.yaml")
+      File.write!(path, "plugins: {enabled: [web/firecrawl, host-events]}\n")
+      assert :ok = Hermes.sync_config(%{name: "b", model: "x", tenant_key: "k"}, tmp_dir)
+      refute File.read!(path) =~ "auto_update_check_hours"
     end
   end
 
