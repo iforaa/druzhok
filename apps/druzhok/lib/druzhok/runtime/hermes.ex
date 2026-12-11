@@ -252,7 +252,7 @@ defmodule Druzhok.Runtime.Hermes do
           |> sync_image_gen_block(instance)
           |> drop_start_alias()
           |> sync_streaming_block()
-          |> sync_plugins_enabled()
+          |> sync_plugins_block()
           |> sync_gateway_block()
           |> sync_telegram_extra(instance)
           |> sync_mcp_servers()
@@ -952,6 +952,7 @@ defmodule Druzhok.Runtime.Hermes do
   # FIRECRAWL_API_KEY (env_vars/1) pointing at druzhok's /v2/search (perplexity),
   # so enabling the plugin is all that's needed. Idempotent; covers existing bots
   # (here) and new bots (build_config_yaml/1 seeds the same block).
+  # `plugins.disabled` follows the same rules (@disabled_plugins below).
   #
   # `host-events` (the fork's plugin, pay-flow spec): tells druzhok when a turn
   # ended (`POST /hooks/turn-complete`) and long-polls the bot's song notes
@@ -962,13 +963,20 @@ defmodule Druzhok.Runtime.Hermes do
   @host_events_plugin "host-events"
   @enabled_plugins [@host_events_plugin, @web_search_plugin]
 
-  defp sync_plugins_enabled(content) do
+  # Bundled platform plugins bots never use (they talk only to Telegram). Hermes
+  # imports a bundled platform at gateway start unless `plugins.disabled` names it,
+  # by its registry key `<category>/<dir>` (`plugin_identity.manifest_identity`;
+  # the manifest names `discord-platform`/`slack-platform` would match too):
+  # discord.py, nacl, davey and slack_bolt/slack_sdk are ~25 MB of every bot.
+  @disabled_plugins ["platforms/discord", "platforms/slack"]
+
+  defp sync_plugins_block(content) do
     content =
       case inline_block(content, "plugins") do
         # A hand-written flow mapping (`plugins: {…}`) is left as it is.
         :flow -> content
-        {:empty, header} -> content |> String.replace(header, "plugins:", global: false) |> put_enabled_plugins()
-        :none -> put_enabled_plugins(content)
+        {:empty, header} -> content |> String.replace(header, "plugins:", global: false) |> put_plugin_lists()
+        :none -> put_plugin_lists(content)
       end
 
     put_block(content, "plugins", [
@@ -976,42 +984,48 @@ defmodule Druzhok.Runtime.Hermes do
     ])
   end
 
-  # Adds the missing ones of @enabled_plugins to `plugins.enabled`, looking only
-  # inside the top-level `plugins:` block (another block's `enabled:` is never
-  # touched). Whatever else is listed stays, in its order; a list already
-  # complete in block form is left byte for byte.
-  defp put_enabled_plugins(content) do
+  defp put_plugin_lists(content) do
+    content
+    |> put_plugin_list("enabled", @enabled_plugins)
+    |> put_plugin_list("disabled", @disabled_plugins)
+  end
+
+  # Adds the missing ones of `names` to `plugins.<key>`, looking only inside the
+  # top-level `plugins:` block (another block's `enabled:` is never touched).
+  # Whatever else is listed stays, in its order; a list already complete in
+  # block form is left byte for byte.
+  defp put_plugin_list(content, key, names) do
     lines = String.split(content, "\n")
 
     case yaml_block(lines, 0, "plugins", 0, length(lines) - 1) do
       nil ->
         String.trim_trailing(content) <>
-          "\n\nplugins:\n  enabled:\n" <> Enum.map_join(@enabled_plugins, "\n", &("  - " <> &1)) <> "\n"
+          "\n\nplugins:\n  #{key}:\n" <> Enum.map_join(names, "\n", &("  - " <> &1)) <> "\n"
 
       {idx, last} ->
         body = Enum.slice(lines, (idx + 1)..last//1)
         step = child_indent(body, 2)
-        {old, rest} = take_child(body, step, "enabled")
-        {have, block?, extra} = enabled_items(old)
-        want = have ++ (@enabled_plugins -- have)
+        {old, rest} = take_child(body, step, key)
+        {have, block?, extra} = list_items(old, key)
+        want = have ++ (names -- have)
 
         if block? and want == have do
           content
         else
-          child = [pad(step) <> "enabled:" | Enum.map(want, &(pad(step) <> "- " <> &1))]
+          child = [pad(step) <> key <> ":" | Enum.map(want, &(pad(step) <> "- " <> &1))]
           splice(lines, idx + 1, last, child ++ extra ++ rest)
         end
     end
   end
 
   # {names, written as a block list?, the comment and blank lines kept}.
-  defp enabled_items(nil), do: {[], false, []}
+  defp list_items(nil, _key), do: {[], false, []}
 
-  defp enabled_items([header | body]) do
+  defp list_items([header | body], key) do
     {items, extra} = Enum.split_with(body, &String.starts_with?(String.trim(&1), "- "))
     listed = Enum.map(items, &(&1 |> String.trim() |> String.trim_leading("- ") |> unquote_scalar()))
 
-    case Regex.run(~r/^[ \t]*enabled:[ \t]*(.*?)[ \t]*(?:#.*)?$/, header) do
+    case Regex.run(~r/^[ \t]*#{Regex.escape(key)}:[ \t]*(.*?)[ \t]*(?:#.*)?$/, header) do
       [_, ""] ->
         {listed, true, extra}
 
@@ -1471,6 +1485,9 @@ defmodule Druzhok.Runtime.Hermes do
       enabled:
       - web/firecrawl
       - host-events
+      disabled:
+      - platforms/discord
+      - platforms/slack
       entries:
         host-events:
           allow_gateway_injection: true
