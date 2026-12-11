@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Lets Mnemosyne send the tenant key to the bots' proxy on 127.0.0.1 or 10.77.0.1.
+"""Two independent patches to Mnemosyne's mnemosyne/core/embeddings.py.
 
+1. Lets Mnemosyne send the tenant key to the bots' proxy on 127.0.0.1 or 10.77.0.1.
 Mnemosyne 4 refuses any credentialed embedding call that is not https, loopback
 included, and has no setting for it: recall silently drops to keyword-only and new
 rows get no vectors. Bots reach the proxy only on loopback or on the bots' gateway
@@ -8,6 +9,17 @@ rows get no vectors. Bots reach the proxy only on loopback or on the bots' gatew
 not an option. Run after every `uv sync` of a hermes install; safe to rerun, and
 an install patched by an older version (loopback only, or the wording that named
 druzhok, which a bot on its own root must not read) is moved to this one in place.
+
+2. Imports fastembed only when something uses it. Upstream imports it at the top of
+embeddings.py, which pulls in onnxruntime, tokenizers and huggingface_hub (~56 MB per
+bot) although bots embed through the API and never call it. The name TextEmbedding
+stays readable (a module __getattr__ imports fastembed on first access, None if that
+fails), and the availability checks ask importlib.util.find_spec instead of importing.
+Local (fastembed) mode still works for whoever runs it.
+
+Both are applied in one write, or nothing is written: if either upstream text changed
+the script stops. --verify fails only when patch 1 is missing (rollback trees patched
+before patch 2 still pass) and prints a second line `lazy fastembed: yes|no`.
 
 usage: patch-mnemosyne.py [--verify] <hermes install dir>
 """
@@ -47,6 +59,107 @@ def marks(source):
     return sum(source.count(m) for m in MARKS)
 
 
+# Patch 2. Upstream's top-level import and the two checks built on it.
+LAZY_OLD = '''try:
+    from fastembed import TextEmbedding
+except Exception:
+    TextEmbedding = None
+
+def _is_fastembed_available() -> bool:
+    """Check if fastembed is available. Evaluates lazily, so a correct
+    sys.path ordering at call time won't be shadowed by an early import."""
+    return np is not None and TextEmbedding is not None
+'''
+# Its own mark: not one of MARKS, so the https patch keeps counting exactly one.
+LAZY_MARK = "# Lazy fastembed:"
+LAZY_NEW = LAZY_MARK + ''' imported on first use of TextEmbedding, not with this
+# module: it pulls in onnxruntime and tokenizers, which API embeddings never use.
+_TEXT_EMBEDDING_UNSET = object()
+
+
+def _text_embedding():
+    """fastembed's TextEmbedding, imported once on first call; None if that fails."""
+    cls = globals().get("TextEmbedding", _TEXT_EMBEDDING_UNSET)
+    if cls is _TEXT_EMBEDDING_UNSET:
+        try:
+            from fastembed import TextEmbedding as cls
+        except Exception:
+            cls = None
+        globals()["TextEmbedding"] = cls
+    return cls
+
+
+def __getattr__(name):
+    if name == "TextEmbedding":
+        return _text_embedding()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _is_fastembed_available() -> bool:
+    """Check if fastembed is available without importing it. Once it has been
+    imported (or failed to), that outcome is the answer."""
+    if np is None:
+        return False
+    cls = globals().get("TextEmbedding", _TEXT_EMBEDDING_UNSET)
+    if cls is not _TEXT_EMBEDDING_UNSET:
+        return cls is not None
+    import importlib.util
+    try:
+        return importlib.util.find_spec("fastembed") is not None
+    except (ImportError, ValueError):
+        return False
+'''
+# _get_model's gate: find_spec cannot see a fastembed whose import fails, so
+# the gate also imports it, as upstream's top-level import did (None = no model).
+LAZY_GATE_OLD = '''    if not _is_fastembed_available():
+        return None
+'''
+LAZY_GATE_NEW = '''    if not _is_fastembed_available() or _text_embedding() is None:
+        return None
+'''
+# _get_model reads the bare global, which a module __getattr__ does not serve.
+LAZY_CALL_OLD = '''                _embedding_model = TextEmbedding(
+'''
+LAZY_CALL_NEW = '''                _embedding_model = _text_embedding()(
+'''
+LAZY_PAIRS = ((LAZY_OLD, LAZY_NEW), (LAZY_GATE_OLD, LAZY_GATE_NEW), (LAZY_CALL_OLD, LAZY_CALL_NEW))
+
+
+def lazy_state(source):
+    """'yes' (patched once), 'no' (upstream as expected), or None (anything else)."""
+    n = source.count(LAZY_MARK)
+    if n == 1 and all(source.count(new) == 1 and old not in source for old, new in LAZY_PAIRS):
+        return "yes"
+    if n == 0 and all(source.count(old) == 1 for old, _ in LAZY_PAIRS):
+        return "no"
+    return None
+
+
+def patch_https(source):
+    """(new source, message), or exit when the upstream check changed."""
+    if NEW in source and marks(source) == 1:
+        return source, "already patched"
+    if marks(source) == 1 and source.count(NAMED) == 1:
+        return source.replace(NAMED, NEW), "patched (was the old wording)"
+    if marks(source) == 1 and source.count(PREV) == 1:
+        return source.replace(PREV, NEW), "patched (was loopback only)"
+    if marks(source) == 0 and source.count(OLD) == 1:
+        return source.replace(OLD, NEW), "patched"
+    sys.exit("the check changed upstream: read it and update this patch")
+
+
+def patch_lazy(source):
+    """(new source, message), or exit when the fastembed import changed upstream."""
+    state = lazy_state(source)
+    if state == "yes":
+        return source, "lazy fastembed: already patched"
+    if state == "no":
+        for old, new in LAZY_PAIRS:
+            source = source.replace(old, new)
+        return source, "lazy fastembed: patched"
+    sys.exit("the fastembed import changed upstream: read it and update this patch")
+
+
 def main(install, verify=False):
     found = glob.glob(os.path.join(
         install, ".venv/lib/python*/site-packages/mnemosyne/core/embeddings.py"))
@@ -61,23 +174,17 @@ def main(install, verify=False):
         if (NEW not in source and NAMED not in source) or marks(source) != 1:
             sys.exit(f"{path} is not patched, or patched twice: run ops/patch-mnemosyne.py")
         print("patched")
+        # Not a failure: a tree from before patch 2 still works, only heavier.
+        print("lazy fastembed: " + ("yes" if lazy_state(source) == "yes" else "no"))
         return
-    if NEW in source and marks(source) == 1:
-        print("already patched")
-    elif marks(source) == 1 and source.count(NAMED) == 1:
+    # Both checked before anything is written: never half a patch.
+    patched, https_msg = patch_https(source)
+    patched, lazy_msg = patch_lazy(patched)
+    if patched != source:
         with open(path, "w", encoding="utf-8") as f:
-            f.write(source.replace(NAMED, NEW))
-        print("patched (was the old wording)")
-    elif marks(source) == 1 and source.count(PREV) == 1:
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(source.replace(PREV, NEW))
-        print("patched (was loopback only)")
-    elif marks(source) == 0 and source.count(OLD) == 1:
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(source.replace(OLD, NEW))
-        print("patched")
-    else:
-        sys.exit("the check changed upstream: read it and update this patch")
+            f.write(patched)
+    print(https_msg)
+    print(lazy_msg)
     # Bots cannot write __pycache__.
     py_compile.compile(path, doraise=True)
 

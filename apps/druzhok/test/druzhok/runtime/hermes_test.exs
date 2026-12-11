@@ -525,6 +525,7 @@ defmodule Druzhok.Runtime.HermesTest do
     test "a config without plugins gets both, and injection allowed", %{tmp_dir: tmp_dir} do
       plugins = plugins_after(tmp_dir, "model:\n  default: \"x\"\n")
       assert Enum.sort(plugins["enabled"]) == ["host-events", "web/firecrawl"]
+      assert plugins["disabled"] == ["platforms/discord", "platforms/slack"]
       assert plugins["entries"] == %{"host-events" => %{"allow_gateway_injection" => true}}
     end
 
@@ -572,11 +573,73 @@ defmodule Druzhok.Runtime.HermesTest do
     test "enabled: [] is expanded", %{tmp_dir: tmp_dir} do
       plugins = plugins_after(tmp_dir, "plugins:\n  enabled: []\n")
       assert Enum.sort(plugins["enabled"]) == ["host-events", "web/firecrawl"]
+      assert plugins["disabled"] == ["platforms/discord", "platforms/slack"]
+    end
+
+    @tag :tmp_dir
+    test "plugins: {} gets both lists", %{tmp_dir: tmp_dir} do
+      plugins = plugins_after(tmp_dir, "plugins: {}\n")
+      assert Enum.sort(plugins["enabled"]) == ["host-events", "web/firecrawl"]
+      assert plugins["disabled"] == ["platforms/discord", "platforms/slack"]
+    end
+
+    @tag :tmp_dir
+    test "an existing disabled list keeps its entries and gets the missing ones", %{tmp_dir: tmp_dir} do
+      start = """
+      plugins:
+        enabled:
+        - web/firecrawl
+        - host-events
+        disabled:
+        - other/thing
+        - platforms/slack
+        entries:
+          host-events:
+            allow_gateway_injection: true
+      """
+
+      plugins = plugins_after(tmp_dir, start)
+      assert plugins["disabled"] == ["other/thing", "platforms/slack", "platforms/discord"]
+      assert plugins["enabled"] == ["web/firecrawl", "host-events"]
+    end
+
+    @tag :tmp_dir
+    test "an inline disabled list is merged", %{tmp_dir: tmp_dir} do
+      plugins = plugins_after(tmp_dir, "plugins:\n  enabled: [web/firecrawl]\n  disabled: [\"x/y\", platforms/discord]\n")
+      assert plugins["disabled"] == ["x/y", "platforms/discord", "platforms/slack"]
+      assert plugins["enabled"] == ["web/firecrawl", "host-events"]
+    end
+
+    @tag :tmp_dir
+    test "a seeded config keeps its lists as they are", %{tmp_dir: tmp_dir} do
+      seed = Hermes.build_config_yaml(@instance)
+      assert seed =~ "  disabled:\n  - platforms/discord\n  - platforms/slack\n"
+      # put_block moves `entries` to the top of the block; the lists stay.
+      assert plugins_after(tmp_dir, seed) == YamlElixir.read_from_string!(seed)["plugins"]
+      assert File.read!(Path.join(tmp_dir, "config.yaml")) =~ "  disabled:\n  - platforms/discord\n  - platforms/slack\n"
+    end
+
+    @tag :tmp_dir
+    test "another block's disabled list is never touched", %{tmp_dir: tmp_dir} do
+      start = "toolsets:\n  disabled:\n  - a\nplugins:\n  enabled: [web/firecrawl, host-events]\n"
+      plugins = plugins_after(tmp_dir, start)
+      after_ = YamlElixir.read_from_string!(File.read!(Path.join(tmp_dir, "config.yaml")))
+      assert after_["toolsets"]["disabled"] == ["a"]
+      assert plugins["disabled"] == ["platforms/discord", "platforms/slack"]
+    end
+
+    @tag :tmp_dir
+    test "a flow mapping gets no disabled list either", %{tmp_dir: tmp_dir} do
+      path = Path.join(tmp_dir, "config.yaml")
+      File.write!(path, "plugins: {enabled: [web/firecrawl, host-events]}\n")
+      assert :ok = Hermes.sync_config(%{name: "b", model: "x", tenant_key: "k"}, tmp_dir)
+      refute File.read!(path) =~ "platforms/discord"
     end
 
     test "a new bot's seed has them" do
       plugins = YamlElixir.read_from_string!(Hermes.build_config_yaml(@instance))["plugins"]
       assert Enum.sort(plugins["enabled"]) == ["host-events", "web/firecrawl"]
+      assert plugins["disabled"] == ["platforms/discord", "platforms/slack"]
       assert plugins["entries"]["host-events"]["allow_gateway_injection"] == true
     end
   end
