@@ -1389,6 +1389,32 @@ defmodule Druzhok.Runtime.HermesTest do
       assert second == content
     end
 
+    test "keeps one code kernel, closed after 3 min idle, keeping hermes's other code_execution keys",
+         %{tmp_dir: tmp_dir} do
+      yaml =
+        "model:\n  default: \"x\"\ncode_execution:\n  mode: project\n  max_session_kernels: 4\n  kernel_idle_timeout: 1800\n"
+
+      {cfg, content} = tune(tmp_dir, yaml)
+
+      assert cfg["code_execution"] == %{
+               "mode" => "project",
+               "max_session_kernels" => 1,
+               "kernel_idle_timeout" => 180
+             }
+
+      assert length(String.split(content, "kernel_idle_timeout")) == 2
+      {_, second} = tune(tmp_dir, nil)
+      assert second == content
+
+      {:ok, stripped} = content |> Hermes.strip_tuning_keys() |> YamlElixir.read_from_string()
+      assert stripped["code_execution"] == %{"mode" => "project"}
+    end
+
+    test "writes the code kernel limits on a config without the block", %{tmp_dir: tmp_dir} do
+      {cfg, _} = tune(tmp_dir, "model:\n  default: \"x\"\n")
+      assert cfg["code_execution"] == %{"max_session_kernels" => 1, "kernel_idle_timeout" => 180}
+    end
+
     test "strip_tuning_keys/1 removes the sub-agent limits and keeps hermes's delegation keys", %{
       tmp_dir: tmp_dir
     } do
