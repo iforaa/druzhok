@@ -271,6 +271,7 @@ defmodule Druzhok.Runtime.Hermes do
           |> sync_model_facts(instance)
           |> sync_agent_block(instance)
           |> sync_delegation_block()
+          |> sync_code_execution_block()
           |> sync_skills_block()
           |> sync_terminal_block(data_root)
           |> drop_messaging_block()
@@ -494,6 +495,19 @@ defmodule Druzhok.Runtime.Hermes do
 
   defp sync_delegation_block(content), do: put_block(content, "delegation", @delegation_limits)
 
+  # Python kept alive between execute_code calls (hermes defaults: 4 kernels,
+  # 30 min idle). One kernel with pypdf/openpyxl loaded holds 130-210 MB of the
+  # bot's memory, and while it lives the bot has more than one process, so
+  # Lifecycle.Idle never lets it sleep. 1 kernel, closed after 3 min idle:
+  # files survive, Python variables of a call made later than that do not.
+  @code_kernel_limits [
+    {"max_session_kernels", "1"},
+    {"kernel_idle_timeout", "180"}
+  ]
+
+  defp sync_code_execution_block(content),
+    do: put_block(content, "code_execution", @code_kernel_limits)
+
   # Bundled skills that need a Mac, GitHub access, an external API or a
   # coding-agent CLI that is not installed; the skills index in every system
   # prompt lists them and some send the model after tools it lacks. Coding
@@ -543,6 +557,7 @@ defmodule Druzhok.Runtime.Hermes do
       Enum.map(@turn_budget, fn {k, _} -> {k, :delete} end) ++ [{"disabled_toolsets", :delete}]
     )
     |> put_block("delegation", Enum.map(@delegation_limits, fn {k, _} -> {k, :delete} end))
+    |> put_block("code_execution", Enum.map(@code_kernel_limits, fn {k, _} -> {k, :delete} end))
     |> put_block("skills", [{"disabled", :delete}])
     |> put_block("terminal", [{"cwd", :delete}])
   end
