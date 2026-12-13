@@ -1,5 +1,6 @@
 defmodule DruzhokWebWeb.AppControllerTest do
   use DruzhokWebWeb.ConnCase, async: false
+  require Ecto.Query
   alias Druzhok.{Repo, Instance, RuocStub, AppPort}
   alias Druzhok.App.{Accounts, Identity}
 
@@ -126,6 +127,8 @@ defmodule DruzhokWebWeb.AppControllerTest do
         do: refute(Repo.exists?(Accounts.rows(table, b)))
 
     assert AppPort.cleanup?(b.id)
+    waiting = Accounts.issue(b)
+    assert json_response(link.("new", waiting.code), 503)["error"]["type"] == "waking"
   end
 
   test "app creation, partner reference, cap and lifecycle deletion", %{stub: stub} do
@@ -147,6 +150,9 @@ defmodule DruzhokWebWeb.AppControllerTest do
     assert json_response(post(phone("b"), "/m/api/bot", "{}"), 503)["error"]["type"] == "no_slots"
     assert unlink("a") == %{"result" => "deleting", "bot_account_id" => b.ruoc_account_id}
     assert %{delete_requested: true, active: false} = Repo.get!(Instance, b.id)
+    Repo.delete!(b)
+    :ets.delete_all_objects(Identity)
+    assert unlink("a") == %{"result" => "deleting", "bot_account_id" => b.ruoc_account_id}
   end
 
   defp session(b, id) do
@@ -252,10 +258,13 @@ defmodule DruzhokWebWeb.AppControllerTest do
            )["run_id"] == "r"
 
     Bypass.expect_once(h, "GET", "/v1/runs/r/events", fn c ->
-      resp(c, 200, "data: hello\n\n: stream closed\n\n")
+      {:ok, c} = chunk(send_chunked(c, 200), "data: hello\n\n: stream cl")
+      {:ok, c} = chunk(c, "osed\n\n")
+      c
     end)
 
     assert get(phone("a"), "/m/api/runs/r/events").resp_body =~ "data: hello"
+    assert Repo.exists?(Ecto.Query.where(Druzhok.App.Chats.run(b, "r"), state: "streamed"))
 
     Bypass.expect_once(h, "POST", "/api/sessions/root/messages", fn c ->
       {:ok, body, c} = read_body(c)
@@ -433,7 +442,7 @@ defmodule DruzhokWebWeb.AppControllerTest do
     assert [%{"session_id" => "side", "title" => "two"}] =
              json_response(get(phone("a"), "/m/api/sessions"), 200)["sessions"]
 
-    Bypass.expect_once(h, "DELETE", "/api/sessions/side", fn c -> resp(c, 204, "") end)
+    Bypass.expect_once(h, "DELETE", "/api/sessions/side", fn c -> resp(c, 404, "") end)
     assert delete(phone("a"), "/m/api/sessions/side").status == 200
     assert json_response(get(phone("a"), "/m/api/sessions"), 200)["sessions"] == []
   end
@@ -453,5 +462,41 @@ defmodule DruzhokWebWeb.AppControllerTest do
 
     assert get(phone("a"), "/m/api/storage/file?path=file.txt").resp_body == "contents"
     assert Repo.get!(Instance, b.id).start_seq == 0
+  end
+
+  test "permanent upstream errors never request wake retries", %{hermes: h} do
+    b = bot(10, app_account_id: "a")
+    session(b, "side")
+
+    for {status, expected} <- [{409, 400}, {404, 404}, {500, 503}] do
+      Bypass.expect_once(h, "POST", "/api/sessions", fn c -> resp(c, status, "{}") end)
+      c = post(phone("a"), "/m/api/sessions", "{}")
+      refute json_response(c, expected)["error"]["type"] == "waking"
+      assert get_resp_header(c, "retry-after") == []
+    end
+
+    Bypass.expect_once(h, "POST", "/v1/runs", fn c -> resp(c, 409, "{}") end)
+    assert post(phone("a"), "/m/api/sessions/side/chat", ~s({"text":"hi"})).status == 400
+  end
+
+  test "jobs-only unlink retries a failed deletion before turning the API off", %{hermes: h} do
+    b = bot(10, app_account_id: "a")
+    %{data_root: root} = Druzhok.BotFixtures.with_tmp_data_root()
+    path = Path.join([root, b.name, "cron"])
+    File.mkdir_p!(path)
+
+    File.write!(
+      Path.join(path, "jobs.json"),
+      Jason.encode!(%{jobs: [%{id: "job", origin: %{platform: "app", chat_id: "gone"}}]})
+    )
+
+    assert unlink("a")["result"] == "unlinked"
+    current = Repo.get!(Instance, b.id)
+    Bypass.expect_once(h, "DELETE", "/api/jobs/job", fn c -> resp(c, 500, "") end)
+    assert {:error, :unavailable} == Druzhok.App.Jobs.cleanup(current)
+    assert AppPort.cleanup?(b.id)
+    Bypass.expect_once(h, "DELETE", "/api/jobs/job", fn c -> resp(c, 204, "") end)
+    assert :ok == Druzhok.App.Jobs.cleanup(current)
+    refute AppPort.cleanup?(b.id)
   end
 end

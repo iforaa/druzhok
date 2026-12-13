@@ -812,7 +812,7 @@ defmodule Druzhok.Lifecycle.Bot do
   defp rss(%{mem_bytes: b}), do: " (rss #{div(b, 1024 * 1024)} MB)"
   defp rss(_), do: ""
 
-  # Every stop: hold the relay, let a delivery in flight finish, then stop.
+  # Telegram stops hold the relay and drain first. App-only bots have no relay.
   # A pause the relay set (wrong_owner, rejected_config) already holds it and
   # is kept, so the start that follows decides about it, not this stop.
   defp stop_unit(inst, reason) do

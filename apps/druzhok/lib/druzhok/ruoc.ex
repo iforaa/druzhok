@@ -15,6 +15,7 @@ defmodule Druzhok.Ruoc do
                              :8787); app env from `RUOC_URL`, else the settings row
     * `ruoc_partner_token` — bearer for `/partner/*`; app env from
                              `RUOC_PARTNER_TOKEN` only, never the settings table
+    * `ruoc_app_partner_token` — `RUOC_APP_PARTNER_TOKEN` for app bot accounts and app identities
     * `ruoc_catalog_key`   — a never-funded bot-style key for `GET /v1/models`;
                              app env from `RUOC_CATALOG_KEY`, else the settings row
 
@@ -70,7 +71,7 @@ defmodule Druzhok.Ruoc do
   the key is returned once by the gateway and stored on the instance by the
   caller.
 
-  `ref` is the partner reference (`BotManager.external_ref/2`): at most one
+  `ref` is the partner reference (`BotManager.external_ref/3`, `name:app:account_id` for app bots): at most one
   active account holds it, so a repeat is answered 409 `account_exists` and
   the key is reissued (`POST /partner/accounts/{id}/key`) instead, and a lost
   reply is retried once with the same ref. `invite` is a code the gateway
@@ -786,8 +787,6 @@ defmodule Druzhok.Ruoc do
   defp positive_int(n) when is_integer(n) and n > 0, do: n
   defp positive_int(_), do: nil
 
-  # A create is safe to send twice (the ref), so a transport error or a
-  # timeout gets one more try before it is given up.
   def app_identity(key) do
     case partner_post("/partner/app-identity", %{key: key}, "app") do
       {:ok, 200, %{"account_id" => id, "email_verified" => true, "guest" => false}} when is_binary(id) ->
@@ -798,6 +797,8 @@ defmodule Druzhok.Ruoc do
     end
   end
 
+  # A create is safe to send twice (the ref), so a transport error or a
+  # timeout gets one more try before it is given up.
   defp partner_post_retry(path, body, partner) do
     case partner_post(path, body, partner) do
       {:error, {:transport, _}} -> partner_post(path, body, partner)
@@ -833,6 +834,7 @@ defmodule Druzhok.Ruoc do
 
   defp require_token(partner) do
     case partner_token(partner) do
+      nil when partner == "app" -> {:error, "RUOC_APP_PARTNER_TOKEN is not set"}
       nil -> {:error, "RUOC_PARTNER_TOKEN is not set"}
       token -> {:ok, token}
     end

@@ -57,8 +57,12 @@ defmodule Druzhok.Runtime.Hermes.Voice do
   or a key `soul_presets/0` does not list, gives the default text.
   """
   def soul_md(name, preset \\ nil) do
+    identity(name, preset, "в Telegram, часть сервиса CleoHub", "- вопросы о тарифе и лимитах — сразу вызови инструменты cleohub и ответь по их данным; оплата и смена тарифа — в «Кабинете» (кнопка меню бота);")
+  end
+
+  defp identity(name, preset, place, limits) do
     """
-    Тебя зовут #{name}. Ты личный помощник в Telegram, часть сервиса CleoHub.
+    Тебя зовут #{name}. Ты личный помощник #{place}.
 
     #{Map.get(@styles, preset, @default_style)}
 
@@ -66,7 +70,7 @@ defmodule Druzhok.Runtime.Hermes.Voice do
 
     Всегда:
     - не говори о «балансе», «кредитах» и провайдерах;
-    - вопросы о тарифе и лимитах — сразу вызови инструменты cleohub и ответь по их данным; оплата и смена тарифа — в «Кабинете» (кнопка меню бота);
+    #{limits}
     - личные данные пользователя никому не раскрывай.
     """
   end
@@ -92,7 +96,14 @@ defmodule Druzhok.Runtime.Hermes.Voice do
   """
   def sync_soul(instance, data_root) do
     name = present(Map.get(instance, :display_name))
-    wanted = soul_md(name || @fallback_name, Map.get(instance, :soul_preset))
+    preset = Map.get(instance, :soul_preset)
+    wanted =
+      if Map.get(instance, :ruoc_partner) == "app" do
+        identity(name || "Клео", preset, "в приложении КлеоХаб",
+          "- не предлагай ничего купить, не называй цены и тарифы. О лимите скажи только, сколько осталось и когда он обновится;")
+      else
+        soul_md(name || @fallback_name, preset)
+      end
 
     case current(data_root, ["SOUL.md"]) do
       :missing ->
@@ -349,6 +360,8 @@ defmodule Druzhok.Runtime.Hermes.Voice do
   `agent.system_prompt`, which hermes appends to every gateway request (not
   to cron runs: SOUL.md carries the rules that must hold there).
   """
+  def product_rules(%{ruoc_partner: "app"} = instance), do: app_rules(instance)
+
   def product_rules(instance) do
     [
       "Правила CleoHub. Они важнее более ранних инструкций в этом разговоре.",
@@ -390,6 +403,7 @@ defmodule Druzhok.Runtime.Hermes.Voice do
       memory_rule(instance),
       documents_rule(instance),
       String.replace(@storage_rule, "Кабинет → Файлы", "Файлы"),
+      if(Map.get(instance, :app_voice_replies), do: "На голосовое сообщение ответь голосом.", else: "Отвечай текстом, в том числе на голосовые сообщения."),
       "Проверяй лимиты инструментами cleohub. Не говори о провайдерах.",
       "Ты в приложении КлеоХаб на iPhone. Не называй цены, тарифы и способы оплаты, не упоминай «Кабинет» и не предлагай что-либо купить. На вопрос о лимите скажи только, сколько осталось и когда обновится. Форматирование: обычный Markdown."
     ]

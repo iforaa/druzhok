@@ -1,5 +1,5 @@
 defmodule Druzhok.App.Identity do
-  @moduledoc "Short-lived gateway identities. Only digests cross into the cache."
+  @moduledoc "Short-lived app state. Gateway keys are indexed by digest and never cached in plaintext."
   use GenServer
 
   def start_link(_), do: GenServer.start_link(__MODULE__, nil, name: __MODULE__)
@@ -53,13 +53,20 @@ defmodule Druzhok.App.Identity do
 
   def lock(account, fun), do: :global.trans({{__MODULE__, account}, self()}, fun)
 
-  def drop(account, result) do
+  def drop(account) do
     # Fence a response in flight while the gateway finishes deleting its keys.
-    put({:deleted, account}, result, 3600)
+    put({:deleted, account}, true, 3600)
     :ets.match_delete(__MODULE__, {:_, account, :_})
   end
 
-  def deleted?(account), do: get({:deleted, account}) != nil
+  def deleted?(account) do
+    import Ecto.Query
+
+    get({:deleted, account}) != nil or
+      Druzhok.Repo.exists?(
+        from(d in "gateway_deletions", where: d.account_hash == ^hash(account))
+      )
+  end
 
   def get(key) do
     case :ets.lookup(__MODULE__, key) do

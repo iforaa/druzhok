@@ -73,12 +73,28 @@ defmodule Druzhok.AppPortTest do
     assert Repo.get!(Instance, b.id).start_seq == 1
   end
 
-  test "app partner on provision and suspend" do
+  test "app partner on provision and lifecycle deletion", %{bot: bot} do
     stub = RuocStub.start()
     assert {:ok, %{account_id: id}} = Ruoc.create_account("x", "ref", partner: "app")
-    assert :ok = Ruoc.suspend(id, "app")
+    %{data_root: root} = BotFixtures.with_tmp_data_root()
+    Druzhok.HostStub.use()
+    BotFixtures.start_lifecycle()
 
-    for route <- ["POST /partner/accounts", "POST /partner/accounts/:id/suspend"] do
+    Repo.update!(
+      Ecto.Changeset.change(bot,
+        ruoc_partner: "app",
+        ruoc_account_id: id,
+        workspace: Path.join([root, bot.name, "workspace"])
+      )
+    )
+
+    assert :ok = Druzhok.BotManager.delete(bot.name, wait: true)
+
+    for route <- [
+          "POST /partner/accounts",
+          "DELETE /partner/accounts/:id/sites",
+          "POST /partner/accounts/:id/suspend"
+        ] do
       [call] = RuocStub.calls(stub, route)
       assert {"authorization", "Bearer app-secret"} in call.headers
     end

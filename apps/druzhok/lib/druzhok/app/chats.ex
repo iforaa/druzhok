@@ -52,7 +52,8 @@ defmodule Druzhok.App.Chats do
         %{session_id: id}
       end)
     else
-      _ -> {:error, :waking}
+      {:error, _} = error -> error
+      _ -> {:error, :unavailable}
     end
   end
 
@@ -76,7 +77,8 @@ defmodule Druzhok.App.Chats do
   end
 
   defp execute(b, id, :delete, _) do
-    with {:ok, _} <- Hermes.request(b, :delete, "/api/sessions/#{id}") do
+    with {result, detail} when result == :ok or detail == :not_found <-
+           Hermes.request(b, :delete, "/api/sessions/#{id}") do
       Repo.transaction(fn ->
         Repo.delete_all(from(r in rows("app_runs", b), where: r.session_id == ^id))
         Repo.delete_all(session(b, id))

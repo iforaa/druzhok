@@ -220,11 +220,11 @@ defmodule Druzhok.App.Accounts do
           fn ->
             result =
               case Repo.get_by(Instance, app_account_id: account) do
-                nil -> Identity.get({:deleted, account}) || %{result: "none"}
+                nil -> previous_deletion(account)
                 b -> detach(b)
               end
 
-            Identity.drop(account, result)
+            Identity.drop(account)
             result
           end,
           mode: :immediate
@@ -234,7 +234,25 @@ defmodule Druzhok.App.Accounts do
     end)
   end
 
+  defp previous_deletion(account) do
+    case Repo.one(
+           from(d in "gateway_deletions",
+             where: d.account_hash == ^Identity.hash(account),
+             select: d.bot_account_id
+           )
+         ) do
+      nil -> %{result: "none"}
+      id -> %{result: "deleting", bot_account_id: id}
+    end
+  end
+
   defp detach(%{telegram_token: nil} = b) do
+    Repo.insert_all(
+      "gateway_deletions",
+      [%{account_hash: Identity.hash(b.app_account_id), bot_account_id: b.ruoc_account_id}],
+      on_conflict: :nothing
+    )
+
     Repo.delete_all(rows("app_push_tokens", b))
     :ok = BotManager.delete(b.name)
     %{result: "deleting", bot_account_id: b.ruoc_account_id}
@@ -242,6 +260,9 @@ defmodule Druzhok.App.Accounts do
 
   defp detach(b) do
     sessions = Repo.all(from(s in rows("app_sessions", b), select: s.session_id))
+    # A user can delete the only side chat before ever opening main. Its
+    # reminders still belong to this link. Empty is a jobs-only cleanup row.
+    sessions = if sessions == [], do: [""], else: sessions
     now = System.system_time(:second)
 
     Repo.insert_all(
@@ -261,7 +282,6 @@ defmodule Druzhok.App.Accounts do
       )
     )
 
-    if sessions == [] and b.active, do: BotManager.restart(b.name)
     %{result: "unlinked"}
   end
 end

@@ -82,7 +82,8 @@ defmodule Druzhok.App.Hermes do
       case status do
         404 -> {:error, :not_found}
         n when n in 200..299 -> if data == "", do: {:ok, %{}}, else: Jason.decode(data)
-        _ -> {:error, :waking}
+        n when n in 400..499 and n not in [401, 403] -> {:error, :invalid_request}
+        _ -> {:error, :unavailable}
       end
     else
       _ -> {:error, :waking}

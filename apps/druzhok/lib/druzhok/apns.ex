@@ -67,16 +67,26 @@ defmodule Druzhok.Apns do
             )
           ) do
       case send_one(token, env, body) do
-        {:ok, %{status: 410}} ->
-          Repo.delete_all(
-            from(p in "app_push_tokens", where: p.id == ^id and p.updated_at == ^version)
-          )
-
         {:ok, %{status: 200}} ->
           :ok
 
-        _ ->
-          Logger.warning("APNs delivery failed for bot #{b.id}")
+        {:ok, %{status: status, body: response}} ->
+          reason =
+            case Jason.decode(response) do
+              {:ok, %{"reason" => r}} when is_binary(r) -> String.slice(r, 0, 64)
+              _ -> "unknown"
+            end
+
+          Logger.warning("APNs bot #{b.id} HTTP #{status} (#{reason})")
+
+          if status == 410 or (status == 400 and reason == "BadDeviceToken") do
+            Repo.delete_all(
+              from(p in "app_push_tokens", where: p.id == ^id and p.updated_at == ^version)
+            )
+          end
+
+        {:error, reason} ->
+          Logger.warning("APNs delivery failed for bot #{b.id} (#{inspect(error_class(reason))})")
       end
     end
   end
@@ -95,8 +105,12 @@ defmodule Druzhok.Apns do
     Finch.build(:post, base <> "/3/device/" <> token, headers, body)
     |> Finch.request(Druzhok.ApnsFinch, receive_timeout: 10_000)
   rescue
-    _ -> :error
+    e -> {:error, e}
   end
+
+  # Error messages can contain credentials. Log only the class.
+  defp error_class(%module{}), do: module
+  defp error_class(_), do: :transport
 
   defp jwt do
     key_id = System.fetch_env!("APNS_KEY_ID")

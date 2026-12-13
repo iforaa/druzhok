@@ -357,7 +357,8 @@ defmodule Druzhok.CLI do
     per_bot =
       Enum.flat_map(instances, fn inst ->
         account = by_id[inst.ruoc_account_id]
-        ref = if Map.get(inst, :ruoc_partner) == "app", do: "#{inst.name}:app:#{inst.app_account_id}", else: BotManager.external_ref(inst.name, inst.owner_telegram_id)
+        app = if Map.get(inst, :ruoc_partner) == "app", do: inst.app_account_id
+        ref = BotManager.external_ref(inst.name, inst.owner_telegram_id, app)
 
         account_finding =
           cond do

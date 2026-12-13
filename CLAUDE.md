@@ -225,7 +225,7 @@ The bot hears what became of the song (`Druzhok.Music.Notes`, pay-flow spec): on
 refused for money, delivered, failed with what was charged, not_sent; a newer one replaces it and bumps `note_seq`), long-polled by the plugin with
 `GET /hooks/events?wait=25` (held until a note is written; `retry_after: 30` while the relay is paused; offered again 60 s after an offer until
 acked, for 2 h) and acked with `POST /hooks/events/ack {"ids": ["<job>:<seq>"]}` (this bot's rows, seq ≤ `note_seq`) once the injected turn
-completed. The `/hooks/*` routes take the tenant key, never enter `Druzhok.Inflight`, write no usage row and wake no bot; Telegram ids are strings
+completed. The song and turn-complete hooks take the tenant key, never enter `Druzhok.Inflight`, write no usage row and wake no bot; Telegram ids are strings
 on the wire. `sync_config` keeps `plugins.enabled` with `host-events` and `plugins.entries.host-events.allow_gateway_injection: true`.
 It also keeps `plugins.disabled` with `platforms/discord` and `platforms/slack` (the registry keys hermes's `manifest_identity`
 matches) and every other bundled platform but telegram (`@disabled_plugins`, 20 as of hermes 1.0.0: on an upstream update, compare the tree's `plugins/platforms/` with it): hermes imports every bundled
@@ -250,6 +250,17 @@ Sites (`Druzhok.Sites`, CleoHub release spec PR G): ruoc-gateway stores and serv
 build one. Turning hosting off (`BotSettings.update`, so the panel and `ops/druzhok set`) takes every published site down, then writes the row, then sweeps once more; if
 the gateway refuses the first pass nothing is saved (sites already down stay down), and a publish still uploading takes itself down when it ends. A delete calls `DELETE /partner/accounts/{id}/sites` before the suspend,
 on the same backoff. Files stay in `workspace/sites`. Deploy after the gateway has the site API and hermes has the tools.
+
+КлеоХаб iOS uses `/m/api/*` behind the same Caddy edge secret as the cabinet. Configure
+`RUOC_APP_PARTNER_TOKEN` in druzhok.env for app identities and app-made bots (partner `app`,
+`external_ref` of `<name>:app:<account_id>`, Settings `app_bot_cap` defaults to 20). Linked Telegram
+bots keep their main partner. The gateway calls `/internal/app-unlink` with `FETCH_SECRET`.
+Before enabling links, check TCP 21000–21999 is free and install the updated druzhok-ctl. It adds
+the private Hermes listener at 21000 + bot id to the existing nft uid/port reply set. This listener
+runs while linked or awaiting cleanup. App-only bots sleep without a Telegram relay.
+`POST /hooks/app-delivery` uses the tenant key, enters Inflight and may wake the bot to append a reminder.
+For APNs set `APNS_KEY_ID` and `APNS_TEAM_ID` in druzhok.env and install the private key at
+`/etc/druzhok/apns.p8` readable by the druzhok service user only and root. Topic is `ru.ruoc.mobile`.
 
 ruoc-gateway settings: `RUOC_URL` / `RUOC_CATALOG_KEY` env (or `ops/druzhok settings set`), and
 `RUOC_PARTNER_TOKEN` in `/etc/druzhok/druzhok.env` **only** (never a settings row). Druzhok is a ruoc

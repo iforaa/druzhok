@@ -53,7 +53,7 @@ defmodule Druzhok.BotManager do
       opts[:app_account_id] || Druzhok.Ruoc.configured?() ->
         label = ruoc_label(name, opts[:owner_telegram_id])
         partner = if opts[:app_account_id], do: "app", else: "main"
-        ref = if partner == "app", do: "#{name}:app:#{opts[:app_account_id]}", else: external_ref(name, opts[:owner_telegram_id])
+        ref = external_ref(name, opts[:owner_telegram_id], opts[:app_account_id])
 
         case Druzhok.Ruoc.create_account(label, ref, partner: partner, invite: opts[:invite]) do
           {:ok, %{account_id: id, api_key: key}} ->
@@ -366,7 +366,9 @@ defmodule Druzhok.BotManager do
   The partner reference of a bot's ruoc account: deterministic, the same rule
   as `ruocd partner adopt`. At most one active account holds it.
   """
-  def external_ref(name, owner_id), do: "#{name}:#{owner_id || "-"}"
+  def external_ref(name, owner_id, app_account_id \\ nil)
+  def external_ref(name, owner_id, nil), do: "#{name}:#{owner_id || "-"}"
+  def external_ref(name, _, app_account_id), do: "#{name}:app:#{app_account_id}"
 
   # Creating a bot is what admission means. With a code the hint is its first
   # characters; without one (the operator, a grandfathered owner, a recreate)
@@ -378,7 +380,7 @@ defmodule Druzhok.BotManager do
 
   defp admit_owner(_), do: :ok
 
-  # Every bot on prod is relayed (it can sleep only then). A failure leaves the
+  # Telegram bots on prod sleep with a relay. App-only bots sleep without one. A failure leaves the
   # new bot polling, which still works, so it is not a creation error.
   defp use_webhook(%{telegram_token: nil}), do: :ok
   defp use_webhook(instance) do

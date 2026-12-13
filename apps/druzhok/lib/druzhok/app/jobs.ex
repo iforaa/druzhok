@@ -101,7 +101,11 @@ defmodule Druzhok.App.Jobs do
     Hermes.with_awake(b, fn current ->
       sessions = Repo.all(from(s in rows("app_cleanup", current), select: s.session_id))
 
-      with :ok <- each(sessions, &Hermes.request(current, :delete, "/api/sessions/#{&1}")),
+      with :ok <-
+             each(
+               Enum.reject(sessions, &(&1 == "")),
+               &Hermes.request(current, :delete, "/api/sessions/#{&1}")
+             ),
            {:ok, jobs} <- list(current),
            :ok <-
              each(

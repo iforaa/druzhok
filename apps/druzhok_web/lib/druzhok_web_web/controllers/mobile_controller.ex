@@ -127,6 +127,8 @@ defmodule DruzhokWebWeb.MobileController do
       {:ok, %{truncated: true}} -> PanelAuth.error(conn, 413, "too_large", "Файл больше 16 МБ")
       _ -> {:error, :not_found}
     end
+  rescue
+    Druzhok.TenantFiles.Error -> {:error, :unavailable}
   end
 
   defp dispatch(_, %{telegram_token: nil}, op, _) when op in @telegram, do: {:error, :not_found}

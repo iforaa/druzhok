@@ -29,6 +29,7 @@ defmodule DruzhokWebWeb.AppEvents do
     end
   end
 
+  @closed ": stream closed\n\n"
   defp proxy(conn, b, id, req) do
     key = {b.id, id}
 
@@ -47,16 +48,17 @@ defmodule DruzhokWebWeb.AppEvents do
               {:halt, AppAuth.error(c, :not_found)}
 
             {:status, _}, c ->
-              {:halt, AppAuth.error(c, :waking)}
+              {:halt, AppAuth.error(c, :unavailable)}
 
             {:data, data}, c ->
               case chunk(c, data) do
                 {:ok, next} ->
                   # Completion may precede the watcher's next five-second pass.
-                  if String.contains?(data, ": stream closed\n\n"),
-                    do: Watcher.finish(b, id, "streamed")
-
-                  {:cont, next}
+                  bytes = (c.private[:sse_tail] || "") <> data
+                  if String.contains?(bytes, @closed), do: Watcher.finish(b, id, "streamed")
+                  size = min(byte_size(bytes), byte_size(@closed) - 1)
+                  tail = binary_part(bytes, byte_size(bytes) - size, size)
+                  {:cont, put_private(next, :sse_tail, tail)}
 
                 _ ->
                   {:halt, c}
