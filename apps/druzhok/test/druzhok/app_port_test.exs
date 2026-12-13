@@ -45,6 +45,33 @@ defmodule Druzhok.AppPortTest do
     assert AppPort.env(off, "")["API_SERVER_KEY"] == b.api_server_key
   end
 
+  test "shared app ports follow the next and running netns separately", %{bot: bot} do
+    Druzhok.HostStub.use()
+    big = %{bot | id: 1000, net_isolated: true, started_net_isolated: false}
+    refute AppPort.port(big)
+    Druzhok.HostStub.set_net_isolation(true)
+    assert AppPort.port(big) == 21000
+    assert AppPort.port(%{big | id: 1009}) == 21009
+    assert AppPort.port(%{big | id: 65_534}) == 21534
+    assert AppPort.env(big, "")["API_SERVER_HOST"] == "10.78.3.232"
+    assert AppPort.env(big, "")["API_SERVER_PORT"] == "21000"
+    refute AppPort.running_port(big)
+    assert {:error, :waking} = Hermes.build(big, :get, "/health", nil)
+
+    running = %{big | started_net_isolated: true, net_isolated: false}
+    assert AppPort.env(running, "") == %{}
+    assert AppPort.running_port(running) == 21000
+    Application.delete_env(:druzhok, :app_test_endpoint)
+
+    assert {:ok, %{host: "10.78.3.232", port: 21000}} =
+             Hermes.build(running, :get, "/health", nil)
+
+    for id <- [0, -1, nil, 65_535] do
+      refute AppPort.port(%{big | id: id})
+      refute AppPort.running_port(%{running | id: id})
+    end
+  end
+
   test "tokenless bots sleep, wake once, respect backoff and never restart a healthy listener", %{
     bot: b,
     bypass: bypass

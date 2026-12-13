@@ -155,6 +155,59 @@ defmodule DruzhokWebWeb.AppControllerTest do
     assert unlink("a") == %{"result" => "deleting", "bot_account_id" => b.ruoc_account_id}
   end
 
+  @tag :tmp_dir
+  test "app creation crosses 999 only with a private network and stops at 65534", %{
+    tmp_dir: roots,
+    stub: stub
+  } do
+    Druzhok.HostStub.use()
+    File.mkdir_p!(Path.join(roots, "root-20261201"))
+
+    for {key, value} <- [roots_dir: roots, new_bot_isolation: true] do
+      previous = Application.fetch_env(:druzhok, key)
+      Application.put_env(:druzhok, key, value)
+
+      on_exit(fn ->
+        case previous do
+          {:ok, old} -> Application.put_env(:druzhok, key, old)
+          :error -> Application.delete_env(:druzhok, key)
+        end
+      end)
+    end
+
+    bot(999)
+    Repo.query!("UPDATE sqlite_sequence SET seq=999 WHERE name='instances'")
+    create = fn account -> post(phone(account), "/m/api/bot", "{}") end
+    assert json_response(create.("a"), 503)["error"]["type"] == "no_slots"
+    Druzhok.HostStub.set_net_isolation(true)
+    assert create.("a").status == 200
+    assert %{id: 1000, net_isolated: true, telegram_token: nil} = b = Accounts.bot("a")
+    env = Druzhok.Runtime.Hermes.env_vars(b)
+    assert env["API_SERVER_PORT"] == "21000"
+    assert env["TELEGRAM_WEBHOOK_PORT"] == "20000"
+    assert env["API_SERVER_HOST"] == env["BOT_NET_ADDR"]
+    assert env["API_SERVER_HOST"] == "10.78.3.232"
+
+    Repo.query!("UPDATE sqlite_sequence SET seq=65534 WHERE name='instances'")
+    assert json_response(create.("b"), 503)["error"]["type"] == "no_slots"
+    assert [_] = RuocStub.calls(stub, "POST /partner/accounts")
+  end
+
+  test "a large Telegram bot links only with a private listener" do
+    Druzhok.HostStub.use()
+    b = bot(12_345, net_isolated: true)
+    code = Accounts.issue(b).code
+    link = fn -> post(phone("a"), "/m/api/link", Jason.encode!(%{code: code})) end
+    assert json_response(link.(), 503)["error"]["type"] == "no_slots"
+    Druzhok.HostStub.set_net_isolation(true)
+    assert link.().status == 200
+    linked = Accounts.bot("a")
+    assert AppPort.port(linked) == 21345
+    refute AppPort.running_port(linked)
+    assert unlink("a") == %{"result" => "unlinked"}
+    assert AppPort.env(Repo.get!(Instance, b.id), "")["API_SERVER_PORT"] == "21345"
+  end
+
   defp session(b, id) do
     Repo.insert_all("app_sessions", [%{instance_id: b.id, session_id: id, created_at: 1}])
   end

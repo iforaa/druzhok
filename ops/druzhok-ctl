@@ -187,7 +187,8 @@ nft_del() {
   nft delete element "$NFT_FAMILY" "$NFT_TABLE" "$NFT_SET" "{ $uid }" 2>/dev/null || true
 }
 
-# Both listeners use the same uid . port reply allowance.
+# Use the actual env ports for both listeners, including reused netns slots.
+# Keep the uid in each pair even when two isolated bots use the same port.
 listener_ports() {
   sed -n -E 's/^(TELEGRAM_WEBHOOK_PORT|API_SERVER_PORT)="([0-9]{1,5})"$/\2/p' "$1" 2>/dev/null || true
 }
@@ -230,7 +231,7 @@ members_lock() {
   ) 9>"$dir/.druzhok-members.lock"
 }
 
-# This bot's uid and port, live and saved, under the members lock.
+# This bot's uid and ports, live and saved, under the members lock.
 nft_sync_bot() {
   nft_add
   nft_webhook_add
@@ -1213,7 +1214,7 @@ nft_check() {
     echo "druzhok-ctl: live $NFT_SET holds $got uid(s) for $want bot user(s), $NFT_WEBHOOK_SET $got_pairs of $want_pairs pair(s)" >&2
     return 1
   fi
-  echo "$NFT_TABLE loaded: $got bot uid(s), $got_pairs webhook pair(s)"
+  echo "$NFT_TABLE loaded: $got bot uid(s), $got_pairs listener pair(s)"
 }
 
 # Under the members lock: save the members, then load them with the table.

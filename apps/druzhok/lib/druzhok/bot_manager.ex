@@ -29,11 +29,15 @@ defmodule Druzhok.BotManager do
     :global.trans({{:bot_create, name}, self()}, fn ->
       with :ok <- name_free(name),
            {:ok, isolation} <- Druzhok.NewBotIsolation.attrs(),
+           :ok <- check_app_port(opts[:app_account_id], isolation),
            {:ok, opts} <- provision_ruoc(name, Map.new(opts)) do
         do_create(name, Map.put(opts, :isolation, isolation))
       end
     end)
   end
+
+  defp check_app_port(nil, _), do: :ok
+  defp check_app_port(_, isolation), do: Druzhok.AppPort.check_next(isolation)
 
   defp name_free(name) do
     if Repo.exists?(from(i in Instance, where: i.name == ^name)),
@@ -134,7 +138,19 @@ defmodule Druzhok.BotManager do
       active: false
     }
     |> Map.merge(opts[:isolation] || %{}))
-    |> Repo.insert()
+    |> insert_with_port(app)
+  end
+
+  defp insert_with_port(changeset, nil), do: Repo.insert(changeset)
+
+  # A Telegram creation can take the predicted id while ruoc provisions.
+  defp insert_with_port(changeset, _account) do
+    Repo.transaction(fn ->
+      case Repo.insert(changeset) do
+        {:ok, bot} -> if Druzhok.AppPort.port(bot), do: bot, else: Repo.rollback(:no_slots)
+        {:error, reason} -> Repo.rollback(reason)
+      end
+    end)
   end
 
   @doc "Every bot, running ones first."

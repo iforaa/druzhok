@@ -131,7 +131,7 @@ defmodule Druzhok.App.Hermes do
   defp expired_resume?(_, _), do: false
 
   def build(b, method, path, body) do
-    port = AppPort.port(b)
+    port = AppPort.running_port(b)
 
     if port && b.api_server_key &&
          (b.started_net_isolated || Druzhok.Telegram.ListenerOwner.check(b.name, port) == :ok) do

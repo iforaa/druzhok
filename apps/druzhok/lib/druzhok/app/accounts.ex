@@ -65,11 +65,6 @@ defmodule Druzhok.App.Accounts do
               Settings.positive_int("app_bot_cap", 20) ->
             {:error, :no_slots}
 
-          Repo.exists?(
-            from(s in "sqlite_sequence", where: s.name == "instances" and s.seq >= 999)
-          ) ->
-            {:error, :no_slots}
-
           true ->
             provision(account)
         end
@@ -88,7 +83,7 @@ defmodule Druzhok.App.Accounts do
       {:error, :name_taken} ->
         provision(account)
 
-      {:error, :ruoc_quota} ->
+      {:error, reason} when reason in [:ruoc_quota, :no_slots] ->
         {:error, :no_slots}
 
       _ ->

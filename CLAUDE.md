@@ -258,7 +258,9 @@ on the same backoff. Files stay in `workspace/sites`. Deploy after the gateway h
 `external_ref` of `<name>:app:<account_id>`, Settings `app_bot_cap` defaults to 20). Linked Telegram
 bots keep their main partner. The gateway calls `/internal/app-unlink` with `FETCH_SECRET`.
 Before enabling links, check TCP 21000–21999 is free and install the updated druzhok-ctl. It adds
-the private Hermes listener at 21000 + bot id to the existing nft uid/port reply set. This listener
+the private Hermes listener at 21000 + (bot id % 1000) to the existing nft uid/port reply set.
+IDs 1000–65534 require the bot’s own netns. Outbound calls check started_net_isolated before
+using a shared slot, just like the webhook relay. This listener
 runs while linked or awaiting cleanup. App-only bots sleep without a Telegram relay.
 `POST /hooks/app-delivery` uses the tenant key, enters Inflight and may wake the bot to append a reminder.
 For APNs set `APNS_KEY_ID` and `APNS_TEAM_ID` in druzhok.env and install the private key at
