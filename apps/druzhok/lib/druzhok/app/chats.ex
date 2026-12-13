@@ -67,7 +67,18 @@ defmodule Druzhok.App.Chats do
     end
   end
 
-  defp execute(b, id, :messages, _), do: Hermes.request(b, :get, "/api/sessions/#{id}/messages")
+  defp execute(b, id, :messages, params) do
+    query =
+      params
+      |> Map.take(~w(limit offset order before_cursor include_compacted tool_preview_chars))
+      |> Map.put_new("include_compacted", "true")
+
+    if Enum.all?(query, fn {_, value} -> is_binary(value) end) do
+      Hermes.request(b, :get, "/api/sessions/#{id}/messages?" <> URI.encode_query(query))
+    else
+      {:error, :invalid_request}
+    end
+  end
 
   defp execute(b, id, :rename, %{"title" => title}) when is_binary(title) do
     with {:ok, resp} <- Hermes.request(b, :patch, "/api/sessions/#{id}", %{title: title}) do
@@ -137,13 +148,28 @@ defmodule Druzhok.App.Chats do
   def deliver(b, session, text) do
     with {:ok, %{session_id: id}} <-
            if(owns?(b, session), do: {:ok, %{session_id: session}}, else: main(b)),
-         {:ok, _} <-
-           Hermes.request(b, :post, "/api/sessions/#{id}/messages", %{
-             role: "assistant",
-             content: text
-           }) do
+         {:ok, _} <- append(b, id, text, 5) do
       Druzhok.Apns.notify(b, id, "Напоминание", text)
       {:ok, %{ok: true}}
+    end
+  end
+
+  # Hermes refuses without writing when the chat has an active turn.
+  # Only that explicit conflict can be retried without duplicating text.
+  defp append(b, id, text, remaining) do
+    case Hermes.request(b, :post, "/api/sessions/#{id}/messages", %{
+           role: "assistant",
+           content: text
+         }) do
+      {:error, :active_turn} when remaining > 0 ->
+        Process.sleep(250 * (6 - remaining))
+        append(b, id, text, remaining - 1)
+
+      {:error, :active_turn} ->
+        {:error, :unavailable}
+
+      result ->
+        result
     end
   end
 end

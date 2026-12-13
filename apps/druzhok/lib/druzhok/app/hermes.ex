@@ -80,10 +80,28 @@ defmodule Druzhok.App.Hermes do
          {:ok, %{status: status, body: data}} <-
            Finch.request(req, Druzhok.LocalFinch, receive_timeout: 30_000) do
       case status do
-        404 -> {:error, :not_found}
-        n when n in 200..299 -> if data == "", do: {:ok, %{}}, else: Jason.decode(data)
-        n when n in 400..499 and n not in [401, 403] -> {:error, :invalid_request}
-        _ -> {:error, :unavailable}
+        404 ->
+          {:error, :not_found}
+
+        n when n in 200..299 ->
+          if data == "", do: {:ok, %{}}, else: Jason.decode(data)
+
+        409 when method == :post ->
+          case Jason.decode(data) do
+            {:ok, %{"error" => %{"code" => "session_active_turn"}}} ->
+              if String.ends_with?(path, "/messages"),
+                do: {:error, :active_turn},
+                else: {:error, :invalid_request}
+
+            _ ->
+              {:error, :invalid_request}
+          end
+
+        n when n in 400..499 and n not in [401, 403] ->
+          {:error, :invalid_request}
+
+        _ ->
+          {:error, :unavailable}
       end
     else
       _ -> {:error, :waking}

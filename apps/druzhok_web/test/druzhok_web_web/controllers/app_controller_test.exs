@@ -266,10 +266,30 @@ defmodule DruzhokWebWeb.AppControllerTest do
     assert get(phone("a"), "/m/api/runs/r/events").resp_body =~ "data: hello"
     assert Repo.exists?(Ecto.Query.where(Druzhok.App.Chats.run(b, "r"), state: "streamed"))
 
-    Bypass.expect_once(h, "POST", "/api/sessions/root/messages", fn c ->
+    Bypass.expect_once(h, "GET", "/api/sessions/root/messages", fn c ->
+      assert URI.decode_query(c.query_string) == %{
+               "include_compacted" => "true",
+               "before_cursor" => "a+b"
+             }
+
+      RuocStub.reply(c, 200, %{messages: [%{content: "old"}]})
+    end)
+
+    assert json_response(
+             get(phone("a"), "/m/api/sessions/root/messages?before_cursor=a%2Bb"),
+             200
+           )["messages"] == [%{"content" => "old"}]
+
+    attempts = :atomics.new(1, [])
+
+    Bypass.expect(h, "POST", "/api/sessions/root/messages", fn c ->
       {:ok, body, c} = read_body(c)
       assert Jason.decode!(body) == %{"role" => "assistant", "content" => "hi"}
-      RuocStub.reply(c, 200, %{})
+
+      case :atomics.add_get(attempts, 1, 1) do
+        1 -> RuocStub.reply(c, 409, %{error: %{code: "session_active_turn"}})
+        2 -> RuocStub.reply(c, 200, %{})
+      end
     end)
 
     hook = fn ->
@@ -282,6 +302,7 @@ defmodule DruzhokWebWeb.AppControllerTest do
     assert hook.().status == 200
     assert unlink("a")["result"] == "unlinked"
     assert hook.().status == 200
+    assert :atomics.get(attempts, 1) == 2
     Bypass.expect_once(h, "DELETE", "/api/sessions/root", fn c -> resp(c, 404, "") end)
     assert :ok == Druzhok.App.Jobs.cleanup(Repo.get!(Instance, b.id))
     refute AppPort.cleanup?(b.id)
