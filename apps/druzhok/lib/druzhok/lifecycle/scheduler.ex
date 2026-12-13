@@ -12,11 +12,12 @@ defmodule Druzhok.Lifecycle.Scheduler do
      wake time, anything else by when this scheduler first saw it waiting);
   2. tells a private chat that has waited a minute where it stands, once per
      wait;
-  3. while fewer than `bot_slots` hold a slot, counting database holders and
-     live `hermes@*` units together by name, grants the head one attempt:
-     its controller takes the one-start lock, counts again inside it, and only
-     then wakes (`Lifecycle.Bot`). No new grant goes out until that one is
-     used or dropped;
+  3. while fewer than `bot_slots` hold a slot, counting database holders,
+     live `hermes@*` units and bots granted but not yet holding together by
+     name, grants the head of the line one attempt, up to
+     `StartGate.concurrency/0` grants in flight at once: each controller
+     takes a start permit, counts again under StartGate's admission lock,
+     and only then wakes (`Lifecycle.Bot`);
   4. while the line waits and every slot is held, asks one awake bot to make
      room: a quiet one after the 60 s grace, else the longest holder once its
      slice is over (3 more minutes while its user is chatting). The controller
@@ -69,7 +70,7 @@ defmodule Druzhok.Lifecycle.Scheduler do
   @doc """
   Whether one more bot may start: holders (database and live units, by name)
   below `bot_slots`. True outside queue mode; false when the units cannot be
-  listed. A controller asks this inside the one-start lock.
+  listed. A controller asks this under StartGate's admission lock.
   """
   def room? do
     case Queue.slots() do
@@ -127,7 +128,7 @@ defmodule Druzhok.Lifecycle.Scheduler do
        first_seen: %{},
        notified: %{},
        cron: %{},
-       grant: nil,
+       grants: %{},
        switch: nil,
        sweep_at: nil,
        switch_at: nil,
@@ -149,10 +150,11 @@ defmodule Druzhok.Lifecycle.Scheduler do
     {:noreply, state |> run() |> schedule()}
   end
 
-  def handle_info({:grant_done, id, used?}, %{grant: %{id: id, ref: ref}} = state) do
-    Process.demonitor(ref, [:flush])
+  def handle_info({:grant_done, id, used?}, %{grants: grants} = state)
+      when is_map_key(grants, id) do
+    Process.demonitor(grants[id].ref, [:flush])
     if used?, do: send(self(), :poke)
-    {:noreply, %{state | grant: nil}}
+    {:noreply, %{state | grants: Map.delete(grants, id)}}
   end
 
   def handle_info({:switch_done, id}, %{switch: %{id: id, ref: ref}} = state) do
@@ -162,11 +164,12 @@ defmodule Druzhok.Lifecycle.Scheduler do
   end
 
   def handle_info({:DOWN, ref, :process, _, _}, state) do
+    grants = Map.reject(state.grants, fn {_id, g} -> g.ref == ref end)
+
     state =
       case state do
-        %{grant: %{ref: ^ref}} -> %{state | grant: nil}
-        %{switch: %{ref: ^ref}} -> %{state | switch: nil}
-        _ -> state
+        %{switch: %{ref: ^ref}} -> %{state | switch: nil, grants: grants}
+        _ -> %{state | grants: grants}
       end
 
     {:noreply, state}
@@ -323,15 +326,23 @@ defmodule Druzhok.Lifecycle.Scheduler do
 
   # --- admission ------------------------------------------------------------
 
+  # A grant stays in `grants` for its controller's whole pass, start
+  # included, and the bot is a holder from its admission on: count the union
+  # by name, so a starting bot counts once.
   defp admit(state, n, holders, line) do
+    limit = Lifecycle.StartGate.concurrency()
+    waiting = Enum.reject(line, &is_map_key(state.grants, &1.inst.id))
+
     cond do
-      state.grant != nil or line == [] or length(holders) >= n ->
+      map_size(state.grants) >= limit or waiting == [] or length(holders) >= n ->
         state
 
       true ->
         case union(Enum.map(holders, & &1.name)) do
           {:ok, set} ->
-            if MapSet.size(set) < n, do: grant(state, hd(line)), else: state
+            granted = state.grants |> Map.values() |> MapSet.new(& &1.name)
+            free = min(n - MapSet.size(MapSet.union(set, granted)), limit - map_size(state.grants))
+            waiting |> Enum.take(max(free, 0)) |> Enum.reduce(state, &grant(&2, &1))
 
           :error ->
             Logger.warning("[queue] cannot list hermes units; nothing admitted")
@@ -350,7 +361,7 @@ defmodule Druzhok.Lifecycle.Scheduler do
           "[queue] #{inst.name}: granted (#{reason}, waited #{wait(DateTime.diff(DateTime.utc_now(), key))})"
         )
 
-        %{state | grant: %{id: inst.id, ref: ref}}
+        %{state | grants: Map.put(state.grants, inst.id, %{ref: ref, name: inst.name})}
 
       _ ->
         state
@@ -361,7 +372,7 @@ defmodule Druzhok.Lifecycle.Scheduler do
 
   defp switch(state, n, holders, line, now) do
     cond do
-      line == [] or state.grant != nil or state.switch != nil or length(holders) < n ->
+      line == [] or state.grants != %{} or state.switch != nil or length(holders) < n ->
         state
 
       Enum.any?(holders, &match?({"switching", _}, Webhook.paused(&1))) ->

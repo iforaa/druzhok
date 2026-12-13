@@ -1008,7 +1008,7 @@ defmodule Druzhok.LifecycleTest do
       on_exit(fn -> Logger.delete_module_level(Druzhok.Lifecycle.Bot) end)
       free_mb(mem, 2000)
       lifecycle_env(unit_poll_ms: 60_000, wait_warn_ms: 0)
-      assert :global.set_lock({StartGate, self()}, [node()], 0)
+      assert :global.set_lock({{StartGate, {:permit, 1}}, self()}, [node()], 0)
       inst = idle_bot(root, %{sleeping: true, unit: :inactive})
       :ok = Inbox.enqueue(inst.id, 1, ~s({"update_id":1}))
 
@@ -1033,7 +1033,7 @@ defmodule Druzhok.LifecycleTest do
       refute log =~ "start waits"
       refute log =~ "for memory"
 
-      :global.del_lock({StartGate, self()}, [node()])
+      :global.del_lock({{StartGate, {:permit, 1}}, self()}, [node()])
       assert eventually(fn -> HostStub.calls(:start) == [inst.name] end)
       refute lock_refused?(inst)
     end
@@ -1044,7 +1044,7 @@ defmodule Druzhok.LifecycleTest do
     } do
       free_mb(mem, 2000)
       lifecycle_env(unit_poll_ms: 60_000)
-      assert :global.set_lock({StartGate, self()}, [node()], 0)
+      assert :global.set_lock({{StartGate, {:permit, 1}}, self()}, [node()], 0)
 
       stopped = idle_bot(root, %{sleep_enabled: false, unit: :inactive})
       poke(stopped)
@@ -1068,7 +1068,7 @@ defmodule Druzhok.LifecycleTest do
       meminfo: mem
     } do
       free_mb(mem, 2000)
-      assert :global.set_lock({StartGate, self()}, [node()], 0)
+      assert :global.set_lock({{StartGate, {:permit, 1}}, self()}, [node()], 0)
 
       asleep = idle_bot(root, %{sleeping: true, unit: :inactive})
       :ok = Inbox.enqueue(asleep.id, 1, ~s({"update_id":1}))
@@ -1094,11 +1094,11 @@ defmodule Druzhok.LifecycleTest do
       assert eventually(fn -> waiting?(inst) end)
       since = :sys.get_state(controller(inst)).waiting_since
 
-      assert :global.set_lock({StartGate, self()}, [node()], 0)
+      assert :global.set_lock({{StartGate, {:permit, 1}}, self()}, [node()], 0)
       assert eventually(fn -> lock_refused?(inst) end)
       assert :sys.get_state(controller(inst)).waiting_since == since
 
-      :global.del_lock({StartGate, self()}, [node()])
+      :global.del_lock({{StartGate, {:permit, 1}}, self()}, [node()])
       assert eventually(fn -> not lock_refused?(inst) end)
       assert :sys.get_state(controller(inst)).waiting_since == since
 
@@ -1109,7 +1109,7 @@ defmodule Druzhok.LifecycleTest do
 
     test "lock held by another process: no start, nothing counted", %{root: root, meminfo: mem} do
       free_mb(mem, 2000)
-      assert :global.set_lock({StartGate, self()}, [node()], 0)
+      assert :global.set_lock({{StartGate, {:permit, 1}}, self()}, [node()], 0)
       inst = idle_bot(root, %{sleep_enabled: false, unit: :inactive})
       poke(inst)
       Process.sleep(200)
@@ -1120,7 +1120,7 @@ defmodule Druzhok.LifecycleTest do
       # A lock is not a wait for memory: it is neither logged nor held on to.
       refute waiting?(inst)
 
-      :global.del_lock({StartGate, self()}, [node()])
+      :global.del_lock({{StartGate, {:permit, 1}}, self()}, [node()])
       assert eventually(fn -> HostStub.calls(:start) == [inst.name] end)
       assert controller(inst) == pid
     end
