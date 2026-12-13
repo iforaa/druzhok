@@ -49,11 +49,38 @@ defmodule Druzhok.Telegram.WebhookTest do
     refute_received :registered
   end
 
-  test "port is 20000 + id inside the isolated range, nil outside it" do
+  test "port is 20000 + id up to 999; past it only for a start in its own netns" do
     assert Webhook.port(%{id: 9}) == 20_009
     assert Webhook.port(%{id: 999}) == 20_999
     assert Webhook.port(%{id: 1000}) == nil
     assert Webhook.port(%{id: nil}) == nil
+    # The running bot's old netns is not enough: the next start must have one.
+    assert Webhook.port(%{id: 1009, net_isolated: false, started_net_isolated: true}) == nil
+
+    Druzhok.HostStub.use()
+    assert Webhook.port(%{id: 1009, net_isolated: true}) == nil
+    Druzhok.HostStub.set_net_isolation(true)
+    assert Webhook.port(%{id: 1009, net_isolated: true}) == 20_009
+    assert Webhook.port(%{id: 12_345, net_isolated: true}) == 20_345
+    assert Webhook.port(%{id: 1009, net_isolated: false, started_net_isolated: true}) == nil
+    assert Webhook.port(%{id: 65_535, net_isolated: true}) == nil
+  end
+
+  test "the relay's port past 999 needs a bot started in its own netns" do
+    assert Webhook.running_port(%{id: 9}) == 20_009
+    assert Webhook.running_port(%{id: 1009, net_isolated: true}) == nil
+    assert Webhook.running_port(%{id: 1009, net_isolated: true, started_net_isolated: false}) == nil
+    assert Webhook.running_port(%{id: 1009, started_net_isolated: true}) == 20_009
+    assert Webhook.running_port(%{id: 65_535, started_net_isolated: true}) == nil
+  end
+
+  test "a bot numbered over 999 may not leave its own netns" do
+    big = %Instance{id: 1500, name: "big", model: "m", workspace: "/tmp/x", net_isolated: true}
+    small = %{big | id: 15}
+
+    refute Instance.changeset(big, %{net_isolated: false}).valid?
+    assert Instance.changeset(small, %{net_isolated: false}).valid?
+    assert Instance.changeset(big, %{display_name: "x"}).valid?
   end
 
   test "the public URL is the bot's path on PHX_HOST" do

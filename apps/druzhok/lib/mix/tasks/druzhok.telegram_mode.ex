@@ -51,7 +51,7 @@ defmodule Mix.Tasks.Druzhok.TelegramMode do
         Mix.raise("#{name} keeps receiving updates; try again")
 
       {:error, {:id_out_of_range, id}} ->
-        Mix.raise("#{name} has id #{id}; webhook ports cover ids 1-999 only")
+        Mix.raise("#{name} has id #{id}; webhook ports cover ids 1-999, or a bot in its own netns")
 
       {:error, reason} ->
         Mix.raise("could not switch #{name}: #{inspect(reason)}")
