@@ -23,7 +23,7 @@ defmodule Druzhok.Lifecycle.Bot do
 
   Queue mode (`Lifecycle.Queue`, bot queue spec) changes four things. An
   asleep bot wakes only on a grant from `Lifecycle.Scheduler`, and only if,
-  inside the one-start lock, the slots still have room. An awake bot whose
+  under `StartGate`'s admission lock, the slots still have room. An awake bot whose
   unit is down, or whose start failed, goes back to sleep and so into the
   line. A switch asked by the scheduler holds deliveries, waits for the bot
   to finish (`switch_action`), at most `max_drain_s`, and stops it. And an
@@ -249,8 +249,13 @@ defmodule Druzhok.Lifecycle.Bot do
   end
 
   defp wake(state, inst, reason) do
-    Logger.info("[life] #{inst.name}: waking (#{describe(reason, inst)})")
     set(inst, sleeping: false, woke_at: now())
+    woken_start(state, inst, reason)
+  end
+
+  # After the row write that made the bot a holder.
+  defp woken_start(state, inst, reason) do
+    Logger.info("[life] #{inst.name}: waking (#{describe(reason, inst)})")
     if reason == :update, do: Typing.start(inst)
     start_action(state, inst)
   end
@@ -274,8 +279,11 @@ defmodule Druzhok.Lifecycle.Bot do
   end
 
   # The scheduler's grant is one attempt. The reason is read again (rows
-  # dropped or expired meanwhile end it), and the slots are counted again
-  # inside the one-start lock, so two grants can never both get through.
+  # dropped or expired meanwhile end it) before any lock, as it may read the
+  # jobs file. The slots are counted again and the row written (the bot is a
+  # holder from then on) under StartGate's admission lock, which every starter
+  # takes, so two grants can never both take the last slot; the start itself
+  # runs under the permit only, beside up to start_concurrency - 1 others.
   # Refused, nothing changes: the bot stays asleep and in the line.
   defp granted_wake(state, inst) do
     reason = Wake.reason(inst, queue: true)
@@ -285,11 +293,18 @@ defmodule Druzhok.Lifecycle.Bot do
         state
 
       true ->
-        start = fn ->
-          if Scheduler.room?(), do: wake(state, inst, reason), else: {:busy, :full}
+        admit = fn ->
+          if Scheduler.room?() do
+            set(inst, sleeping: false, woke_at: now())
+            {:ok, nil}
+          else
+            {:busy, :full}
+          end
         end
 
-        case StartGate.with_slot(start) do
+        start = fn nil -> woken_start(state, inst, reason) end
+
+        case StartGate.with_slot(admit, start) do
           {:busy, why} ->
             Logger.info("[queue] #{inst.name}: grant dropped (#{inspect(why)})")
             state

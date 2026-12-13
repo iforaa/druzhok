@@ -75,6 +75,27 @@ defmodule Druzhok.HostStub do
     end
   end
 
+  # `hold_starts/1`: every start tells `pid` `{:starting, name, start pid}` and
+  # waits for `:go` from it (or the test's own exit).
+  defp hold_start(name) do
+    case Agent.get(__MODULE__, &Map.get(&1, :hold_starts)) do
+      nil ->
+        :ok
+
+      pid ->
+        send(pid, {:starting, name, self()})
+
+        receive do
+          :go -> :ok
+        after
+          10_000 -> :ok
+        end
+    end
+  end
+
+  @doc "Hold every start until the test sends it `:go` (`nil`: no hold)."
+  def hold_starts(pid), do: Agent.update(__MODULE__, &Map.put(&1, :hold_starts, pid))
+
   defp record(op, name), do: Agent.update(__MODULE__, &%{&1 | calls: [{op, name} | &1.calls]})
 
   # Not recorded: the tests count starts, stops and destroys.
@@ -94,6 +115,7 @@ defmodule Druzhok.HostStub do
   def start(name, _env, _root) do
     record(:start, name)
     run_hook(:start, name)
+    hold_start(name)
     result = Agent.get(__MODULE__, &Map.get(&1.start_for, name, &1.start))
     set_unit(name, if(result == :ok, do: :active, else: :failed))
     result
