@@ -209,6 +209,11 @@ db_only() {
 
 forget() {
   load_keys
+  # A run killed mid-way leaves its lock in the repository (2026-12-09: the
+  # nightly died on SIGPIPE), and forget's exclusive lock then fails every
+  # Sunday. Plain `unlock` removes only stale locks (older than 30 min, or
+  # of a dead process on this host); our flock keeps the other runs out.
+  restic unlock
   restic forget --tag nightly --keep-daily 7 --keep-weekly 4 --keep-monthly 3
   restic forget --tag db --keep-hourly 48 --keep-daily 7
   restic prune
