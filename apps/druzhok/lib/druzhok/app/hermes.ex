@@ -86,6 +86,15 @@ defmodule Druzhok.App.Hermes do
         n when n in 200..299 ->
           if data == "", do: {:ok, %{}}, else: Jason.decode(data)
 
+        n when n in [400, 500] and method == :post ->
+          # H1's cron handler wraps the expired one-shot ValueError in a 500.
+          # There is no typed code. Keep every other 500 retryable.
+          cond do
+            expired_resume?(path, data) -> {:error, :expired_job}
+            n == 400 -> {:error, :invalid_request}
+            true -> {:error, :unavailable}
+          end
+
         409 when method in [:post, :delete] ->
           case Jason.decode(data) do
             {:ok, %{"error" => %{"code" => "session_active_turn"}}} ->
@@ -108,6 +117,18 @@ defmodule Druzhok.App.Hermes do
       _ -> {:error, :waking}
     end
   end
+
+  defp expired_resume?("/api/jobs/" <> rest, data) do
+    with true <- String.ends_with?(rest, "/resume"),
+         {:ok, %{"error" => "Cannot resume: one-shot time " <> reason}} <- Jason.decode(data) do
+      String.contains?(reason, " is in the past ") and
+        String.ends_with?(reason, "and will never fire.")
+    else
+      _ -> false
+    end
+  end
+
+  defp expired_resume?(_, _), do: false
 
   def build(b, method, path, body) do
     port = AppPort.port(b)

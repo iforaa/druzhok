@@ -392,6 +392,70 @@ defmodule DruzhokWebWeb.AppControllerTest do
     assert ids.() == ["on", "off", "none"]
   end
 
+  test "re-grant retires expired and missing reminders, retrying only transient failures", %{
+    hermes: h
+  } do
+    b = bot(10, app_account_id: "a")
+    %{data_root: root} = Druzhok.BotFixtures.with_tmp_data_root()
+    path = Path.join([root, b.name, "cron"])
+    File.mkdir_p!(path)
+
+    jobs =
+      [
+        %{id: "expired", schedule: %{kind: "once", run_at: "2026-01-01T00:00:00Z"}},
+        %{id: "gone", schedule: %{kind: "once"}},
+        %{id: "repeat", schedule: %{kind: "interval", minutes: 30}}
+      ]
+      |> Enum.map(&Map.put(&1, :origin, %{platform: "app", chat_id: "root"}))
+
+    File.write!(Path.join(path, "jobs.json"), Jason.encode!(%{jobs: jobs}))
+
+    for job <- jobs do
+      Bypass.expect_once(h, "POST", "/api/jobs/#{job.id}/pause", fn c ->
+        RuocStub.reply(c, 200, %{})
+      end)
+    end
+
+    grant = fn granted ->
+      post(phone("a"), "/m/api/consent", Jason.encode!(%{granted: granted}))
+    end
+
+    paused = fn ->
+      Repo.all(Ecto.Query.select(Accounts.rows("app_paused_jobs", b), [j], j.job_id))
+      |> Enum.sort()
+    end
+
+    assert grant.(false).status == 200
+    assert paused.() == ~w(expired gone repeat)
+
+    Bypass.expect_once(h, "POST", "/api/jobs/expired/resume", fn c ->
+      RuocStub.reply(c, 500, %{
+        error:
+          "Cannot resume: one-shot time 2026-01-01T00:00:00Z is in the past (grace window: 120s) and will never fire."
+      })
+    end)
+
+    Bypass.expect_once(h, "POST", "/api/jobs/gone/resume", fn c ->
+      RuocStub.reply(c, 404, %{error: "Job not found"})
+    end)
+
+    Bypass.expect_once(h, "POST", "/api/jobs/repeat/resume", fn c ->
+      RuocStub.reply(c, 500, %{error: "Cron store unavailable"})
+    end)
+
+    assert grant.(true).status == 503
+    refute Repo.get!(Instance, b.id).app_consent
+    assert paused.() == ["repeat"]
+
+    Bypass.expect_once(h, "POST", "/api/jobs/repeat/resume", fn c ->
+      RuocStub.reply(c, 200, %{job: %{id: "repeat", enabled: true}})
+    end)
+
+    assert grant.(true).status == 200
+    assert Repo.get!(Instance, b.id).app_consent
+    assert paused.() == []
+  end
+
   defmodule FakeApple do
     def init(pid), do: pid
 

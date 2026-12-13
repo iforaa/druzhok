@@ -27,9 +27,16 @@ defmodule Druzhok.App.Jobs do
          true <- Enum.any?(jobs, &(&1.id == id)),
          true <- op != :resume or b.app_consent do
       Hermes.with_awake(b, fn current ->
-        with {:ok, _} <- apply_job(current, id, op) do
-          forget(current, id)
-          {:ok, %{ok: true}}
+        case apply_job(current, id, op) do
+          {:ok, _} ->
+            forget(current, id)
+            {:ok, %{ok: true}}
+
+          {:error, :expired_job} ->
+            {:error, :invalid_request}
+
+          error ->
+            error
         end
       end)
     else
@@ -76,12 +83,19 @@ defmodule Druzhok.App.Jobs do
   end
 
   defp update_consent(b, jobs, true) do
-    ids = Repo.all(from(j in rows("app_paused_jobs", b), select: j.job_id))
+    ids = Repo.all(from(j in rows("app_paused_jobs", b), order_by: j.id, select: j.job_id))
 
     each(ids, fn id ->
       result = if Enum.any?(jobs, &(&1.id == id)), do: apply_job(b, id, :resume), else: {:ok, nil}
-      if match?({:ok, _}, result) or result == {:error, :not_found}, do: forget(b, id)
-      result
+
+      case result do
+        {status, reason} when status == :ok or reason in [:not_found, :expired_job] ->
+          forget(b, id)
+          {:ok, nil}
+
+        error ->
+          error
+      end
     end)
   end
 
