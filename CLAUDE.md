@@ -3,6 +3,8 @@
 Multi-tenant Hermes bot hosting. Elixir/Phoenix orchestrator (umbrella at the repo root) runs
 one **systemd unit + Linux user per bot** on the KZ server; all LLM traffic goes
 through Druzhok's OpenAI-compatible proxy (forwarding to ruoc-gateway, metering). No Docker.
+New bot users get uids from 300000-499999 (`druzhok-ctl create`; older bots keep theirs below 1000). Bot ids past 999
+get webhook port `20000 + rem(id, 1000)` and only in their own netns (`Telegram.Webhook.port/1`, `running_port/1`).
 
 ## Commits
 

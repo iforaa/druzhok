@@ -8,7 +8,8 @@ defmodule Druzhok.Telegram.Webhook do
   registers `public_url/1` with Telegram on every connect, and receives its
   updates from `Druzhok.Telegram.Relay` out of the `telegram_updates` queue.
 
-  Every bot gets a port (`20000 + id`), polling ones too: `druzhok-ctl` turns
+  Every bot gets a port (`20000 + id`; past id 999 only in its own netns,
+  see `port/1`), polling ones too: `druzhok-ctl` turns
   it into the nftables `uid . port` element, so only the bot's own uid can
   answer druzhok from that port, and `Druzhok.Telegram.ListenerOwner` checks
   the listener's uid before the relay sends anything to it. Both are for bots
@@ -29,6 +30,7 @@ defmodule Druzhok.Telegram.Webhook do
   # nft set and the systemd drop-in take any port, so raising this means
   # checking the next block is free first.
   @max_id 999
+  @block 1000
   @path_prefix "/telegram/webhook/"
   @stop_pause_s 5 * 60
 
@@ -37,9 +39,51 @@ defmodule Druzhok.Telegram.Webhook do
 
   def webhook?(instance), do: Map.get(instance, :telegram_mode) == "webhook"
 
-  @doc "The bot's loopback port, or nil when its id is outside the isolated range."
+  @doc """
+  The webhook port the bot's next start listens on, or nil when it has none.
+  Ids 1-999 get `20000 + id`, unique on the host. A bigger id gets
+  `20000 + rem(id, 1000)`, shared with other bots, so only a bot whose next
+  start puts it in its own netns (`BotNet.isolate?/1`) has one: it never
+  binds loopback, and `validate_isolation/1` keeps it from going back there.
+  """
   def port(%{id: id}) when is_integer(id) and id > 0 and id <= @max_id, do: @port_base + id
+
+  def port(%{id: id} = instance) when is_integer(id) and id > @max_id do
+    if Druzhok.BotNet.isolate?(instance), do: @port_base + rem(id, @block)
+  end
+
   def port(_), do: nil
+
+  @doc """
+  The port the running bot listens on, for the relay: as `port/1`, but past id
+  999 only when the bot was started in its own netns (`started_net_isolated`).
+  nil until then, so the relay waits rather than post to someone's loopback.
+  """
+  def running_port(%{id: id}) when is_integer(id) and id > 0 and id <= @max_id,
+    do: @port_base + id
+
+  def running_port(%{id: id} = instance) when is_integer(id) and id > @max_id do
+    if Map.get(instance, :started_net_isolated) == true and Druzhok.BotNet.addr(instance),
+      do: @port_base + rem(id, @block)
+  end
+
+  def running_port(_), do: nil
+
+  @doc """
+  Changeset check: a bot numbered over 999 may not leave its own netns, since
+  its port is unique only on its own address.
+  """
+  def validate_isolation(changeset) do
+    import Ecto.Changeset
+
+    id = get_field(changeset, :id)
+
+    if is_integer(id) and id > @max_id and get_change(changeset, :net_isolated) == false do
+      add_error(changeset, :net_isolated, "bot ids over #{@max_id} need net_isolated=true (their webhook port is unique only in their own netns)")
+    else
+      changeset
+    end
+  end
 
   def path(%{name: name}), do: @path_prefix <> name
 

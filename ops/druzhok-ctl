@@ -1296,7 +1296,13 @@ case "$cmd" in
       die "$envf exists but $user does not: not a bot's, refusing to overwrite it"
     fi
     if ! user_exists; then
-      useradd --system --no-create-home --shell /usr/sbin/nologin --home-dir "$root" "$user"
+      # Bots' own uid range: the default system range (100-999) holds fewer
+      # than 900 accounts and is shared with every service user. 300000-499999
+      # is in systemd's free-for-local-use block (65536-524287) and above the
+      # subuid ranges (100000-231071). Bots made before keep their uid.
+      useradd --system -K SYS_UID_MIN=300000 -K SYS_UID_MAX=499999 \
+        -K SYS_GID_MIN=300000 -K SYS_GID_MAX=499999 \
+        --no-create-home --shell /usr/sbin/nologin --home-dir "$root" "$user"
     fi
     install -d -m 0700 -o "$user" -g "$user" "$root"
     tenant_dirs

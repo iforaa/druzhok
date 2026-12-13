@@ -65,7 +65,7 @@ echo "== webhook port isolation"
 if [ "$asleep" = 1 ]; then
   echo "skipped (asleep)"
 elif [ -n "$port" ]; then
-  nft list set inet druzhok bot_webhook | grep "$uid . $port" >/dev/null || { echo "{ $uid . $port } not in bot_webhook"; exit 1; }
+  nft list set inet druzhok bot_webhook | grep -Fw "$uid . $port" >/dev/null || { echo "{ $uid . $port } not in bot_webhook"; exit 1; }
   echo "only uid $uid may answer from port $port"
 else
   echo "no webhook port (id out of range): webhook mode unavailable"
@@ -264,7 +264,7 @@ else
   closed="10.77.0.1:22 ${lan_ip:-192.168.0.190}:22 ${lan_gw:-192.168.0.1}:53 169.254.169.254:80 1.1.1.1:443"
   # Another isolated bot's webhook listener, if there is one.
   other=$(sqlite3 "$db" "select id from instances where started_net_isolated = 1 and name != '$name' and id between 1 and 65534 limit 1")
-  if [ -n "$other" ]; then closed="$closed 10.78.$((other / 256)).$((other % 256)):$((20000 + other))"; fi
+  if [ -n "$other" ]; then closed="$closed 10.78.$((other / 256)).$((other % 256)):$(( other <= 999 ? 20000 + other : 20000 + other % 1000 ))"; fi
   netprobe='
 import json, socket, sys
 out = {}

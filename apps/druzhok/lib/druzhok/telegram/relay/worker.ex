@@ -273,7 +273,13 @@ defmodule Druzhok.Telegram.Relay.Worker do
   end
 
   defp deliver_row(state, instance, row) do
-    port = Webhook.port(instance)
+    case Webhook.running_port(instance) do
+      nil -> retry(state, instance, row, "not listening in its own netns yet")
+      port -> deliver_row(state, instance, row, port)
+    end
+  end
+
+  defp deliver_row(state, instance, row, port) do
     {url, check_owner?} = target(instance, port)
 
     case if(check_owner?, do: owner_check().check(instance.name, port), else: :ok) do
