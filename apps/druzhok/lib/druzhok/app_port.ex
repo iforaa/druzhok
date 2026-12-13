@@ -33,8 +33,8 @@ defmodule Druzhok.AppPort do
         "API_SERVER_HOST" =>
           if(Druzhok.BotNet.isolate?(bot), do: Druzhok.BotNet.addr(bot), else: "127.0.0.1"),
         "API_SERVER_PORT" => to_string(port(bot)),
-        "DRUZHOK_APP_DELIVERY" => "1",
-        "DRUZHOK_APP_DELIVERY_URL" => String.replace_suffix(base, "/v1", "/hooks/app-delivery")
+        "HERMES_APP_DELIVERY" => "1",
+        "HERMES_APP_DELIVERY_URL" => String.replace_suffix(base, "/v1", "/hooks/app-delivery")
       }
     else
       %{}

@@ -429,6 +429,8 @@ defmodule Druzhok.Ops.DruzhokCtlGvisorTest do
         {"HOME", "/data/tenants/kot/home"},
         {"PATH", "/opt/hermes/.venv/bin:/usr/local/bin:/usr/bin:/bin"},
         {"TELEGRAM_BOT_TOKEN", ~s(1:a"b\\c d)},
+        {"HERMES_APP_DELIVERY", "1"},
+        {"HERMES_APP_DELIVERY_URL", "http://10.77.0.1:4000/hooks/app-delivery"},
         {"NOTIFY_SOCKET", "/run/systemd/notify"},
         {"WATCHDOG_USEC", "120000000"},
         {"WATCHDOG_PID", "4242"},
@@ -474,6 +476,8 @@ defmodule Druzhok.Ops.DruzhokCtlGvisorTest do
 
       env = Map.new(b["process"]["env"], &(&1 |> String.split("=", parts: 2) |> List.to_tuple()))
       assert env["TELEGRAM_BOT_TOKEN"] == ~s(1:a"b\\c d)
+      assert env["HERMES_APP_DELIVERY"] == "1"
+      assert env["HERMES_APP_DELIVERY_URL"] == "http://10.77.0.1:4000/hooks/app-delivery"
       assert env["NOTIFY_SOCKET"] == "/run/systemd/notify"
       assert env["WATCHDOG_USEC"] == "120000000"
       assert env["PATH"] == "/opt/hermes/.venv/bin:/usr/local/bin:/usr/bin:/bin"

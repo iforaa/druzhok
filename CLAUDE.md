@@ -261,8 +261,10 @@ bots keep their main partner. The gateway calls `/internal/app-unlink` with `FET
 Before enabling links, check TCP 21000–21999 is free and install the updated druzhok-ctl. It adds
 the private Hermes listener at 21000 + (bot id % 1000) to the existing nft uid/port reply set.
 IDs 1000–65534 require the bot’s own netns. Outbound calls check started_net_isolated before
-using a shared slot, just like the webhook relay. This listener
-runs while linked or awaiting cleanup. App-only bots sleep without a Telegram relay.
+using a shared slot, just like the webhook relay. While linked or awaiting unlink cleanup,
+`AppPort.env/2` sets the listener and `HERMES_APP_DELIVERY=1` with `HERMES_APP_DELIVERY_URL`
+pointing to the proxy’s `/hooks/app-delivery`. Both variables disappear on the first start after
+cleanup. Keep them out of config.yaml and bot-visible files. App-only bots sleep without a Telegram relay.
 `POST /hooks/app-delivery` uses the tenant key, enters Inflight and may wake the bot to append a reminder.
 For APNs set `APNS_KEY_ID` and `APNS_TEAM_ID` in druzhok.env and install the private key at
 `/etc/druzhok/apns.p8` readable by the druzhok service user only and root. Topic is `ru.ruoc.mobile`.
