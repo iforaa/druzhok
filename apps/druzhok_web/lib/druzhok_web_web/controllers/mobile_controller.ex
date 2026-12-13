@@ -28,22 +28,24 @@ defmodule DruzhokWebWeb.MobileController do
         AppEvents.stream(conn, b, conn.params["run_id"])
 
       true ->
-        Identity.lock(b.app_account_id, fn ->
-          case Accounts.bot(b.app_account_id) do
-            %{id: id} = latest when id == b.id ->
-              ref = Druzhok.Inflight.enter(id)
+        Chats.retry_busy(b, op, fn ->
+          Identity.lock(b.app_account_id, fn ->
+            case Accounts.bot(b.app_account_id) do
+              %{id: id} = latest when id == b.id ->
+                ref = Druzhok.Inflight.enter(id)
 
-              try do
-                dispatch(assign(conn, :instance, latest), latest, op, conn.params)
-                |> respond(conn)
-              after
-                Druzhok.Inflight.leave(ref)
-              end
+                try do
+                  dispatch(assign(conn, :instance, latest), latest, op, conn.params)
+                after
+                  Druzhok.Inflight.leave(ref)
+                end
 
-            _ ->
-              AppAuth.error(conn, :no_bot)
-          end
+              _ ->
+                {:error, :no_bot}
+            end
+          end)
         end)
+        |> respond(conn)
     end
   end
 
@@ -59,15 +61,21 @@ defmodule DruzhokWebWeb.MobileController do
   defp delivery(conn, %{app_account_id: nil}, _), do: json(conn, %{ok: true})
 
   defp delivery(conn, b, %{"text" => text} = p) when is_binary(text) do
-    Identity.lock(b.app_account_id, fn ->
-      case Accounts.bot(b.app_account_id) do
-        %{id: id, app_consent: true} = current when id == b.id ->
-          Hermes.with_awake(current, &Chats.deliver(&1, p["session_id"], text)) |> respond(conn)
+    id = p["session_id"]
 
-        _ ->
-          json(conn, %{ok: true})
-      end
-    end)
+    attempt = fn ->
+      Identity.lock(b.app_account_id, fn ->
+        case Accounts.bot(b.app_account_id) do
+          %{id: bot_id, app_consent: true} = current when bot_id == b.id ->
+            Hermes.with_awake(current, &Chats.deliver(&1, id, text))
+
+          _ ->
+            {:ok, %{ok: true}}
+        end
+      end)
+    end
+
+    Chats.retry_busy(b, :delivery, attempt) |> respond(conn)
   end
 
   defp delivery(conn, _, _), do: AppAuth.error(conn, :invalid_request)

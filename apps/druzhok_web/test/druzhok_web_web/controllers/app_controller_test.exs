@@ -276,19 +276,29 @@ defmodule DruzhokWebWeb.AppControllerTest do
     end)
 
     assert json_response(
-             get(phone("a"), "/m/api/sessions/root/messages?before_cursor=a%2Bb"),
+             get(
+               phone("a"),
+               "/m/api/sessions/root/messages?before_cursor=a%2Bb&include_compacted=false"
+             ),
              200
            )["messages"] == [%{"content" => "old"}]
 
+    run_row(b, "busy")
     attempts = :atomics.new(1, [])
+    parent = self()
 
     Bypass.expect(h, "POST", "/api/sessions/root/messages", fn c ->
       {:ok, body, c} = read_body(c)
+      assert get_req_header(c, "authorization") == ["Bearer " <> b.api_server_key]
       assert Jason.decode!(body) == %{"role" => "assistant", "content" => "hi"}
 
       case :atomics.add_get(attempts, 1, 1) do
-        1 -> RuocStub.reply(c, 409, %{error: %{code: "session_active_turn"}})
-        2 -> RuocStub.reply(c, 200, %{})
+        1 ->
+          RuocStub.reply(c, 409, %{error: %{code: "session_active_turn"}})
+
+        2 ->
+          send(parent, :appended)
+          RuocStub.reply(c, 200, %{})
       end
     end)
 
@@ -300,13 +310,50 @@ defmodule DruzhokWebWeb.AppControllerTest do
     end
 
     assert hook.().status == 200
+    refute_receive :appended, 400
+    assert Druzhok.App.Watcher.finish(b, "busy", "completed")
+    assert_receive :appended, 3000
     assert unlink("a")["result"] == "unlinked"
     assert hook.().status == 200
     assert :atomics.get(attempts, 1) == 2
+
+    Bypass.expect_once(h, "DELETE", "/api/sessions/root", fn c ->
+      RuocStub.reply(c, 409, %{error: %{code: "session_active_turn"}})
+    end)
+
+    assert {:error, :active_turn} == Druzhok.App.Jobs.cleanup(Repo.get!(Instance, b.id))
+    assert AppPort.cleanup?(b.id)
     Bypass.expect_once(h, "DELETE", "/api/sessions/root", fn c -> resp(c, 404, "") end)
     assert :ok == Druzhok.App.Jobs.cleanup(Repo.get!(Instance, b.id))
     refute AppPort.cleanup?(b.id)
     assert Repo.get!(Instance, b.id).start_seq == 1
+  end
+
+  test "unlink cancels a refused reminder while the turn is still running", %{hermes: h} do
+    b = bot(10, app_account_id: "a", app_main_session: "root")
+    session(b, "root")
+    run_row(b, "busy")
+
+    Bypass.expect_once(h, "POST", "/api/sessions/root/messages", fn c ->
+      RuocStub.reply(c, 409, %{error: %{code: "session_active_turn"}})
+    end)
+
+    before = Task.Supervisor.children(Druzhok.App.Tasks)
+
+    conn =
+      build_conn()
+      |> put_req_header("authorization", "Bearer tenant10")
+      |> put_req_header("content-type", "application/json")
+      |> post(
+        "/hooks/app-delivery",
+        ~s({"text":"private","session_id":"root","job_id":"job","at":"2026-12-13T10:00:00Z"})
+      )
+
+    assert conn.status == 200
+    [pid] = Task.Supervisor.children(Druzhok.App.Tasks) -- before
+    ref = Process.monitor(pid)
+    assert unlink("a") == %{"result" => "unlinked"}
+    assert_receive {:DOWN, ^ref, :process, ^pid, :normal}, 3000
   end
 
   test "only app jobs can be changed on linked bots, consent resumes only what it paused", %{
@@ -463,7 +510,15 @@ defmodule DruzhokWebWeb.AppControllerTest do
     assert [%{"session_id" => "side", "title" => "two"}] =
              json_response(get(phone("a"), "/m/api/sessions"), 200)["sessions"]
 
-    Bypass.expect_once(h, "DELETE", "/api/sessions/side", fn c -> resp(c, 404, "") end)
+    attempts = :atomics.new(1, [])
+
+    Bypass.expect(h, "DELETE", "/api/sessions/side", fn c ->
+      case :atomics.add_get(attempts, 1, 1) do
+        1 -> RuocStub.reply(c, 409, %{error: %{code: "session_active_turn"}})
+        2 -> resp(c, 404, "")
+      end
+    end)
+
     assert delete(phone("a"), "/m/api/sessions/side").status == 200
     assert json_response(get(phone("a"), "/m/api/sessions"), 200)["sessions"] == []
   end

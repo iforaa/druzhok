@@ -1,5 +1,6 @@
 defmodule Druzhok.App.Chats do
   @moduledoc "Only root ids created through the app cross this boundary."
+  require Logger
   import Ecto.Query
   import Druzhok.App.Accounts, only: [rows: 2]
   alias Druzhok.{Repo, Runtime.Hermes.Voice}
@@ -61,9 +62,17 @@ defmodule Druzhok.App.Chats do
 
   def action(b, id, op, p) do
     cond do
-      not owns?(b, id) -> {:error, :not_found}
-      op == :delete and b.app_main_session == id -> {:error, :main_chat}
-      true -> Hermes.with_awake(b, &execute(&1, id, op, p))
+      not owns?(b, id) ->
+        {:error, :not_found}
+
+      op == :delete and b.app_main_session == id ->
+        {:error, :main_chat}
+
+      true ->
+        case Hermes.with_awake(b, &execute(&1, id, op, p)) do
+          {:error, :active_turn} -> {:busy, id}
+          result -> result
+        end
     end
   end
 
@@ -71,7 +80,7 @@ defmodule Druzhok.App.Chats do
     query =
       params
       |> Map.take(~w(limit offset order before_cursor include_compacted tool_preview_chars))
-      |> Map.put_new("include_compacted", "true")
+      |> Map.put("include_compacted", "true")
 
     if Enum.all?(query, fn {_, value} -> is_binary(value) end) do
       Hermes.request(b, :get, "/api/sessions/#{id}/messages?" <> URI.encode_query(query))
@@ -147,29 +156,65 @@ defmodule Druzhok.App.Chats do
 
   def deliver(b, session, text) do
     with {:ok, %{session_id: id}} <-
-           if(owns?(b, session), do: {:ok, %{session_id: session}}, else: main(b)),
-         {:ok, _} <- append(b, id, text, 5) do
-      Druzhok.Apns.notify(b, id, "Напоминание", text)
-      {:ok, %{ok: true}}
+           if(owns?(b, session), do: {:ok, %{session_id: session}}, else: main(b)) do
+      body = %{role: "assistant", content: text}
+
+      case Hermes.request(b, :post, "/api/sessions/#{id}/messages", body) do
+        {:ok, _} ->
+          Druzhok.Apns.notify(b, id, "Напоминание", text)
+          {:ok, %{ok: true}}
+
+        {:error, :active_turn} ->
+          {:busy, id}
+
+        error ->
+          error
+      end
     end
   end
 
-  # Hermes refuses without writing when the chat has an active turn.
-  # Only that explicit conflict can be retried without duplicating text.
-  defp append(b, id, text, remaining) do
-    case Hermes.request(b, :post, "/api/sessions/#{id}/messages", %{
-           role: "assistant",
-           content: text
-         }) do
-      {:error, :active_turn} when remaining > 0 ->
-        Process.sleep(250 * (6 - remaining))
-        append(b, id, text, remaining - 1)
+  # Only an explicit session_active_turn guarantees Hermes wrote nothing.
+  # Wait outside the account lock. Each attempt rechecks access and readiness.
+  def retry_busy(b, op, attempt) do
+    case attempt.() do
+      {:busy, id} when op == :delivery ->
+        # A long run can outlast H1's 75-second hook timeout.
+        case Task.Supervisor.start_child(Druzhok.App.Tasks, fn ->
+               case wait_for_turn(b, id, attempt, deadline(3_600_000), 250) do
+                 {:ok, _} -> :ok
+                 _ -> Logger.warning("Deferred app reminder failed for bot #{b.id}")
+               end
+             end) do
+          {:ok, _} -> {:ok, %{ok: true}}
+          _ -> {:error, :unavailable}
+        end
 
-      {:error, :active_turn} ->
-        {:error, :unavailable}
+      {:busy, id} ->
+        wait_for_turn(b, id, attempt, deadline(60_000), 250)
 
       result ->
         result
+    end
+  end
+
+  defp deadline(ms), do: System.monotonic_time(:millisecond) + ms
+
+  defp wait_for_turn(b, id, attempt, deadline, delay) do
+    Process.sleep(delay)
+    pending = from(r in rows("app_runs", b), where: r.session_id == ^id and r.state == "pending")
+
+    cond do
+      System.monotonic_time(:millisecond) >= deadline ->
+        {:error, :unavailable}
+
+      Repo.exists?(pending) ->
+        wait_for_turn(b, id, attempt, deadline, 1000)
+
+      true ->
+        case attempt.() do
+          {:busy, next} -> wait_for_turn(b, next, attempt, deadline, min(delay * 2, 5000))
+          result -> result
+        end
     end
   end
 end

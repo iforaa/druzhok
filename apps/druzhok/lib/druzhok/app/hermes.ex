@@ -86,12 +86,13 @@ defmodule Druzhok.App.Hermes do
         n when n in 200..299 ->
           if data == "", do: {:ok, %{}}, else: Jason.decode(data)
 
-        409 when method == :post ->
+        409 when method in [:post, :delete] ->
           case Jason.decode(data) do
             {:ok, %{"error" => %{"code" => "session_active_turn"}}} ->
-              if String.ends_with?(path, "/messages"),
-                do: {:error, :active_turn},
-                else: {:error, :invalid_request}
+              if String.starts_with?(path, "/api/sessions/") and
+                   (method == :delete or String.ends_with?(path, "/messages")),
+                 do: {:error, :active_turn},
+                 else: {:error, :invalid_request}
 
             _ ->
               {:error, :invalid_request}
