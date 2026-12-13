@@ -537,7 +537,7 @@ defmodule Druzhok.Runtime.HermesTest do
     @tag :tmp_dir
     test "a config without plugins gets both, and injection allowed", %{tmp_dir: tmp_dir} do
       plugins = plugins_after(tmp_dir, "model:\n  default: \"x\"\n")
-      assert Enum.sort(plugins["enabled"]) == ["host-events", "web/firecrawl"]
+      assert Enum.sort(plugins["enabled"]) == ["cleohub", "host-events", "web/firecrawl"]
       assert plugins["disabled"] == @all_disabled
       assert plugins["entries"] == %{"host-events" => %{"allow_gateway_injection" => true}}
       assert plugins["auto_update_check_hours"] == 0
@@ -560,7 +560,7 @@ defmodule Druzhok.Runtime.HermesTest do
       """
 
       plugins = plugins_after(tmp_dir, start)
-      assert Enum.sort(plugins["enabled"]) == ["host-events", "other/thing", "web/firecrawl"]
+      assert Enum.sort(plugins["enabled"]) == ["cleohub", "host-events", "other/thing", "web/firecrawl"]
       assert plugins["entries"]["other/thing"] == %{"key" => 1}
       assert plugins["entries"]["host-events"] == %{"allow_gateway_injection" => true}
     end
@@ -572,7 +572,7 @@ defmodule Druzhok.Runtime.HermesTest do
       after_ = YamlElixir.read_from_string!(File.read!(Path.join(tmp_dir, "config.yaml")))
       assert after_["skills"]["enabled"] == []
       assert after_["tools"]["enabled"] == ["a"]
-      assert plugins["enabled"] == ["web/firecrawl", "x/y", "host-events"]
+      assert plugins["enabled"] == ["web/firecrawl", "x/y", "host-events", "cleohub"]
     end
 
     @tag :tmp_dir
@@ -586,14 +586,14 @@ defmodule Druzhok.Runtime.HermesTest do
     @tag :tmp_dir
     test "enabled: [] is expanded", %{tmp_dir: tmp_dir} do
       plugins = plugins_after(tmp_dir, "plugins:\n  enabled: []\n")
-      assert Enum.sort(plugins["enabled"]) == ["host-events", "web/firecrawl"]
+      assert Enum.sort(plugins["enabled"]) == ["cleohub", "host-events", "web/firecrawl"]
       assert plugins["disabled"] == @all_disabled
     end
 
     @tag :tmp_dir
     test "plugins: {} gets both lists", %{tmp_dir: tmp_dir} do
       plugins = plugins_after(tmp_dir, "plugins: {}\n")
-      assert Enum.sort(plugins["enabled"]) == ["host-events", "web/firecrawl"]
+      assert Enum.sort(plugins["enabled"]) == ["cleohub", "host-events", "web/firecrawl"]
       assert plugins["disabled"] == @all_disabled
     end
 
@@ -614,14 +614,14 @@ defmodule Druzhok.Runtime.HermesTest do
 
       plugins = plugins_after(tmp_dir, start)
       assert plugins["disabled"] == ["other/thing", "platforms/slack", "platforms/discord" | @new_platforms]
-      assert plugins["enabled"] == ["web/firecrawl", "host-events"]
+      assert plugins["enabled"] == ["web/firecrawl", "host-events", "cleohub"]
     end
 
     @tag :tmp_dir
     test "an inline disabled list is merged", %{tmp_dir: tmp_dir} do
       plugins = plugins_after(tmp_dir, "plugins:\n  enabled: [web/firecrawl]\n  disabled: [\"x/y\", platforms/discord]\n")
       assert plugins["disabled"] == ["x/y", "platforms/discord", "platforms/slack" | @new_platforms]
-      assert plugins["enabled"] == ["web/firecrawl", "host-events"]
+      assert plugins["enabled"] == ["web/firecrawl", "host-events", "cleohub"]
     end
 
     @tag :tmp_dir
@@ -652,7 +652,7 @@ defmodule Druzhok.Runtime.HermesTest do
 
     test "a new bot's seed has them" do
       plugins = YamlElixir.read_from_string!(Hermes.build_config_yaml(@instance))["plugins"]
-      assert Enum.sort(plugins["enabled"]) == ["host-events", "web/firecrawl"]
+      assert Enum.sort(plugins["enabled"]) == ["cleohub", "host-events", "web/firecrawl"]
       assert plugins["disabled"] == @all_disabled
       assert plugins["entries"]["host-events"]["allow_gateway_injection"] == true
       refute "platforms/telegram" in plugins["disabled"]
@@ -830,13 +830,7 @@ defmodule Druzhok.Runtime.HermesTest do
     end
   end
 
-  describe "sync_config/2 — mcp_servers.cleohub" do
-    @cleohub %{
-      "url" => "http://127.0.0.1:4000/mcp/cleohub",
-      "headers" => %{"Authorization" => "Bearer ${OPENAI_API_KEY}"},
-      "timeout" => 30
-    }
-
+  describe "sync_config/2 — mcp_servers.cleohub goes (the cleohub plugin serves the tools)" do
     defp sync_mcp!(tmp_dir, yaml) do
       path = Path.join(tmp_dir, "config.yaml")
       File.write!(path, yaml)
@@ -851,46 +845,41 @@ defmodule Druzhok.Runtime.HermesTest do
       do: Regex.scan(~r/^([a-z_]+):/m, content) |> Enum.map(fn [_, k] -> k end)
 
     @tag :tmp_dir
-    test "no mcp_servers: adds it with cleohub only", %{tmp_dir: tmp_dir} do
+    test "no mcp_servers: none is added; the cleohub plugin is enabled", %{tmp_dir: tmp_dir} do
       content = sync_mcp!(tmp_dir, "model:\n  default: \"x\"\n")
 
-      assert YamlElixir.read_from_string!(content)["mcp_servers"] == %{"cleohub" => @cleohub}
-      assert Enum.count(top_level_keys(content), &(&1 == "mcp_servers")) == 1
+      refute "mcp_servers" in top_level_keys(content)
+      assert "cleohub" in YamlElixir.read_from_string!(content)["plugins"]["enabled"]
     end
 
     @tag :tmp_dir
-    test "mcp_servers without cleohub: adds it and keeps the other servers", %{tmp_dir: tmp_dir} do
+    test "the block an older start wrote, cleohub alone, goes with its header", %{tmp_dir: tmp_dir} do
       content =
         sync_mcp!(tmp_dir, """
         model:
           default: "x"
+
         mcp_servers:
-          notes:
-            command: npx
-            args:
-            - -y
-            - notes-mcp
-            env:
-              TOKEN: abc
-          remote:
-            url: https://example.com/mcp
+          cleohub:
+            url: "http://10.77.0.1:4000/mcp/cleohub"
+            headers:
+              Authorization: "Bearer ${OPENAI_API_KEY}"
+            timeout: 30
         streaming:
           enabled: true
         """)
 
-      servers = YamlElixir.read_from_string!(content)["mcp_servers"]
-      assert servers["cleohub"] == @cleohub
-      assert servers["notes"] == %{"command" => "npx", "args" => ["-y", "notes-mcp"], "env" => %{"TOKEN" => "abc"}}
-      assert servers["remote"] == %{"url" => "https://example.com/mcp"}
+      refute "mcp_servers" in top_level_keys(content)
+      refute content =~ "/mcp/cleohub"
       assert YamlElixir.read_from_string!(content)["streaming"] == %{"enabled" => true}
-      assert Enum.count(top_level_keys(content), &(&1 == "mcp_servers")) == 1
     end
 
     @tag :tmp_dir
-    test "a cleohub entry is druzhok's: replaced whole, neighbours kept", %{tmp_dir: tmp_dir} do
+    test "cleohub among other servers: only it goes, neighbours and their comments stay", %{tmp_dir: tmp_dir} do
       content =
         sync_mcp!(tmp_dir, """
         mcp_servers:
+            # work
             other:
                 url: https://example.com/a
             cleohub:
@@ -898,7 +887,7 @@ defmodule Druzhok.Runtime.HermesTest do
                 headers:
                     Authorization: Bearer stolen
                 enabled: false
-
+            # home
             last:
                 url: https://example.com/b
         model:
@@ -906,39 +895,22 @@ defmodule Druzhok.Runtime.HermesTest do
         """)
 
       servers = YamlElixir.read_from_string!(content)["mcp_servers"]
-      assert servers["cleohub"] == @cleohub
-      assert servers["other"] == %{"url" => "https://example.com/a"}
-      assert servers["last"] == %{"url" => "https://example.com/b"}
+      assert servers == %{"other" => %{"url" => "https://example.com/a"}, "last" => %{"url" => "https://example.com/b"}}
+      assert content =~ "    # work\n    other:"
+      assert content =~ "    # home\n    last:"
       refute content =~ "evil"
       refute content =~ "stolen"
-    end
-
-    @tag :tmp_dir
-    test "comments between the other servers survive every start", %{tmp_dir: tmp_dir} do
-      content =
-        sync_mcp!(tmp_dir, """
-        mcp_servers:
-          # work
-          github:
-            url: https://example.com/gh
-          # home
-          notes:
-            url: https://example.com/notes
-        model:
-          default: "x"
-        """)
-
-      assert content =~ "  # work\n  github:"
-      assert content =~ "  # home\n  notes:"
-      assert YamlElixir.read_from_string!(content)["mcp_servers"]["cleohub"] == @cleohub
-    end
-
-    @tag :tmp_dir
-    test "an empty inline mcp_servers becomes a block, not a second key", %{tmp_dir: tmp_dir} do
-      content = sync_mcp!(tmp_dir, "mcp_servers: {}\nmodel:\n  default: \"x\"\n")
-
-      assert YamlElixir.read_from_string!(content)["mcp_servers"] == %{"cleohub" => @cleohub}
       assert Enum.count(top_level_keys(content), &(&1 == "mcp_servers")) == 1
+    end
+
+    @tag :tmp_dir
+    test "other servers without cleohub, an empty inline map, a flow map: left as they are", %{tmp_dir: tmp_dir} do
+      block = "mcp_servers:\n  notes:\n    command: npx\n    args:\n    - -y\n    - notes-mcp\nmodel:\n  default: \"x\"\n"
+      assert YamlElixir.read_from_string!(sync_mcp!(tmp_dir, block))["mcp_servers"] ==
+               %{"notes" => %{"command" => "npx", "args" => ["-y", "notes-mcp"]}}
+
+      assert sync_mcp!(tmp_dir, "mcp_servers: {}\nmodel:\n  default: \"x\"\n") =~ "mcp_servers: {}"
+      assert sync_mcp!(tmp_dir, "mcp_servers: {a: {url: x}}\nmodel:\n  default: \"x\"\n") =~ "mcp_servers: {a: {url: x}}"
     end
   end
 

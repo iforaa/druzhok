@@ -49,7 +49,7 @@ defmodule DruzhokWebWeb.Router do
     post "/convert", DocsController, :convert
   end
 
-  # CleoHub's tools for the bot (hermes's `mcp_servers.cleohub`), under its tenant key.
+  # CleoHub's tools for the bot (the fork's `cleohub` plugin), under its tenant key.
   scope "/mcp", DruzhokWebWeb do
     pipe_through :llm_api
 

@@ -266,7 +266,7 @@ defmodule Druzhok.Runtime.Hermes do
           |> sync_dashboard_block()
           |> sync_gateway_block()
           |> sync_telegram_extra(instance)
-          |> sync_mcp_servers()
+          |> drop_cleohub_mcp()
           |> sync_cron_block()
           |> sync_display_block()
           |> sync_voice_keys(instance)
@@ -450,7 +450,7 @@ defmodule Druzhok.Runtime.Hermes do
   # Toolsets a bot can never use: no internet and no browser binary
   # (browser), no display (computer_use), no route to Nous's connector
   # gateway (connections: hermes's `manage_connections` only; MCP servers are
-  # their own `mcp-<name>` toolsets and stay on, see sync_mcp_servers/1). Hermes's global suppression list,
+  # their own `mcp-<name>` toolsets and stay on, see drop_cleohub_mcp/1). Hermes's global suppression list,
   # applied last (hermes_cli/tools_config.py:626): a block list, so toolsets
   # a later hermes adds are not lost silently. Delegation stays (operator).
   @disabled_toolsets ~w(browser computer_use connections)
@@ -797,56 +797,67 @@ defmodule Druzhok.Runtime.Hermes do
     end
   end
 
-  # CleoHub's tools (plan, plans, help, notices, invite, avatar, music models,
-  # a song), served by druzhok's own `POST /mcp/cleohub` under the bot's tenant
-  # key, which hermes puts into the header from the unit's env (`${VAR}` fails
-  # closed if unset). `timeout` is hermes's per-call limit; every tool answers in
-  # seconds (the avatar is drawn in the background, a song only priced and sent
-  # to the owner, its quote bounded at 15 s). Druzhok owns `mcp_servers.cleohub`
-  # outright: whatever stands there is replaced, every other server is kept,
-  # and a missing `mcp_servers:` is added with cleohub alone. A hand-written
-  # flow mapping (`mcp_servers: {a: …}`) is left as it is rather than given a
-  # second key. Hermes gives MCP tools to private chats only, never to a group
-  # turn (`group_toolsets` above).
-  defp cleohub_mcp do
-    [
-      {"url", ~s("#{String.replace_suffix(proxy_url(), "/v1", "")}/mcp/cleohub")},
-      {"headers", [{"Authorization", ~s("Bearer ${OPENAI_API_KEY}")}]},
-      {"timeout", "30"}
-    ]
-  end
-
-  defp sync_mcp_servers(content) do
-    case inline_block(content, "mcp_servers") do
-      :flow ->
-        content
-
-      {:empty, header} ->
-        content |> String.replace(header, "mcp_servers:", global: false) |> put_cleohub()
-
-      :none ->
-        put_cleohub(content)
-    end
-  end
-
-  defp put_cleohub(content) do
+  # CleoHub's tools (plan, plans, help, notices, invite, avatar, music, storage)
+  # are served by druzhok's own `POST /mcp/cleohub` under the bot's tenant key.
+  # Hermes reaches them through the fork's `cleohub` plugin (@enabled_plugins),
+  # plain JSON-RPC over httpx, not through `mcp_servers`: hermes's MCP client
+  # loaded the whole `mcp` package, ~17 MB in every bot. So the
+  # `mcp_servers.cleohub` entry older starts wrote is taken out on every start;
+  # every other server stays, and a block left with no server goes with its
+  # header (an empty block would still be read as a server list). A hand-written
+  # flow mapping (`mcp_servers: {a: …}`) is left as it is. The plugin's tools
+  # are in the `cleohub` toolset, which a group turn never gets
+  # (`group_toolsets` above).
+  defp drop_cleohub_mcp(content) do
     lines = String.split(content, "\n")
 
-    case yaml_block(lines, 0, "mcp_servers", 0, length(lines) - 1) do
-      nil ->
-        String.trim_trailing(content) <>
-          "\n\nmcp_servers:\n" <> render_yaml([{"cleohub", cleohub_mcp()}], 2, 2) <> "\n"
+    case inline_block(content, "mcp_servers") do
+      # A block header (or no such key: yaml_block finds nothing).
+      :none ->
+        case yaml_block(lines, 0, "mcp_servers", 0, length(lines) - 1) do
+          nil ->
+            content
 
-      {idx, last} ->
-        body = Enum.slice(lines, (idx + 1)..last//1)
-        step = child_indent(body, 2)
-        {_old, kept} = take_child(body, step, "cleohub")
-        rendered = String.split(render_yaml([{"cleohub", cleohub_mcp()}], step, step), "\n")
-        # Last in the block: take_child/3 counts the comments and blank lines after
-        # an entry as its own, so cleohub placed first would eat the next server's
-        # comment on the following start.
-        splice(lines, idx + 1, last, kept ++ rendered)
+          {idx, last} ->
+            body = Enum.slice(lines, (idx + 1)..last//1)
+            step = child_indent(body, 2)
+
+            case drop_child(body, step, "cleohub") do
+              nil ->
+                content
+
+              kept ->
+                if Enum.any?(kept, &server_line?/1),
+                  do: splice(lines, idx + 1, last, kept),
+                  else: splice(lines, idx, last, [])
+            end
+        end
+
+      _ ->
+        content
     end
+  end
+
+  # `body` without the child `key:` at `indent` and its own lines, or nil when
+  # there is none. Unlike take_child/3, a comment at the child's indent or
+  # shallower ends it: it belongs to the next server.
+  defp drop_child(body, indent, key) do
+    header = ~r/^ {#{indent}}#{Regex.escape(key)}:(\s|$)/
+
+    case Enum.find_index(body, &Regex.match?(header, &1)) do
+      nil ->
+        nil
+
+      i ->
+        {before, [_ | after_header]} = Enum.split(body, i)
+        rest = Enum.drop_while(after_header, &(String.trim(&1) == "" or indent_of(&1) > indent))
+        before ++ rest
+    end
+  end
+
+  defp server_line?(line) do
+    t = String.trim(line)
+    t != "" and not String.starts_with?(t, "#")
   end
 
   defp operator_telegram_id(instance) do
@@ -980,6 +991,9 @@ defmodule Druzhok.Runtime.Hermes do
   # (here) and new bots (build_config_yaml/1 seeds the same block).
   # `plugins.disabled` follows the same rules (@disabled_plugins below).
   #
+  # `cleohub` (the fork's plugin): CleoHub's tools without hermes's MCP client,
+  # see drop_cleohub_mcp/1.
+  #
   # `host-events` (the fork's plugin, pay-flow spec): tells druzhok when a turn
   # ended (`POST /hooks/turn-complete`) and long-polls the bot's song notes
   # (`GET /hooks/events`), injecting each as a turn, which hermes allows only
@@ -987,7 +1001,8 @@ defmodule Druzhok.Runtime.Hermes do
   # without the plugin ignores the name in `enabled` (nothing matches it).
   @web_search_plugin "web/firecrawl"
   @host_events_plugin "host-events"
-  @enabled_plugins [@host_events_plugin, @web_search_plugin]
+  @cleohub_plugin "cleohub"
+  @enabled_plugins [@host_events_plugin, @cleohub_plugin, @web_search_plugin]
 
   # Bundled platform plugins bots never use (they talk only to Telegram). Hermes
   # imports a bundled platform at gateway start unless `plugins.disabled` names it,
@@ -1105,7 +1120,7 @@ defmodule Druzhok.Runtime.Hermes do
   # loopback, which a bot in its own netns cannot reach. `model.base_url` and
   # `tts.openai.base_url` move to proxy_url/0 when they still hold exactly that
   # old address; anything else written there is left alone. (`auxiliary.vision`
-  # and `mcp_servers.cleohub` are rewritten on every start anyway.)
+  # is rewritten on every start anyway.)
   defp sync_proxy_urls(content), do: repoint_proxy_urls(content, proxy_url())
 
   @doc false
@@ -1531,6 +1546,7 @@ defmodule Druzhok.Runtime.Hermes do
       enabled:
       - web/firecrawl
       - host-events
+      - cleohub
       disabled:
     #{Enum.map_join(@disabled_plugins, "\n", &("  - " <> &1))}
       auto_update_check_hours: #{@plugin_update_check_hours}

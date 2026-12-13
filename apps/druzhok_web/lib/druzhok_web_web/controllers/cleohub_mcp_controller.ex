@@ -1,8 +1,9 @@
 defmodule DruzhokWebWeb.CleohubMcpController do
   @moduledoc """
-  `POST /mcp/cleohub`: CleoHub's tools (`Druzhok.Cleohub`) as an MCP server for
-  hermes's own client (`mcp_servers.cleohub`, written by `Runtime.Hermes`), under
-  the bot's tenant key (`:llm_api`).
+  `POST /mcp/cleohub`: CleoHub's tools (`Druzhok.Cleohub`) as an MCP server, under
+  the bot's tenant key (`:llm_api`). Bots call it through the fork's `cleohub`
+  plugin (`tools/list` at start, `tools/call` per call, plain httpx), no longer
+  through hermes's MCP client; the rest of the protocol stays for any MCP client.
 
   Streamable HTTP reduced to what that client needs: JSON-RPC 2.0, POST only,
   every answer `application/json`, no SSE and no sessions (no `Mcp-Session-Id`, so
