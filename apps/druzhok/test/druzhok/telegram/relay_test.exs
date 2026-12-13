@@ -396,6 +396,33 @@ defmodule Druzhok.Telegram.RelayTest do
     end
   end
 
+  # Past id 999 the port is shared (Webhook.port/1): never posted to on
+  # loopback, where it may be another bot's listener.
+  test "a bot past id 999 waits, unpaused, until it was started in its own netns", %{bypass: bypass, seen: seen} do
+    Application.put_env(:druzhok, :telegram_listener_owner, WrongOwner)
+
+    big =
+      relay_instance(%{
+        id: 2000 + rem(System.unique_integer([:positive]), 999),
+        telegram_mode: "webhook",
+        telegram_webhook_secret: "sekret",
+        net_isolated: true
+      })
+
+    ptb(bypass, big, seen)
+    enqueue(big, [1])
+    Relay.notify(big.id)
+
+    Process.sleep(200)
+    assert seen(seen) == []
+    assert Webhook.paused(reload(big)) == nil
+    assert Inbox.pending_count(big.id) == 1
+
+    big |> Ecto.Changeset.change(started_net_isolated: true) |> Repo.update!()
+    Relay.notify(big.id)
+    assert eventually(fn -> seen(seen) == [1] end)
+  end
+
   test "the boot task starts a worker for every webhook bot", %{
     bypass: bypass,
     inst: inst,

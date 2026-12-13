@@ -192,6 +192,7 @@ defmodule Druzhok.Instance do
     |> validate_number(:disk_mb, greater_than: 0)
     |> validate_format(:root_image, ~r/\A[0-9]{8}\z/, message: "must be a date YYYYMMDD")
     |> Druzhok.BotRoot.validate_netns()
+    |> Druzhok.Telegram.Webhook.validate_isolation()
     |> validate_inclusion(:runtime, Druzhok.BotSandbox.runtimes())
     |> Druzhok.BotSandbox.validate()
     |> validate_inclusion(:memory_provider, @memory_providers)
