@@ -34,7 +34,8 @@ defmodule Druzhok.AppPortTest do
     assert AppPort.port(%{id: 999}) == 21999
     refute AppPort.port(%{id: 1000})
     env = AppPort.env(b, "http://host/v1")
-    assert env["DRUZHOK_APP_DELIVERY_URL"] == "http://host/hooks/app-delivery"
+    assert env["HERMES_APP_DELIVERY"] == "1"
+    assert env["HERMES_APP_DELIVERY_URL"] == "http://host/hooks/app-delivery"
     assert env["API_SERVER_HOST"] == "127.0.0.1"
     Druzhok.HostStub.use()
     Druzhok.HostStub.set_net_isolation(true)
@@ -42,7 +43,46 @@ defmodule Druzhok.AppPortTest do
     off = %{b | app_account_id: nil}
     assert AppPort.env(off, "") == %{}
     Repo.insert_all("app_cleanup", [%{instance_id: b.id, session_id: "s", created_at: 0}])
-    assert AppPort.env(off, "")["API_SERVER_KEY"] == b.api_server_key
+    assert AppPort.env(off, "http://host/v1") == env
+    Repo.delete_all(Druzhok.App.Accounts.rows("app_cleanup", off))
+    assert AppPort.env(off, "http://host/v1") == %{}
+  end
+
+  @tag :tmp_dir
+  test "app starts and config sync keep host branding out of Hermes", %{bot: bot, tmp_dir: dir} do
+    Druzhok.HostStub.use()
+
+    for partner <- ["app", "main"] do
+      home = Path.join(dir, partner)
+      token = if partner == "main", do: "42:fake"
+
+      b = %{
+        bot
+        | workspace: Path.join(home, "workspace"),
+          ruoc_partner: partner,
+          telegram_token: token
+      }
+
+      assert {env, ^home} = Druzhok.BotManager.prepare_start(b)
+      assert env["HERMES_APP_DELIVERY"] == "1"
+
+      assert env["HERMES_APP_DELIVERY_URL"] ==
+               String.replace_suffix(env["OPENAI_BASE_URL"], "/v1", "/hooks/app-delivery")
+
+      # Only the test checkout's temporary path may contain the host name.
+      for {key, value} <- env do
+        refute key =~ ~r/druzhok/i
+        refute String.replace(value, dir, "") =~ ~r/druzhok/i, key
+      end
+
+      refute Druzhok.Runtime.Hermes.Voice.app_rules(b) =~ ~r/druzhok/i
+      assert :ok = Druzhok.Runtime.Hermes.sync_config(b, home)
+
+      for name <- ["config.yaml", "SOUL.md"] do
+        content = File.read!(Path.join(home, name)) |> String.replace(dir, "")
+        refute content =~ ~r/druzhok|APP_DELIVERY/i, name
+      end
+    end
   end
 
   test "shared app ports follow the next and running netns separately", %{bot: bot} do

@@ -79,6 +79,10 @@ app_id=$(sqlite3 "$db" "select id from instances where name='$name' and
   (app_account_id is not null or exists(select 1 from app_cleanup where instance_id=instances.id))")
 if [ "$asleep" != 1 ] && [ -n "$app_id" ]; then
   echo "== app port isolation"
+  grep -qx 'HERMES_APP_DELIVERY="1"' "$envf" || { echo "app delivery disabled"; exit 1; }
+  grep -Eq '^HERMES_APP_DELIVERY_URL="https?://[^/]+/hooks/app-delivery"$' "$envf" || {
+    echo "missing or wrong app delivery URL"; exit 1
+  }
   app_host=$(sed -n 's/^API_SERVER_HOST="\(.*\)"$/\1/p' "$envf")
   [ "$app_id" -ge 1 ] && [ "$app_id" -le 65534 ] && [ "$app_port" = "$((21000 + app_id % 1000))" ] || {
     echo "missing or wrong app port for bot id $app_id"; exit 1
@@ -91,8 +95,8 @@ if [ "$asleep" != 1 ] && [ -n "$app_id" ]; then
   [ "$app_host" = "${netaddr:-127.0.0.1}" ] || { echo "wrong API_SERVER_HOST"; exit 1; }
   nft list set inet druzhok bot_webhook | grep -Fw "$uid . $app_port" >/dev/null || exit 1
   curl -fsS -m 5 "http://$app_host:$app_port/health" >/dev/null
-elif [ "$asleep" != 1 ] && [ -n "$app_port" ]; then
-  echo "unexpected app listener after cleanup"; exit 1
+elif [ "$asleep" != 1 ] && { [ -n "$app_port" ] || grep -Eq '^HERMES_APP_DELIVERY(_URL)?=' "$envf"; }; then
+  echo "unexpected app listener or delivery settings after cleanup"; exit 1
 fi
 
 if [ -n "$token" ]; then
