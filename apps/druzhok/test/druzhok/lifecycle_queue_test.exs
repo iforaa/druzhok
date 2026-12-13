@@ -500,7 +500,7 @@ defmodule Druzhok.LifecycleQueueTest do
       holder =
         spawn(fn ->
           :global.trans(
-            {StartGate, self()},
+            {{StartGate, {:permit, 1}}, self()},
             fn ->
               send(test, :locked)
 
@@ -523,6 +523,82 @@ defmodule Druzhok.LifecycleQueueTest do
       Process.sleep(300)
       assert starts() == [a.name]
       assert most(top) <= 1
+    end
+  end
+
+  describe "parallel starts (start_concurrency)" do
+    test "N=2: two of three bots start at once, the third after one ends", %{root: root} do
+      env(bot_slots: 3, start_concurrency: 2)
+      HostStub.hold_starts(self())
+      [a, b, c] = for _ <- 1..3, do: asleep(root)
+      for {inst, ago} <- [{a, 60}, {b, 50}, {c, 40}], do: msg(inst, 1, ago: ago)
+      poke([a, b, c])
+
+      assert_receive {:starting, n1, p1}, 2_000
+      assert_receive {:starting, n2, p2}, 2_000
+      assert Enum.sort([n1, n2]) == Enum.sort([a.name, b.name])
+      refute_receive {:starting, _, _}, 300
+
+      send(p1, :go)
+      assert_receive {:starting, n3, p3}, 2_000
+      assert n3 == c.name
+      send(p2, :go)
+      send(p3, :go)
+      assert eventually(fn -> Enum.all?([a, b, c], &(not reload(&1).sleeping)) end)
+    end
+
+    test "N=2 with one free slot: only one start, never more holders than slots", %{root: root} do
+      env(bot_slots: 2, start_concurrency: 2)
+      _x = blocker(root)
+      [a, b] = for _ <- 1..2, do: asleep(root)
+      msg(a, 1, ago: 60)
+      msg(b, 1, ago: 30)
+      top = watch([a, b])
+      HostStub.hold_starts(self())
+      poke([a, b])
+
+      assert_receive {:starting, name, pid}, 2_000
+      assert name == a.name
+      refute_receive {:starting, _, _}, 300
+      send(pid, :go)
+      Process.sleep(200)
+      assert most(top) <= 1
+      assert reload(b).sleeping
+    end
+
+    test "a starting bot counts once: after A ends, C is granted while B still starts", %{root: root} do
+      env(bot_slots: 4, start_concurrency: 2)
+      _x = blocker(root)
+      [a, b, c] = for _ <- 1..3, do: asleep(root)
+      for {inst, ago} <- [{a, 60}, {b, 50}, {c, 40}], do: msg(inst, 1, ago: ago)
+      HostStub.hold_starts(self())
+      poke([a, b, c])
+
+      assert_receive {:starting, _, p1}, 2_000
+      assert_receive {:starting, _, p2}, 2_000
+      send(p1, :go)
+      # B (p2) is held mid-start: a holder and a grant at once.
+      assert_receive {:starting, n3, p3}, 2_000
+      assert n3 == c.name
+      send(p2, :go)
+      send(p3, :go)
+    end
+
+    test "N=1 behaves as before: one start at a time", %{root: root} do
+      env(bot_slots: 3)
+      HostStub.hold_starts(self())
+      [a, b] = for _ <- 1..2, do: asleep(root)
+      msg(a, 1, ago: 60)
+      msg(b, 1, ago: 30)
+      poke([a, b])
+
+      assert_receive {:starting, n1, p1}, 2_000
+      assert n1 == a.name
+      refute_receive {:starting, _, _}, 300
+      send(p1, :go)
+      assert_receive {:starting, n2, p2}, 2_000
+      assert n2 == b.name
+      send(p2, :go)
     end
   end
 

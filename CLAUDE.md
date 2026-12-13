@@ -23,14 +23,15 @@ Always use `/my-commit` for committing changes.
   (`Telegram.Addressed`: group chatter a mention-only bot skips waits, and is delivered on the next wake),
   or 3 min before its next cron run.
 - **Bot starts pass one gate** (`Druzhok.Lifecycle.StartGate`): a wake, or a start of an active bot whose unit is down,
-  takes a one-at-a-time `:global` lock held until READY and needs `MemAvailable` ≥ Settings `start_min_free_mb` (default 900;
+  takes a start permit held until READY (one at a time; in queue mode up to Settings `start_concurrency`, default 1, max 4)
+  and, under a short admission lock, needs `MemAvailable` ≥ Settings `start_min_free_mb` (default 900;
   unreadable `/proc/meminfo` passes). Busy is not a failure: no backoff, the next tick retries, a sleeping bot stays asleep and
   its updates stay held (they expire at 24 h; a warning is logged after 1 h of waiting for memory). Not gated: restart of a
   running unit, stop, delete, sleep, `druzhok-ctl`, systemd's `Restart=always`.
 - **Queue mode** (Settings `bot_slots`, unset = off and everything above holds as written): at most `bot_slots` bots hold a slot
   (row active, not deleting, not sleeping, counted together with live `hermes@*` units). One `Lifecycle.Scheduler` keeps a line
-  computed from live data (oldest waking update, due reminder, or first seen) and grants the head one wake, counted again inside the
-  start lock; asleep controllers never wake on their own and stop reading their unit every 30 s (a once-a-minute sweep catches hand
+  computed from live data (oldest waking update, due reminder, or first seen) and grants wakes from its head, up to
+  `start_concurrency` in flight, each counted again (with the row write that makes it a holder) under StartGate's admission lock; asleep controllers never wake on their own and stop reading their unit every 30 s (a once-a-minute sweep catches hand
   starts). `BotManager.start` of a stopped bot writes `sleeping` too, so it waits in the line. When the line waits and slots are full,
   one awake bot is switched out (`switch_action`): quiet after 60 s, else at the end of its `slice_minutes` (5, +3 while chatting);
   deliveries held, drained (nothing acked in 10 s, no turn, one process, no proxy call open, `Druzhok.Inflight`), stopped; after
