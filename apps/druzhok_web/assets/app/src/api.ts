@@ -400,6 +400,7 @@ export const panelApi = {
   music: (token: string) => panel<MusicJob>(`music/${encodeURIComponent(token)}`),
   payMusic: (token: string) => panelPost<MusicJob>(`music/${encodeURIComponent(token)}/pay`, {}),
   cancelMusic: (token: string) => panelPost<MusicJob>(`music/${encodeURIComponent(token)}/cancel`, {}),
+  appCode: () => panelPost<{ code: string; expires_at: string }>("app-code", {}),
   saveSettings: (changes: SettingChanges) => panelPost<{ bot: Bot }>("settings", { changes }),
   deleteBot: () => panelPost<{ deleted: true }>("delete", {}),
   groups: () => panel<{ groups: GroupChat[] }>("groups"),

@@ -12,6 +12,7 @@ defmodule Druzhok.Application do
         {Registry, keys: :unique, name: Druzhok.Registry},
         # Proxy calls open per bot, for queue mode's drain (written by druzhok_web).
         Druzhok.Inflight,
+        Druzhok.App.Identity,
         {DynamicSupervisor, name: Druzhok.Host.ProcessSup, strategy: :one_for_one}
       ] ++
         Druzhok.TenantFiles.Server.child_specs() ++

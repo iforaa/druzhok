@@ -82,6 +82,7 @@ defmodule DruzhokWebWeb.Router do
   scope "/internal", DruzhokWebWeb do
     pipe_through :internal_api
 
+    post "/app-unlink", AppController, :unlink
     post "/fetch", FetchController, :fetch
     get "/status", StatusController, :show
   end
@@ -97,6 +98,17 @@ defmodule DruzhokWebWeb.Router do
     plug DruzhokWebWeb.Plugs.PanelAuth
   end
 
+  pipeline :mobile do
+    plug DruzhokWebWeb.Plugs.AppAuth
+  end
+
+  scope "/m/api", DruzhokWebWeb do
+    pipe_through [:panel, :mobile]
+    get "/me", AppController, :me
+    post "/bot", AppController, :create
+    post "/link", AppController, :link
+  end
+
   scope "/app", DruzhokWebWeb do
     pipe_through :panel
 
@@ -106,6 +118,7 @@ defmodule DruzhokWebWeb.Router do
     scope "/api" do
       pipe_through :panel_api
 
+      post "/app-code", AppController, :code
       get "/bot", PanelController, :bot
       get "/invites", PanelController, :invites
       get "/files", PanelController, :files

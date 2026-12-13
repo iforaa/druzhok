@@ -218,6 +218,7 @@ export default function Settings({ bot, onBot, go }: { bot: Bot; onBot: (b: Bot)
       </div>
       <ApplyNote bot={bot} settings={settings} go={go} />
 
+      <AppCode />
       <GroupReading bot={bot} onBot={onBot} />
       <GroupImages bot={bot} settings={settings} />
       <Groups onBot={onBot} pictures={s.image_gen_enabled && s.group_images_enabled} />
@@ -678,5 +679,37 @@ function Deleted() {
         Закрыть
       </button>
     </>
+  )
+}
+
+function AppCode() {
+  const [code, setCode] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  useEffect(() => {
+    if (!code) return
+    const timeout = window.setTimeout(() => setCode(null), 600_000)
+    return () => window.clearTimeout(timeout)
+  }, [code])
+
+  const issue = async () => {
+    setBusy(true)
+    setError(null)
+    setCode(null)
+    try {
+      setCode((await panelApi.appCode()).code)
+    } catch (err) {
+      setError(explain(err))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <section className="card">
+      <button className="row" disabled={busy} onClick={issue}>Открыть в приложении КлеоХаб</button>
+      {code && <p>Введите в приложении код <strong>{code}</strong>. Он действует 10 минут. Никому его не сообщайте.</p>}
+      {error && <p role="alert">{error}</p>}
+    </section>
   )
 }
