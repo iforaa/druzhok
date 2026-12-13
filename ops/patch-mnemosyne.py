@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Two independent patches to Mnemosyne's mnemosyne/core/embeddings.py.
+"""Two independent patches to Mnemosyne's mnemosyne/core/embeddings.py, and a third
+to mnemosyne/__init__.py.
 
 1. Lets Mnemosyne send the tenant key to the bots' proxy on 127.0.0.1 or 10.77.0.1.
 Mnemosyne 4 refuses any credentialed embedding call that is not https, loopback
@@ -20,6 +21,14 @@ Local (fastembed) mode still works for whoever runs it.
 Both are applied in one write, or nothing is written: if either upstream text changed
 the script stops. --verify fails only when patch 1 is missing (rollback trees patched
 before patch 2 still pass) and prints a second line `lazy fastembed: yes|no`.
+
+3. Never imports mcp just to see whether it is installed. mnemosyne/__init__.py does
+`import mcp` at import time only to list run_mcp_server, which bots never run; that
+loads the whole mcp package (~17 MB per bot, the last thing that still did once the
+hosting service's tools moved to the cleohub plugin). It asks importlib.util.find_spec
+instead; run_mcp_server is listed exactly as before when mcp is installed. Checked and
+written after patches 1 and 2, on its own file; skipped (no line printed) when the
+install has no mnemosyne/__init__.py. --verify prints `lazy mcp: yes|no`, never fails on it.
 
 usage: patch-mnemosyne.py [--verify] <hermes install dir>
 """
@@ -135,6 +144,55 @@ def lazy_state(source):
     return None
 
 
+MCP_OLD = '''try:
+    import mcp  # noqa: F401
+
+    _lazy_exports["run_mcp_server"] = (".mcp_server", "run_mcp_server")
+    __all__.append("run_mcp_server")
+except ImportError:
+    pass  # MCP is optional \u2014 core works without it
+'''
+MCP_MARK = "# Lazy mcp:"
+MCP_NEW = MCP_MARK + ''' asks whether the package is installed instead of importing it
+# (the whole SDK, for a name bots never use).
+import importlib.util as _mcp_importlib_util
+
+if _mcp_importlib_util.find_spec("mcp") is not None:
+    _lazy_exports["run_mcp_server"] = (".mcp_server", "run_mcp_server")
+    __all__.append("run_mcp_server")
+'''
+
+
+def mcp_state(source):
+    """'yes' (patched once), 'no' (upstream as expected), or None (anything else)."""
+    if source.count(MCP_MARK) == 1 and source.count(MCP_NEW) == 1 and MCP_OLD not in source:
+        return "yes"
+    if MCP_MARK not in source and source.count(MCP_OLD) == 1:
+        return "no"
+    return None
+
+
+def patch_mcp(path, verify=False):
+    """Patch 3 on mnemosyne/__init__.py next to embeddings.py's package; prints its line."""
+    if not os.path.isfile(path):
+        return
+    with open(path, encoding="utf-8") as f:
+        source = f.read()
+    state = mcp_state(source)
+    if verify:
+        print("lazy mcp: " + ("yes" if state == "yes" else "no"))
+        return
+    if state == "yes":
+        print("lazy mcp: already patched")
+        return
+    if state is None:
+        sys.exit("the mcp import in mnemosyne/__init__.py changed upstream: read it and update this patch")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(source.replace(MCP_OLD, MCP_NEW))
+    print("lazy mcp: patched")
+    py_compile.compile(path, doraise=True)
+
+
 def patch_https(source):
     """(new source, message), or exit when the upstream check changed."""
     if NEW in source and marks(source) == 1:
@@ -166,6 +224,7 @@ def main(install, verify=False):
     if len(found) != 1:
         sys.exit(f"expected one embeddings.py below {install}, found {len(found)}")
     path = found[0]
+    init_path = os.path.join(os.path.dirname(os.path.dirname(path)), "__init__.py")
     with open(path, encoding="utf-8") as f:
         source = f.read()
     if verify:
@@ -176,6 +235,7 @@ def main(install, verify=False):
         print("patched")
         # Not a failure: a tree from before patch 2 still works, only heavier.
         print("lazy fastembed: " + ("yes" if lazy_state(source) == "yes" else "no"))
+        patch_mcp(init_path, verify=True)
         return
     # Both checked before anything is written: never half a patch.
     patched, https_msg = patch_https(source)
@@ -187,6 +247,7 @@ def main(install, verify=False):
     print(lazy_msg)
     # Bots cannot write __pycache__.
     py_compile.compile(path, doraise=True)
+    patch_mcp(init_path)
 
 
 if __name__ == "__main__":

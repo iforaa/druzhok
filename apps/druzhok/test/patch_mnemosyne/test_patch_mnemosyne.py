@@ -301,3 +301,89 @@ class PatchMnemosyneTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+INIT_UPSTREAM = '''_lazy_exports = {"Mnemosyne": (".core", "Mnemosyne")}
+
+
+def __getattr__(name):
+    raise AttributeError(name)
+
+
+__all__ = list(_lazy_exports.keys())
+
+# Conditionally expose MCP server if mcp package is installed
+''' + patch.MCP_OLD
+
+
+class PatchMnemosyneMcpTest(unittest.TestCase):
+    """Patch 3: mnemosyne/__init__.py asks find_spec instead of importing mcp."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.site = os.path.join(self.dir, ".venv/lib/python3.14/site-packages")
+        os.makedirs(os.path.join(self.site, "mnemosyne/core"))
+        with open(os.path.join(self.site, "mnemosyne/core/embeddings.py"), "w", encoding="utf-8") as f:
+            f.write(lazy(UPSTREAM).replace(patch.OLD, patch.NEW))
+        self.init = os.path.join(self.site, "mnemosyne/__init__.py")
+        self.write(INIT_UPSTREAM)
+
+    def tearDown(self):
+        shutil.rmtree(self.dir)
+
+    def write(self, text):
+        with open(self.init, "w", encoding="utf-8") as f:
+            f.write(text)
+
+    def read(self):
+        with open(self.init, encoding="utf-8") as f:
+            return f.read()
+
+    def run_script(self, verify=False):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            patch.main(self.dir, verify=verify)
+        return out.getvalue().strip().splitlines()
+
+    def test_upstream_is_patched_once_and_verifies(self):
+        self.assertEqual(self.run_script(verify=True)[-1], "lazy mcp: no")
+        self.assertEqual(self.run_script()[-1], "lazy mcp: patched")
+        self.assertNotIn("import mcp", self.read())
+        self.assertEqual(self.read().count(patch.MCP_MARK), 1)
+        self.assertEqual(self.run_script(verify=True)[-1], "lazy mcp: yes")
+        before = self.read()
+        self.assertEqual(self.run_script()[-1], "lazy mcp: already patched")
+        self.assertEqual(self.read(), before)
+
+    def test_a_changed_upstream_import_is_refused_and_not_written(self):
+        changed = INIT_UPSTREAM.replace("import mcp  # noqa: F401", "import mcp.server  # noqa: F401")
+        self.write(changed)
+        with self.assertRaises(SystemExit):
+            self.run_script()
+        self.assertEqual(self.read(), changed)
+        self.assertEqual(self.run_script(verify=True)[-1], "lazy mcp: no")
+
+    def test_patched_module_lists_run_mcp_server_only_when_mcp_is_installed_and_never_imports_it(self):
+        self.run_script()
+        for installed in (False, True):
+            saved = sys.modules.pop("mcp", None)
+            extra = tempfile.mkdtemp()
+            self.addCleanup(shutil.rmtree, extra)
+            if installed:
+                os.makedirs(os.path.join(extra, "mcp"))
+                with open(os.path.join(extra, "mcp", "__init__.py"), "w", encoding="utf-8") as f:
+                    f.write("raise RuntimeError('imported')\n")
+            sys.path.insert(0, extra)
+            if not installed and importlib.util.find_spec("mcp") is not None:
+                sys.path.remove(extra)
+                continue  # this interpreter has its own mcp: the "not installed" half cannot run here
+            try:
+                ns = {}
+                exec(compile(self.read(), self.init, "exec"), ns)
+                self.assertEqual("run_mcp_server" in ns["__all__"], installed)
+                self.assertNotIn("mcp", sys.modules)
+            finally:
+                sys.path.remove(extra)
+                sys.modules.pop("mcp", None)
+                if saved is not None:
+                    sys.modules["mcp"] = saved
