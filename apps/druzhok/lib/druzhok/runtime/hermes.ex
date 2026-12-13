@@ -121,7 +121,11 @@ defmodule Druzhok.Runtime.Hermes do
       # How late a one-shot reminder may still run (hermes patch; absent, 120 s).
       # In queue mode a bot can wait in the line far longer than that, and its
       # reminder must run late rather than be retired. Older hermes ignores it.
-      "HERMES_CRON_ONESHOT_LATE_S" => "86400"
+      "HERMES_CRON_ONESHOT_LATE_S" => "86400",
+      # Bots use no NeMo Relay plugin, exporter or shared metrics: the fork
+      # (druzhok-hermes #28) then never loads the native binding, ~10 MB a
+      # bot after its first turn. Older hermes ignores it.
+      "HERMES_RELAY_DISABLED" => "1"
     }
     |> Map.merge(mnemosyne_env(instance))
     |> Map.merge(webhook_env(instance))
