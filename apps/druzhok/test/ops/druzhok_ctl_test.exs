@@ -21,7 +21,7 @@ defmodule Druzhok.Ops.DruzhokCtlTest do
     calls = Path.join(dir, "calls")
 
     functions =
-      for f <- ~w(uid_of webhook_port nft_webhook_add nft_webhook_del remove_bind_lock),
+      for f <- ~w(uid_of listener_ports nft_webhook_add nft_webhook_del remove_bind_lock),
           into: "" do
         [fun] = Regex.run(~r/^#{f}\(\) \{.*?^\}\n|^#{f}\(\) +\{[^\n]*\}\n/ms, File.read!(@ctl))
         fun
@@ -74,6 +74,18 @@ defmodule Druzhok.Ops.DruzhokCtlTest do
                "nft delete element inet druzhok bot_webhook { 1234 . 20009 }\n"
   end
 
+  test "live nft adds and removes both ports including slot zero", %{dir: dir} do
+    env = ~s(TELEGRAM_WEBHOOK_PORT="20000"\nAPI_SERVER_PORT="21000"\n)
+    %{calls: calls} = run(dir, env, "nft_webhook_add; nft_webhook_del")
+
+    expected =
+      for op <- ["add", "delete"], port <- [20000, 21000] do
+        "nft #{op} element inet druzhok bot_webhook { 1234 . #{port} }"
+      end
+
+    assert String.split(calls, "\n", trim: true) == expected
+  end
+
   test "no port, no nft element", %{dir: dir} do
     assert %{calls: ""} = run(dir, ~s(OTHER="x"\n), "nft_webhook_add")
   end
@@ -90,7 +102,7 @@ defmodule Druzhok.Ops.DruzhokCtlTest do
     for {name, body} <- envs, do: File.write!(Path.join(envdir, "#{name}.env"), body)
     members = Path.join(dir, "nftables.d/druzhok.zz-members.nft")
     fun =
-      for f <- ~w(nft_persist members_lock nft_persist_locked), into: "" do
+      for f <- ~w(listener_ports nft_persist members_lock nft_persist_locked), into: "" do
         [body] = Regex.run(~r/^#{f}\(\) \{.*?^\}\n/ms, File.read!(@ctl))
         body
       end
@@ -128,6 +140,14 @@ defmodule Druzhok.Ops.DruzhokCtlTest do
 
     # The temporary dot file is gone: the include glob never sees a half-written one.
     assert Enum.reject(files, &(&1 == ".druzhok-members.lock")) == ["druzhok.zz-members.nft"]
+  end
+
+  test "saved pairs retain distinct large uids sharing the same netns port numbers", %{dir: dir} do
+    passwd = "bot-a:x:300000:300000::/x:/y\nbot-b:x:499999:499999::/x:/y\n"
+    env = ~s(TELEGRAM_WEBHOOK_PORT="20009"\nAPI_SERVER_PORT="21009"\n)
+    {text, _} = persist(dir, passwd, [{"a", env}, {"b", env}])
+
+    assert text =~ "bot_webhook { 300000 . 20009,300000 . 21009,499999 . 20009,499999 . 21009 }"
   end
 
   test "no bots: no add element lines, which nft would refuse empty", %{dir: dir} do
@@ -671,7 +691,7 @@ defmodule Druzhok.Ops.DruzhokCtlTest do
   describe "nft-reload" do
     test "loads the table and every bot's members as one file in one nft -f", %{dir: dir} do
       assert {out, 0, log} = net_ctl(dir, ~w(nft-reload))
-      assert out =~ "3 bot uid(s), 1 webhook pair(s)"
+      assert out =~ "3 bot uid(s), 1 listener pair(s)"
       assert [_] = Enum.filter(log, &String.starts_with?(&1, "nft -f "))
       refute Enum.any?(log, &(&1 =~ ~r/^nft (add|delete) /))
 

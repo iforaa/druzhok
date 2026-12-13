@@ -23,10 +23,13 @@ else
   [ "$st" = active ] || { echo "unit not active"; exit 1; }
 fi
 
+if [ -n "$token" ]; then
 echo "== telegram getMe"
 me=$(curl -s -m 20 "https://api.telegram.org/bot$token/getMe")
 echo "$me" | grep -q '"ok":true' || { echo "getMe failed"; exit 1; }
 echo "$me" | grep -o '"username":"[^"]*"'
+
+fi
 
 uid=$(id -u "bot-$name")
 envf=/etc/druzhok/$name.env
@@ -71,6 +74,28 @@ else
   echo "no webhook port (id out of range): webhook mode unavailable"
 fi
 
+app_port=$(sed -n 's/^API_SERVER_PORT="\([0-9]*\)"$/\1/p' "$envf")
+app_id=$(sqlite3 "$db" "select id from instances where name='$name' and
+  (app_account_id is not null or exists(select 1 from app_cleanup where instance_id=instances.id))")
+if [ "$asleep" != 1 ] && [ -n "$app_id" ]; then
+  echo "== app port isolation"
+  app_host=$(sed -n 's/^API_SERVER_HOST="\(.*\)"$/\1/p' "$envf")
+  [ "$app_id" -ge 1 ] && [ "$app_id" -le 65534 ] && [ "$app_port" = "$((21000 + app_id % 1000))" ] || {
+    echo "missing or wrong app port for bot id $app_id"; exit 1
+  }
+  if [ "$app_id" -gt 999 ]; then
+    [ "$started_iso" = 1 ] && [ "$netaddr" = "10.78.$((app_id / 256)).$((app_id % 256))" ] || {
+      echo "shared app port requires the bot's own netns"; exit 1
+    }
+  fi
+  [ "$app_host" = "${netaddr:-127.0.0.1}" ] || { echo "wrong API_SERVER_HOST"; exit 1; }
+  nft list set inet druzhok bot_webhook | grep -Fw "$uid . $app_port" >/dev/null || exit 1
+  curl -fsS -m 5 "http://$app_host:$app_port/health" >/dev/null
+elif [ "$asleep" != 1 ] && [ -n "$app_port" ]; then
+  echo "unexpected app listener after cleanup"; exit 1
+fi
+
+if [ -n "$token" ]; then
 echo "== telegram delivery"
 mode=$(sqlite3 "$db" "select telegram_mode from instances where name='$name'")
 info=$(curl -s -m 20 "https://api.telegram.org/bot$token/getWebhookInfo")
@@ -117,6 +142,8 @@ if [ "$mode" = webhook ]; then
   fi
 else
   [ -z "$hook_url" ] || { echo "polling bot still has a webhook registered"; exit 1; }
+fi
+
 fi
 
 # The hermes install the unit runs (its ExecStart, so a canary drop-in on a new
@@ -262,9 +289,12 @@ else
   lan_ip=$(ip -4 route get 1.1.1.1 | sed -n 's/.* src \([0-9.]*\).*/\1/p')
   lan_gw=$(ip -4 route show default | sed -n 's/^default via \([0-9.]*\).*/\1/p' | head -n 1)
   closed="10.77.0.1:22 ${lan_ip:-192.168.0.190}:22 ${lan_gw:-192.168.0.1}:53 169.254.169.254:80 1.1.1.1:443"
-  # Another isolated bot's webhook listener, if there is one.
-  other=$(sqlite3 "$db" "select id from instances where started_net_isolated = 1 and name != '$name' and id between 1 and 65534 limit 1")
-  if [ -n "$other" ]; then closed="$closed 10.78.$((other / 256)).$((other % 256)):$(( other <= 999 ? 20000 + other : 20000 + other % 1000 ))"; fi
+  # Both listener slots on another isolated bot, preferring an app bot.
+  other=$(sqlite3 "$db" "select id from instances where started_net_isolated = 1 and name != '$name' and id between 1 and 65534 order by app_account_id is not null desc limit 1")
+  if [ -n "$other" ]; then
+    other_addr="10.78.$((other / 256)).$((other % 256))"
+    closed="$closed $other_addr:$((20000 + other % 1000)) $other_addr:$((21000 + other % 1000))"
+  fi
   netprobe='
 import json, socket, sys
 out = {}

@@ -56,10 +56,12 @@ defmodule Druzhok.NewBotIsolationTest do
     # Nothing has run yet: what is running stays unset until a start.
     assert {row.started_net_isolated, row.started_root_image, row.started_runtime} == {false, nil, nil}
 
-    # The first start's env file (needs the id, so after the insert).
+    # The webhook out-of-range fixture advances SQLite's sequence past 1,000,000.
+    # Exercise the first shared slot with a valid netns ID for the env projection.
     HostStub.set_net_isolation(true)
-    env = Hermes.env_vars(row)
-    assert env["BOT_NET_ADDR"] == Druzhok.BotNet.addr(row)
+    env = Hermes.env_vars(%{row | id: 1000})
+    assert env["BOT_NET_ADDR"] == "10.78.3.232"
+    assert env["TELEGRAM_WEBHOOK_PORT"] == "20000"
     assert env["BOT_ROOT"] == "20261201"
     assert env["BOT_RUNTIME"] == "gvisor"
   end

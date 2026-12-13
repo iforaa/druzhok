@@ -36,6 +36,7 @@ defmodule Druzhok.LifecycleTest do
             name: name,
             workspace: Path.join([root, name, "workspace"]),
             telegram_mode: "webhook",
+            telegram_token: "T#{id}",
             telegram_webhook_secret: "s",
             sleep_enabled: true,
             started_mode: "webhook",

@@ -581,8 +581,10 @@ defmodule Druzhok.Lifecycle.Bot do
   defp describe_error(reason), do: inspect(reason)
 
   defp sleep_action(state, inst) do
-    hold(inst.id, :sleeping)
-    Relay.quiesce(inst.id)
+    if inst.telegram_token do
+      hold(inst.id, :sleeping)
+      Relay.quiesce(inst.id)
+    end
     inst = Repo.get(Instance, inst.id)
     state = refresh(state, inst)
 
@@ -825,12 +827,14 @@ defmodule Druzhok.Lifecycle.Bot do
   defp rss(%{mem_bytes: b}), do: " (rss #{div(b, 1024 * 1024)} MB)"
   defp rss(_), do: ""
 
-  # Every stop: hold the relay, let a delivery in flight finish, then stop.
+  # Telegram stops hold the relay and drain first. App-only bots have no relay.
   # A pause the relay set (wrong_owner, rejected_config) already holds it and
   # is kept, so the start that follows decides about it, not this stop.
   defp stop_unit(inst, reason) do
-    hold(inst.id, reason)
-    Relay.quiesce(inst.id)
+    if inst.telegram_token do
+      hold(inst.id, reason)
+      Relay.quiesce(inst.id)
+    end
     Host.stop(inst.name)
   end
 

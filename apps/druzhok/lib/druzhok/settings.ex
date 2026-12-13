@@ -30,7 +30,7 @@ defmodule Druzhok.Settings do
            ruoc_url ruoc_admin_host ruoc_admin_token ruoc_catalog_key fetch_secret bot_creation
            sleep_idle_minutes start_min_free_mb docs_min_free_mb ruoc_site_url
            group_rate_user_per_min group_rate_chat_per_hour
-           bot_slots start_concurrency slice_minutes max_bots min_free_disk_mb cleohub_notice
+           app_bot_cap bot_slots start_concurrency slice_minutes max_bots min_free_disk_mb cleohub_notice
            bot_disk_mb bot_disk_files bot_disk_reserve_mb tts_default_model tts_default_voice music_default_model)
   @secret ~w(openai_api_key manager_bot_token ruoc_admin_token ruoc_catalog_key
              fetch_secret)

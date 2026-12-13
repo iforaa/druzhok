@@ -347,6 +347,8 @@ defmodule Druzhok.LifecycleQueueTest do
     end
 
     test "a failed start frees its slot, waits out its backoff, then comes back", %{root: root} do
+      # Hold the retry until the other start is observed, even on a busy machine.
+      env(backoff_ms: [60_000])
       a = asleep(root)
       b = asleep(root)
       msg(a, 1, ago: 60)
@@ -362,6 +364,7 @@ defmodule Druzhok.LifecycleQueueTest do
       refute Enum.any?(Scheduler.line(), fn {name, _} -> name == a.name end)
 
       HostStub.on_start(a.name, :ok)
+      env(backoff_ms: [300, 600])
       assert eventually(fn -> Enum.any?(Scheduler.line(), fn {name, _} -> name == a.name end) end)
       assert :ok = BotManager.stop(b.name, wait: true)
       assert eventually(fn -> HostStub.status(a.name) == :active end)
@@ -527,6 +530,44 @@ defmodule Druzhok.LifecycleQueueTest do
   end
 
   describe "parallel starts (start_concurrency)" do
+    test "an app wake takes a second permit beside a Telegram start", %{root: root} do
+      env(bot_slots: 2, start_concurrency: 2)
+      HostStub.hold_starts(self())
+      telegram = asleep(root)
+
+      app =
+        asleep(root, %{
+          telegram_token: nil,
+          telegram_mode: "polling",
+          started_mode: "polling",
+          app_account_id: "app-account",
+          api_server_key: Druzhok.AppPort.key()
+        })
+
+      msg(telegram, 1)
+      poke(telegram)
+      assert_receive {:starting, telegram_name, first}, 2_000
+      assert telegram_name == telegram.name
+
+      previous = Application.get_env(:druzhok, :app_wake_ms)
+      Application.put_env(:druzhok, :app_wake_ms, 0)
+      on_exit(fn ->
+        if previous,
+          do: Application.put_env(:druzhok, :app_wake_ms, previous),
+          else: Application.delete_env(:druzhok, :app_wake_ms)
+      end)
+
+      assert {:error, :waking} = Druzhok.App.Hermes.ensure_awake(app)
+      assert_receive {:starting, app_name, second}, 2_000
+      assert app_name == app.name
+      assert {:error, :waking} = Druzhok.App.Hermes.ensure_awake(app)
+      assert reload(app).start_seq == app.start_seq + 1
+      send(first, :go)
+      send(second, :go)
+      assert eventually(fn -> reload(app).applied_seq == app.start_seq + 1 end)
+      assert Scheduler.can_sleep?(reload(app))
+    end
+
     test "N=2: two of three bots start at once, the third after one ends", %{root: root} do
       env(bot_slots: 3, start_concurrency: 2)
       HostStub.hold_starts(self())
@@ -833,7 +874,7 @@ defmodule Druzhok.LifecycleQueueTest do
 
       assert eventually(fn -> reload(a).sleeping end)
       assert is_nil(Repo.get_by!(Inbox, instance_id: a.id, update_id: 9).acked_at)
-      refute Webhook.paused(reload(a))
+      assert eventually(fn -> is_nil(Webhook.paused(reload(a))) end)
       assert eventually(fn -> started?(b) end)
 
       # b answers its message (no relay here), then its slice ends: a comes

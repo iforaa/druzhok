@@ -231,6 +231,7 @@ defmodule Druzhok.Status do
     secrets =
       [
         inst.telegram_token,
+        inst.api_server_key,
         inst.telegram_webhook_secret,
         inst.tenant_key,
         inst.ruoc_api_key,

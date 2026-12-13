@@ -28,9 +28,10 @@ delete table inet druzhok
 table inet druzhok {
   set bot_uids { type uid; }
 
-  # Webhook relay: { bot uid . its webhook port (20000 + id) }, added by
+  # Listeners: { bot uid . webhook (20000 + slot) or app (21000 + slot) port }, added by
   # druzhok-ctl from the bot's env file. Only the owner may answer druzhok from
   # that port (docs/superpowers/specs/2026-10-20-telegram-webhook-relay-design.md).
+  # Slot = id % 1000. IDs 1000–65534 only reuse a slot in their own netns.
   # Bots in the host netns only: an isolated bot listens on its own address,
   # which no other process on the host can bind.
   set bot_webhook { type uid . inet_service; }
@@ -75,7 +76,7 @@ table inet druzhok {
     # Druzhok proxy, on loopback and on the bots' gateway
     ip daddr 127.0.0.1 tcp dport 4000 accept
     ip daddr 10.77.0.1 tcp dport 4000 accept
-    # Webhook relay: replies from a bot's own PTB listener to druzhok. Reply
+    # Replies from the bot’s own webhook and app listeners to druzhok. Reply
     # direction only, so a bot cannot pick its source port to get out.
     ip daddr 127.0.0.1 meta skuid . tcp sport @bot_webhook ct direction reply accept
     # DNS: bot-dns on the gateway only (@resolvers4), never resolved's stubs

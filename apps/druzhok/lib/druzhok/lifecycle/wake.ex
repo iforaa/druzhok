@@ -27,7 +27,7 @@ defmodule Druzhok.Lifecycle.Wake do
       inst.start_seq > inst.applied_seq -> :requested
       cron_due?(inst, queue, opts) -> :cron
       not inst.sleep_enabled -> :sleep_disabled
-      inst.telegram_mode != "webhook" or inst.telegram_mode != inst.started_mode -> :mode
+      not is_nil(Map.get(inst, :telegram_token)) and (inst.telegram_mode != "webhook" or inst.telegram_mode != inst.started_mode) -> :mode
       queue and (inst.start_failures || 0) > 0 -> :retry
       true -> nil
     end

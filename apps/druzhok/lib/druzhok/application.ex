@@ -12,6 +12,10 @@ defmodule Druzhok.Application do
         {Registry, keys: :unique, name: Druzhok.Registry},
         # Proxy calls open per bot, for queue mode's drain (written by druzhok_web).
         Druzhok.Inflight,
+        Druzhok.App.Identity,
+        {Task.Supervisor, name: Druzhok.App.Tasks},
+        {Registry, keys: :duplicate, name: Druzhok.App.Streams},
+        {Finch, name: Druzhok.ApnsFinch, pools: %{default: [protocols: [:http2]]}},
         {DynamicSupervisor, name: Druzhok.Host.ProcessSup, strategy: :one_for_one}
       ] ++
         Druzhok.TenantFiles.Server.child_specs() ++
@@ -54,10 +58,14 @@ defmodule Druzhok.Application do
   defp manager_bot do
     if Application.get_env(:druzhok, :manager_bot, true) do
       # Songs (Druzhok.Music): one poller, or a one-off BEAM would deliver twice.
-      [Druzhok.ManagerBot, check_scripts(), sweep_docs_jobs(), sweep_audio_jobs()] ++ music_poller() ++ backfill()
+      [Druzhok.ManagerBot, check_scripts(), sweep_docs_jobs(), sweep_audio_jobs()] ++ music_poller() ++ backfill() ++ app_watcher()
     else
       []
     end
+  end
+
+  defp app_watcher do
+    if Application.get_env(:druzhok, :app_watcher, true), do: [Druzhok.App.Watcher], else: []
   end
 
   defp music_poller do

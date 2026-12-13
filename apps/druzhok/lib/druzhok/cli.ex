@@ -193,7 +193,9 @@ defmodule Druzhok.CLI do
     do: BotSettings.clear_history(bot) |> explain() |> done("cleared")
 
   defp run(["ruoc-check" | flags]) when flags in [[], ["--suspend-orphans"]] do
-    with {:ok, accounts} <- Ruoc.list_accounts() |> explain() do
+    with {:ok, main} <- Ruoc.list_accounts() |> explain(),
+         {:ok, app} <- (if Ruoc.partner_token("app"), do: Ruoc.list_accounts(partner: "app"), else: {:ok, []}) |> explain() do
+      accounts = main ++ Enum.map(app, &Map.put(&1, :partner, "app"))
       findings = ruoc_findings(accounts, Repo.all(Instance))
       Enum.each(findings, &IO.puts(describe_finding(&1)))
 
@@ -355,7 +357,8 @@ defmodule Druzhok.CLI do
     per_bot =
       Enum.flat_map(instances, fn inst ->
         account = by_id[inst.ruoc_account_id]
-        ref = BotManager.external_ref(inst.name, inst.owner_telegram_id)
+        app = if Map.get(inst, :ruoc_partner) == "app", do: inst.app_account_id
+        ref = BotManager.external_ref(inst.name, inst.owner_telegram_id, app)
 
         account_finding =
           cond do
@@ -408,7 +411,7 @@ defmodule Druzhok.CLI do
           IO.puts("left orphan #{a.account_id}: a bot holds it now")
 
         true ->
-          case Ruoc.suspend(a.account_id) do
+          case Ruoc.suspend(a.account_id, Map.get(a, :partner, "main")) do
             :ok -> IO.puts("suspended orphan #{a.account_id}")
             {:error, reason} -> IO.puts("could not suspend orphan #{a.account_id}: #{reason}")
           end

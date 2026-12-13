@@ -445,7 +445,7 @@ defmodule Druzhok.Lifecycle.Scheduler do
 
   @doc "Whether a switch may stop the bot: bots that cannot sleep keep their slot."
   def can_sleep?(inst),
-    do: inst.sleep_enabled and inst.telegram_mode == "webhook" and inst.started_mode == "webhook"
+    do: inst.sleep_enabled and (is_nil(inst.telegram_token) or (inst.telegram_mode == "webhook" and inst.started_mode == "webhook"))
 
   # Since its last wake: a restart in place keeps the slot and the clock.
   defp held_s(inst, now), do: DateTime.to_unix(now) - unix(inst.woke_at)

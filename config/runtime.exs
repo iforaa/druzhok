@@ -103,6 +103,7 @@ end
 config :druzhok,
   ruoc_url: env_or_nil.("RUOC_URL"),
   # The partner token comes from the env only; it never has a settings row.
+  ruoc_app_partner_token: env_or_nil.("RUOC_APP_PARTNER_TOKEN"),
   ruoc_partner_token: env_or_nil.("RUOC_PARTNER_TOKEN"),
   ruoc_catalog_key: env_or_nil.("RUOC_CATALOG_KEY"),
   fetch_secret: env_or_nil.("FETCH_SECRET"),

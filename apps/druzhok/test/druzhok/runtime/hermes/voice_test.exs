@@ -61,6 +61,19 @@ defmodule Druzhok.Runtime.Hermes.VoiceTest do
     %{home: home}
   end
 
+  test "app identities and cron keep the app rules without changing an edited SOUL", %{home: home} do
+    b = %{ruoc_partner: "app", display_name: "Клео", app_voice_replies: true}
+    Voice.sync_soul(b, home)
+    assert soul(home) =~ "КлеоХаб"
+    refute soul(home) =~ ~r/Telegram|Кабинет|оплата/
+    assert Voice.product_rules(b) == Voice.app_rules(b)
+    assert Voice.app_rules(b) =~ "ответь голосом"
+    assert Voice.app_rules(%{b | app_voice_replies: false}) =~ "Отвечай текстом"
+    put_soul(home, "мои правила")
+    Voice.sync_soul(b, home)
+    assert soul(home) == "мои правила"
+  end
+
   defp soul(home), do: File.read!(Path.join(home, "SOUL.md"))
   defp put_soul(home, text), do: File.write!(Path.join(home, "SOUL.md"), text)
   defp agents(home), do: Path.join([home, "workspace", "AGENTS.md"])

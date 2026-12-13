@@ -158,6 +158,7 @@ defmodule Druzhok.Telegram.Webhook do
   # Matches python-telegram-bot 22.8 Update.ALL_TYPES, used by Hermes.
   @allowed_updates ~w(message edited_message channel_post edited_channel_post inline_query chosen_inline_result callback_query shipping_query pre_checkout_query poll poll_answer my_chat_member chat_member chat_join_request chat_boost removed_chat_boost message_reaction message_reaction_count business_connection business_message edited_business_message deleted_business_messages purchased_paid_media managed_bot guest_message)
   @doc "Best-effort registration of a newly created webhook bot before its first start."
+  def register_created(%{telegram_token: nil}), do: :ok
   def register_created(inst) do
     try do
       case Druzhok.Telegram.API.set_webhook(inst.telegram_token, %{

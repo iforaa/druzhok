@@ -15,6 +15,7 @@ defmodule Druzhok.Ruoc do
                              :8787); app env from `RUOC_URL`, else the settings row
     * `ruoc_partner_token` — bearer for `/partner/*`; app env from
                              `RUOC_PARTNER_TOKEN` only, never the settings table
+    * `ruoc_app_partner_token` — `RUOC_APP_PARTNER_TOKEN` for app bot accounts and app identities
     * `ruoc_catalog_key`   — a never-funded bot-style key for `GET /v1/models`;
                              app env from `RUOC_CATALOG_KEY`, else the settings row
 
@@ -37,9 +38,13 @@ defmodule Druzhok.Ruoc do
   def url, do: setting("ruoc_url") || @default_url
   def catalog_key, do: setting("ruoc_catalog_key")
 
-  @doc "The partner token, from `RUOC_PARTNER_TOKEN` (via app env) only."
-  def partner_token do
-    case Application.get_env(:druzhok, :ruoc_partner_token) do
+  @doc "Choose the bot’s partner, never falling back to another token."
+  def partner_token(partner \\ "main") do
+    key = case partner do
+      "main" -> :ruoc_partner_token
+      "app" -> :ruoc_app_partner_token
+    end
+    case Application.get_env(:druzhok, key) do
       v when is_binary(v) and v != "" -> v
       _ -> nil
     end
@@ -66,7 +71,7 @@ defmodule Druzhok.Ruoc do
   the key is returned once by the gateway and stored on the instance by the
   caller.
 
-  `ref` is the partner reference (`BotManager.external_ref/2`): at most one
+  `ref` is the partner reference (`BotManager.external_ref/3`, `name:app:account_id` for app bots): at most one
   active account holds it, so a repeat is answered 409 `account_exists` and
   the key is reissued (`POST /partner/accounts/{id}/key`) instead, and a lost
   reply is retried once with the same ref. `invite` is a code the gateway
@@ -79,14 +84,14 @@ defmodule Druzhok.Ruoc do
       %{"label" => label, "external_ref" => ref}
       |> put_present("invite", opts[:invite])
 
-    case partner_post_retry("/partner/accounts", body) do
+    case partner_post_retry("/partner/accounts", body, opts[:partner] || "main") do
       {:ok, 201, %{"account_id" => id, "api_key" => key}} ->
         {:ok, %{account_id: id, api_key: key}}
 
       {:ok, 409, %{} = resp} ->
         case error_type(resp) do
           "account_exists" ->
-            reissue_key(resp)
+            reissue_key(resp, opts[:partner] || "main")
 
           "invite_" <> reason when reason in ["invalid", "spent", "expired"] ->
             {:error, {:invite, invite_reason(reason)}}
@@ -110,10 +115,10 @@ defmodule Druzhok.Ruoc do
 
   # The account was made by an earlier attempt whose reply was lost: a new key
   # for it, which revokes the one nobody received.
-  defp reissue_key(resp) do
+  defp reissue_key(resp, partner) do
     case resp["account_id"] || get_in(resp, ["error", "account_id"]) do
       id when is_binary(id) and id != "" ->
-        case partner_post("/partner/accounts/#{URI.encode(id)}/key", %{}) do
+        case partner_post("/partner/accounts/#{URI.encode(id)}/key", %{}, partner) do
           {:ok, 200, %{"api_key" => key}} -> {:ok, %{account_id: id, api_key: key}}
           other -> {:error, describe(other)}
         end
@@ -146,11 +151,11 @@ defmodule Druzhok.Ruoc do
   authority at creation; this is only so a person is refused before naming
   their bot rather than after the Telegram step.
   """
-  def check_invite(code) do
+  def check_invite(code, partner \\ "main") do
     # A person is waiting on this one in the superbot's poll loop, so it gets a
     # short leash rather than the client's two-minute default.
     case partner_get("/partner/invites/check?code=" <> URI.encode_www_form(code),
-           receive_timeout: 10_000
+           partner: partner, receive_timeout: 10_000
          ) do
       {:ok, 200, %{"status" => status}}
       when status in ["available", "spent", "expired", "invalid"] ->
@@ -167,8 +172,8 @@ defmodule Druzhok.Ruoc do
   defp invite_status("invalid"), do: :invalid
 
   @doc "Suspend the account so its key stops working; history stays. Already suspended is `:ok`."
-  def suspend(account_id) do
-    case partner_post("/partner/accounts/#{URI.encode(account_id)}/suspend", %{}) do
+  def suspend(account_id, partner \\ "main") do
+    case partner_post("/partner/accounts/#{URI.encode(account_id)}/suspend", %{}, partner) do
       {:ok, 200, _} -> :ok
       other -> {:error, describe(other)}
     end
@@ -179,8 +184,8 @@ defmodule Druzhok.Ruoc do
   (`DELETE /partner/accounts/{id}/sites`). Works on a suspended account, which
   its own key cannot do, and removing nothing is `:ok`.
   """
-  def delete_account_sites(account_id) do
-    with {:ok, token} <- require_token(),
+  def delete_account_sites(account_id, partner \\ "main") do
+    with {:ok, token} <- require_token(partner),
          {:ok, 200, _} <-
            Client.delete("/partner/accounts/#{URI.encode(account_id)}/sites", token,
              receive_timeout: partner_timeout()
@@ -216,11 +221,11 @@ defmodule Druzhok.Ruoc do
   (`PUT /partner/accounts/{id}/telegram`): `{:ok, mini_app_url}`, the address
   the owner's menu button opens. Idempotent; ruoc logs only a change.
   """
-  def bind_telegram(account_id, bot_id, owner_telegram_id)
+  def bind_telegram(account_id, bot_id, owner_telegram_id, partner \\ "main")
       when is_binary(account_id) and is_integer(bot_id) and is_integer(owner_telegram_id) do
     body = %{bot_id: bot_id, owner_telegram_id: owner_telegram_id}
 
-    case partner_put("/partner/accounts/#{URI.encode(account_id)}/telegram", body) do
+    case partner_put("/partner/accounts/#{URI.encode(account_id)}/telegram", body, partner) do
       {:ok, 200, %{"mini_app_url" => url}} when is_binary(url) and url != "" -> {:ok, url}
       other -> {:error, describe(other)}
     end
@@ -239,7 +244,7 @@ defmodule Druzhok.Ruoc do
 
     path = if query == "", do: "/partner/accounts", else: "/partner/accounts?" <> query
 
-    case partner_get(path, receive_timeout: @partner_timeout_ms) do
+    case partner_get(path, partner: opts[:partner], receive_timeout: @partner_timeout_ms) do
       {:ok, 200, list} when is_list(list) ->
         {:ok, Enum.map(list, &to_account/1)}
 
@@ -782,31 +787,43 @@ defmodule Druzhok.Ruoc do
   defp positive_int(n) when is_integer(n) and n > 0, do: n
   defp positive_int(_), do: nil
 
+  def app_identity(key) do
+    case partner_post("/partner/app-identity", %{key: key}, "app") do
+      {:ok, 200, %{"account_id" => id, "email_verified" => true, "guest" => false}} when is_binary(id) ->
+        {:ok, id}
+      {:ok, 200, _} -> {:error, :email_unconfirmed}
+      {:ok, 401, _} -> {:error, :invalid_key}
+      _ -> {:error, :unavailable}
+    end
+  end
+
   # A create is safe to send twice (the ref), so a transport error or a
   # timeout gets one more try before it is given up.
-  defp partner_post_retry(path, body) do
-    case partner_post(path, body) do
-      {:error, {:transport, _}} -> partner_post(path, body)
+  defp partner_post_retry(path, body, partner) do
+    case partner_post(path, body, partner) do
+      {:error, {:transport, _}} -> partner_post(path, body, partner)
       other -> other
     end
   end
 
-  defp partner_post(path, body) do
-    with {:ok, token} <- require_token() do
+  defp partner_post(path, body, partner) do
+    with {:ok, token} <- require_token(partner) do
       Client.post(path, token, Jason.encode!(body), receive_timeout: partner_timeout())
       |> partner_reply()
     end
   end
 
-  defp partner_put(path, body) do
-    with {:ok, token} <- require_token() do
+  defp partner_put(path, body, partner) do
+    with {:ok, token} <- require_token(partner) do
       Client.put(path, token, Jason.encode!(body), receive_timeout: partner_timeout())
       |> partner_reply()
     end
   end
 
   defp partner_get(path, opts) do
-    with {:ok, token} <- require_token() do
+    {partner, opts} = Keyword.pop(opts, :partner)
+    partner = partner || "main"
+    with {:ok, token} <- require_token(partner) do
       Client.get(path, token, Keyword.put_new(opts, :receive_timeout, partner_timeout()))
       |> partner_reply()
     end
@@ -815,8 +832,9 @@ defmodule Druzhok.Ruoc do
   defp partner_reply({:ok, status, _headers, resp}), do: {:ok, status, decode(resp)}
   defp partner_reply({:error, reason}), do: {:error, {:transport, reason}}
 
-  defp require_token do
-    case partner_token() do
+  defp require_token(partner) do
+    case partner_token(partner) do
+      nil when partner == "app" -> {:error, "RUOC_APP_PARTNER_TOKEN is not set"}
       nil -> {:error, "RUOC_PARTNER_TOKEN is not set"}
       token -> {:ok, token}
     end

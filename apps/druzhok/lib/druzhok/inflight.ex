@@ -1,14 +1,10 @@
 defmodule Druzhok.Inflight do
   @moduledoc """
-  Proxy calls a bot has open right now (bot queue spec, "In-flight counter").
-  `LlmProxyController` and `SitesController` wrap every action in
-  `enter/1` … `leave/1`; the controller process runs a streamed reply to its
-  last chunk, so an entry lasts as long as the call. A switch does not stop a
-  bot while one is open. An entry older than `inflight_stale_s` (15 min) is
-  ignored, so a process killed before its `after` cannot pin a bot.
-
-  Written always, read only by queue mode. The table belongs to this process,
-  which does nothing else.
+  Open requests for a bot, including app activity and proxy calls.
+  Callers wrap work in `enter/1` and `leave/1`, including the last chunk of a
+  streamed reply. Queue switching and idle sleep both check this table.
+  An entry older than `inflight_stale_s` (15 min) is ignored so a process
+  killed before its `after` cannot pin a bot. This process owns the table.
   """
 
   use GenServer
