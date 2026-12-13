@@ -187,26 +187,23 @@ nft_del() {
   nft delete element "$NFT_FAMILY" "$NFT_TABLE" "$NFT_SET" "{ $uid }" 2>/dev/null || true
 }
 
-# The bot's Telegram webhook port (20000 + id), written by druzhok into the env
-# file for every bot whatever its mode; empty when the id is out of range.
-webhook_port() {
-  sed -n 's/^TELEGRAM_WEBHOOK_PORT="\([0-9]\{1,5\}\)"$/\1/p' "$envf" 2>/dev/null | head -n 1
+# Both listeners use the same uid . port reply allowance.
+listener_ports() {
+  sed -n -E 's/^(TELEGRAM_WEBHOOK_PORT|API_SERVER_PORT)="([0-9]{1,5})"$/\2/p' "$1" 2>/dev/null || true
 }
 
-# Webhook relay port isolation (docs/superpowers/specs/2026-10-20-telegram-webhook-relay-design.md).
-# Only the bot's own uid may answer druzhok from its own port: { uid . port }.
 nft_webhook_add() {
   local port
-  port=$(webhook_port)
-  [ -n "$port" ] || return 0
-  nft add element "$NFT_FAMILY" "$NFT_TABLE" "$NFT_WEBHOOK_SET" "{ $(uid_of) . $port }" 2>/dev/null || true
+  while read -r port; do
+    nft add element "$NFT_FAMILY" "$NFT_TABLE" "$NFT_WEBHOOK_SET" "{ $(uid_of) . $port }" 2>/dev/null || true
+  done < <(listener_ports "$envf")
 }
 nft_webhook_del() {
   local uid port
   uid=$(uid_of) || return 0
-  port=$(webhook_port)
-  [ -n "$port" ] || return 0
-  nft delete element "$NFT_FAMILY" "$NFT_TABLE" "$NFT_WEBHOOK_SET" "{ $uid . $port }" 2>/dev/null || true
+  while read -r port; do
+    nft delete element "$NFT_FAMILY" "$NFT_TABLE" "$NFT_WEBHOOK_SET" "{ $uid . $port }" 2>/dev/null || true
+  done < <(listener_ports "$envf")
 }
 
 # Write every bot's uid and { uid . webhook port } to $NFT_MEMBERS, from the
@@ -248,8 +245,9 @@ nft_persist_locked() {
     n=${uname#bot-}
     # A bot user without an env file (half-made, half-deleted) still has its uid
     # saved; it just has no port. Never let it fail the script for every bot.
-    port=$(sed -n 's/^TELEGRAM_WEBHOOK_PORT="\([0-9]\{1,5\}\)"$/\1/p' "$ENVDIR/$n.env" 2>/dev/null | head -n 1 || true)
-    if [ -n "$port" ]; then pairs+=("$uid . $port"); fi
+    while read -r port; do
+      pairs+=("$uid . $port")
+    done < <(listener_ports "$ENVDIR/$n.env")
   done < <(getent passwd)
   tmp=$(mktemp "$(dirname "$NFT_MEMBERS")/.druzhok-members.XXXXXX")
   {
@@ -1304,7 +1302,11 @@ case "$cmd" in
     # -h: a link in it is chowned itself, never followed.
     chown -h -R "$user:$user" "$root"
     mkdir -p "$ENVDIR"; chmod 0755 "$ENVDIR"
+    old_app_port=$(sed -n 's/^API_SERVER_PORT="\([0-9]*\)"$/\1/p' "$envf" 2>/dev/null || true)
     write_env
+    if [ -n "$old_app_port" ] && ! grep -qx "API_SERVER_PORT=\"$old_app_port\"" "$envf"; then
+      nft delete element "$NFT_FAMILY" "$NFT_TABLE" "$NFT_WEBHOOK_SET" "{ $(uid_of) . $old_app_port }" 2>/dev/null || true
+    fi
     members_lock nft_sync_bot
     remove_bind_lock
     netns_dropin

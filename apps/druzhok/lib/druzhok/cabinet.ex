@@ -328,7 +328,7 @@ defmodule Druzhok.Cabinet do
   defp bind(inst, binding) do
     bot = Instance.telegram_bot_id(inst)
 
-    case Ruoc.bind_telegram(inst.ruoc_account_id, bot, inst.owner_telegram_id) do
+    case Ruoc.bind_telegram(inst.ruoc_account_id, bot, inst.owner_telegram_id, inst.ruoc_partner) do
       {:ok, ruoc_url} ->
         # ruoc's reply proves the binding; the address is druzhok's panel
         # when there is one. Written before the button: a bound bot always

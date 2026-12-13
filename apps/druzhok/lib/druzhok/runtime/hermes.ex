@@ -129,6 +129,7 @@ defmodule Druzhok.Runtime.Hermes do
     }
     |> Map.merge(mnemosyne_env(instance))
     |> Map.merge(webhook_env(instance))
+    |> Map.merge(Druzhok.AppPort.env(instance, proxy_url))
     |> Map.merge(net_env(instance))
     |> Map.merge(Druzhok.BotRoot.env(instance))
     |> Map.merge(Druzhok.BotSandbox.env(instance))

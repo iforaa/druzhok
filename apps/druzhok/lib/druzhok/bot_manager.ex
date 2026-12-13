@@ -50,11 +50,12 @@ defmodule Druzhok.BotManager do
       opts[:ruoc_api_key] ->
         {:ok, opts}
 
-      Druzhok.Ruoc.configured?() ->
+      opts[:app_account_id] || Druzhok.Ruoc.configured?() ->
         label = ruoc_label(name, opts[:owner_telegram_id])
-        ref = external_ref(name, opts[:owner_telegram_id])
+        partner = if opts[:app_account_id], do: "app", else: "main"
+        ref = if partner == "app", do: "#{name}:app:#{opts[:app_account_id]}", else: external_ref(name, opts[:owner_telegram_id])
 
-        case Druzhok.Ruoc.create_account(label, ref, invite: opts[:invite]) do
+        case Druzhok.Ruoc.create_account(label, ref, partner: partner, invite: opts[:invite]) do
           {:ok, %{account_id: id, api_key: key}} ->
             {:ok,
              opts
@@ -81,7 +82,7 @@ defmodule Druzhok.BotManager do
   end
 
   defp do_create(name, opts) do
-    if blank?(opts[:telegram_token]) do
+    if blank?(opts[:telegram_token]) and is_nil(opts[:app_account_id]) do
       {:error, "telegram token required"}
     else
       # Only the path: the dir is made at the first start (`prepare_start/1`).
@@ -109,7 +110,9 @@ defmodule Druzhok.BotManager do
   # Moscow time with pictures and websites on (ruoc's default image model); the
   # schema defaults stay, so rows made before keep theirs.
   defp insert(name, opts, workspace) do
-    %Instance{}
+    app = opts[:app_account_id]
+    %Instance{app_account_id: app, ruoc_partner: if(app, do: "app", else: "main"),
+      api_server_key: app && Druzhok.AppPort.key()}
     |> Instance.changeset(%{
       name: name,
       telegram_token: opts[:telegram_token],
@@ -377,6 +380,7 @@ defmodule Druzhok.BotManager do
 
   # Every bot on prod is relayed (it can sleep only then). A failure leaves the
   # new bot polling, which still works, so it is not a creation error.
+  defp use_webhook(%{telegram_token: nil}), do: :ok
   defp use_webhook(instance) do
     if Druzhok.Telegram.Webhook.public_host?() do
       case Druzhok.Telegram.Webhook.set_mode(instance.name, "webhook") do
@@ -389,8 +393,8 @@ defmodule Druzhok.BotManager do
   # Before the suspend: the panel promises that deleting a bot removes its site,
   # and a suspended account's pages only stop being served, they stay on disk and
   # keep the slug.
-  defp delete_sites(%Instance{ruoc_account_id: id}) when is_binary(id) and id != "" do
-    case Druzhok.Ruoc.delete_account_sites(id) do
+  defp delete_sites(%Instance{ruoc_account_id: id, ruoc_partner: partner}) when is_binary(id) and id != "" do
+    case Druzhok.Ruoc.delete_account_sites(id, partner) do
       :ok -> :ok
       {:error, reason} -> {:error, {:ruoc_sites, reason}}
     end
@@ -400,8 +404,8 @@ defmodule Druzhok.BotManager do
 
   # The ruoc account is suspended, never deleted, so its usage keeps its
   # explanation.
-  defp suspend_ruoc(%Instance{ruoc_account_id: id}) when is_binary(id) and id != "" do
-    case Druzhok.Ruoc.suspend(id) do
+  defp suspend_ruoc(%Instance{ruoc_account_id: id, ruoc_partner: partner}) when is_binary(id) and id != "" do
+    case Druzhok.Ruoc.suspend(id, partner) do
       :ok -> :ok
       {:error, reason} -> {:error, {:ruoc_suspend, reason}}
     end

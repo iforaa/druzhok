@@ -51,3 +51,6 @@ config :druzhok, :onboarding_intro_path, "/nonexistent/druzhok-test-intro.jpg"
 # POST /v2/docs/convert names its bot by header under Host.Process (never in
 # prod: Plugs.DocsAuth ignores it on the systemd host). Tests pick the runner.
 config :druzhok_web, :docs_dev_bot_header, true
+
+# A missing test stub must never fall back to Telegram.
+config :druzhok, :telegram_api_base, "http://127.0.0.1:1"

@@ -23,10 +23,13 @@ else
   [ "$st" = active ] || { echo "unit not active"; exit 1; }
 fi
 
+if [ -n "$token" ]; then
 echo "== telegram getMe"
 me=$(curl -s -m 20 "https://api.telegram.org/bot$token/getMe")
 echo "$me" | grep -q '"ok":true' || { echo "getMe failed"; exit 1; }
 echo "$me" | grep -o '"username":"[^"]*"'
+
+fi
 
 uid=$(id -u "bot-$name")
 envf=/etc/druzhok/$name.env
@@ -71,6 +74,14 @@ else
   echo "no webhook port (id out of range): webhook mode unavailable"
 fi
 
+app_port=$(sed -n 's/^API_SERVER_PORT="\([0-9]*\)"$/\1/p' "$envf")
+if [ "$asleep" != 1 ] && [ -n "$app_port" ]; then
+  echo "== app port isolation"
+  nft list set inet druzhok bot_webhook | grep -Fw "$uid . $app_port" >/dev/null || exit 1
+  curl -fsS -m 5 "http://${netaddr:-127.0.0.1}:$app_port/health" >/dev/null
+fi
+
+if [ -n "$token" ]; then
 echo "== telegram delivery"
 mode=$(sqlite3 "$db" "select telegram_mode from instances where name='$name'")
 info=$(curl -s -m 20 "https://api.telegram.org/bot$token/getWebhookInfo")
@@ -117,6 +128,8 @@ if [ "$mode" = webhook ]; then
   fi
 else
   [ -z "$hook_url" ] || { echo "polling bot still has a webhook registered"; exit 1; }
+fi
+
 fi
 
 # The hermes install the unit runs (its ExecStart, so a canary drop-in on a new

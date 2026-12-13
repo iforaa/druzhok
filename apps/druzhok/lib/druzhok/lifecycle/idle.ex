@@ -84,8 +84,8 @@ defmodule Druzhok.Lifecycle.Idle do
   defp wanted(inst) do
     cond do
       not inst.sleep_enabled -> {:busy, :sleep_disabled}
-      inst.telegram_mode != "webhook" -> {:busy, :polling}
-      inst.started_mode != "webhook" -> {:busy, :started_polling}
+      not is_nil(inst.telegram_token) and inst.telegram_mode != "webhook" -> {:busy, :polling}
+      not is_nil(inst.telegram_token) and inst.started_mode != "webhook" -> {:busy, :started_polling}
       inst.start_seq != inst.applied_seq -> {:busy, :start_requested}
       true -> :ok
     end
@@ -140,7 +140,12 @@ defmodule Druzhok.Lifecycle.Idle do
 
   # A streamed model reply writes its usage row only after the last chunk.
   defp nothing_in_flight(inst) do
-    if Druzhok.Inflight.busy?(inst.id), do: {:busy, :in_flight}, else: :ok
+    if Druzhok.Inflight.busy?(inst.id) or app_busy?(inst), do: {:busy, :in_flight}, else: :ok
+  end
+
+  defp app_busy?(%{app_account_id: nil}), do: false
+  defp app_busy?(inst) do
+    Repo.exists?(from r in "app_runs", where: r.instance_id == ^inst.id and r.state == "pending")
   end
 
   defp no_proxy_calls(inst, cutoff) do
@@ -153,7 +158,11 @@ defmodule Druzhok.Lifecycle.Idle do
       )
       |> Repo.one()
 
-    if recent == 0, do: :ok, else: {:busy, :proxy}
+    cond do
+      recent != 0 -> {:busy, :proxy}
+      app_busy?(inst) or (inst.app_account_id != nil and Druzhok.Inflight.busy?(inst.id)) -> {:busy, :in_flight}
+      true -> :ok
+    end
   end
 
   # hermes rewrites gateway_state.json at every turn boundary (active_agents

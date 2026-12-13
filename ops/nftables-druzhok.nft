@@ -28,7 +28,7 @@ delete table inet druzhok
 table inet druzhok {
   set bot_uids { type uid; }
 
-  # Webhook relay: { bot uid . its webhook port (20000 + id) }, added by
+  # Webhook relay: { bot uid . webhook (20000 + id) or app (21000 + id) port }, added by
   # druzhok-ctl from the bot's env file. Only the owner may answer druzhok from
   # that port (docs/superpowers/specs/2026-10-20-telegram-webhook-relay-design.md).
   # Bots in the host netns only: an isolated bot listens on its own address,

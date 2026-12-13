@@ -4,6 +4,10 @@ defmodule Druzhok.Instance do
 
   schema "instances" do
     field(:name, :string)
+    field(:app_account_id, :string)
+    field(:app_main_session, :string)
+    field(:api_server_key, :string, redact: true)
+    field(:ruoc_partner, :string, default: "main")
     field(:telegram_token, :string)
     field(:model, :string)
     field(:workspace, :string)
