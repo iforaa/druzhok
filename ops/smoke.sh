@@ -576,6 +576,10 @@ fi
 echo "== mnemosyne embeddings allowed on loopback and the bots' gateway"
 "$venv_bin/python" "$ops/patch-mnemosyne.py" --verify "$hermes_tree" || exit 1
 
+# Without ops/patch-openai.py every bot loads the whole openai SDK (~20-30 MB more each).
+echo "== openai SDK loads lazily"
+"$venv_bin/python" "$ops/patch-openai.py" --verify "$hermes_tree" || exit 1
+
 echo "== page fetch (/v2/scrape via ruoc)"
 # Every page is parsed in its own sandboxed unit (ops/fetch-extract), from
 # root's copies only. A bad id is refused (from druzhok, through its sudo
