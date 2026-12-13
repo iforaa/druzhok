@@ -81,6 +81,10 @@ defmodule Druzhok.Runtime.HermesTest do
       assert Hermes.env_vars(@instance)["HERMES_CRON_ONESHOT_LATE_S"] == "86400"
     end
 
+    test "every bot keeps NeMo Relay off (no native binding loaded)" do
+      assert Hermes.env_vars(@instance)["HERMES_RELAY_DISABLED"] == "1"
+    end
+
     test "a stopping bot lets a running turn finish, within the unit's stop timeout" do
       drain = String.to_integer(Hermes.env_vars(@instance)["HERMES_RESTART_DRAIN_TIMEOUT"])
       assert drain > 0
