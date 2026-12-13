@@ -101,6 +101,7 @@ defmodule Druzhok.Ops.DruzhokCtlGvisorTest do
       |> String.replace("PYTHON=/usr/bin/python3", "PYTHON=python3")
       |> String.replace(~s(DB_COPY_DESTS="/data/backup-stage/ /data/backups/ /data/.smoke-copy."), ~s(DB_COPY_DESTS="#{dir}/out/"))
       |> String.replace("HOST_LOCK_WAIT=60", "HOST_LOCK_WAIT=#{Keyword.get(opts, :wait, 2)}")
+      |> String.replace("SANDBOX_STOP_WAIT=85", "SANDBOX_STOP_WAIT=#{Keyword.get(opts, :wait, 2)}")
       |> String.replace("/proc/self/cgroup", "#{dir}/cgroup")
       |> String.replace("rm -rf --one-file-system --", "rm -rf --")
       |> String.replace("env -i PATH=/usr/bin:/bin timeout", "env -i PATH=#{dir}/bin:/usr/bin:/bin timeout")
@@ -180,7 +181,8 @@ defmodule Druzhok.Ops.DruzhokCtlGvisorTest do
 
   # runsc: logs its arguments; `state` answers from runsc_state, `ps` from
   # runsc_ps, `exec` keeps the process.json, `run` keeps the bundle and says
-  # whether it holds fd 9 (the lock).
+  # whether it holds fd 9 (the lock); `kill` fails with kill_fails, and with
+  # kill_stops the container is gone after it.
   defp runsc(dir) do
     calls = Path.join(dir, "calls")
 
@@ -194,6 +196,7 @@ defmodule Druzhok.Ops.DruzhokCtlGvisorTest do
         out=$(grep -o '/var/backups/self/copy-[^"]*' "$3" || true)
         [ -z "$out" ] || printf 'SQLite format 3' > #{dir}/sandbox-stage/kot/${out##*/} ;;
       run) cp "$3/config.json" #{dir}/bundle.json; [ -e /dev/fd/9 ] && echo "runsc holds fd 9" >> #{calls} ;;
+      kill) [ ! -f #{dir}/kill_fails ] || exit 1; [ ! -f #{dir}/kill_stops ] || rm -f #{dir}/runsc_state ;;
     esac
     exit 0
     """)
@@ -208,7 +211,9 @@ defmodule Druzhok.Ops.DruzhokCtlGvisorTest do
   ExecStartPre=+/usr/local/sbin/druzhok-ctl sandbox-pre %i
   ExecStart=
   ExecStart=+/usr/local/sbin/druzhok-ctl sandbox-run %i
+  ExecStop=+/usr/local/sbin/druzhok-ctl sandbox-stop %i
   ExecStopPost=+/usr/local/sbin/druzhok-ctl sandbox-post %i
+  TimeoutStopSec=90s
   NotifyAccess=all
   KillMode=mixed
   PrivateMounts=yes
@@ -635,6 +640,34 @@ defmodule Druzhok.Ops.DruzhokCtlGvisorTest do
       assert "ip -n kot addr add 10.78.0.5/32 dev eth0" in log
       refute File.exists?(Path.join(dir, "run/bot-sandbox/kot"))
       assert File.exists?(Path.join(dir, "run/bot-sandbox/kotx"))
+    end
+
+    test "stop: SIGINT to the running container, never the lock, back once it is gone", %{dir: dir} do
+      File.write!(Path.join(dir, "runsc_state"), "running")
+      File.touch!(Path.join(dir, "kill_stops"))
+      assert {"", 0, log} = gctl(dir, ~w(sandbox-stop kot))
+      assert Enum.any?(log, &String.ends_with?(&1, "kill bot-kot INT"))
+      refute Enum.any?(log, &String.contains?(&1, "--all"))
+      refute Enum.any?(log, &String.starts_with?(&1, "flock"))
+    end
+
+    test "stop: waits for MAINPID, not the container", %{dir: dir} do
+      File.write!(Path.join(dir, "runsc_state"), "running")
+      assert {"", 0, _} = gctl(dir, ~w(sandbox-stop kot), env_vars: [{"MAINPID", "999999999"}])
+    end
+
+    test "stop never fails the stop: no container, a refused signal, or a bot that will not exit", %{dir: dir} do
+      assert {"", 0, log} = gctl(dir, ~w(sandbox-stop kot))
+      refute Enum.any?(log, &String.contains?(&1, " kill "))
+
+      File.write!(Path.join(dir, "runsc_state"), "running")
+      File.touch!(Path.join(dir, "kill_fails"))
+      assert {out, 0, _} = gctl(dir, ~w(sandbox-stop kot))
+      assert out =~ "could not signal kot's sandbox"
+
+      File.rm!(Path.join(dir, "kill_fails"))
+      assert {out, 0, _} = gctl(dir, ~w(sandbox-stop kot), wait: 1)
+      assert out =~ "still running after 1 s"
     end
 
     test "post never fails the stop, even without the netns", %{dir: dir} do
