@@ -53,4 +53,5 @@ config :druzhok, :onboarding_intro_path, "/nonexistent/druzhok-test-intro.jpg"
 config :druzhok_web, :docs_dev_bot_header, true
 
 # A missing test stub must never fall back to Telegram.
-config :druzhok, :telegram_api_base, "http://127.0.0.1:1"
+config :druzhok, :telegram_api_default, "http://127.0.0.1:1"
+config :druzhok, :app_watcher, false

@@ -333,6 +333,10 @@ defmodule DruzhokWebWeb.PanelController do
   defp content(conn, :not_text),
     do: PanelAuth.error(conn, 422, "not_text", "the file is not text")
 
+  # Group changes in the cabinet also return its full bot card (billing, access).
+  defp reply(%{assigns: %{account_id: _}} = conn, %{bot: _} = body),
+    do: reply(conn, Map.delete(body, :bot))
+
   defp reply(conn, body) do
     conn
     |> put_resp_header("cache-control", "no-store")

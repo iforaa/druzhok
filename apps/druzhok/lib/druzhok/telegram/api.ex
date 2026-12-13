@@ -176,6 +176,7 @@ defmodule Druzhok.Telegram.API do
   `{:error, {:http, status}}` or `{:error, reason}`. The whole download gets
   `timeout_ms`.
   """
+  def download_file(nil, _, _, _), do: {:error, :no_token}
   def download_file(token, file_path, max_bytes, timeout_ms) do
     url = "#{base_url()}/file/bot#{token}/#{file_path}"
 
@@ -202,8 +203,9 @@ defmodule Druzhok.Telegram.API do
   end
 
   # Overridable so tests can point the client at a local stub.
+  @default_url Application.compile_env(:druzhok, :telegram_api_default, "https://api.telegram.org")
   defp base_url,
-    do: Application.get_env(:druzhok, :telegram_api_base) || "https://api.telegram.org"
+    do: Application.get_env(:druzhok, :telegram_api_base) || @default_url
 
   defp bot_url(token, method), do: "#{base_url()}/bot#{token}/#{method}"
 
@@ -214,7 +216,9 @@ defmodule Druzhok.Telegram.API do
     request(token, method, headers, body)
   end
 
-  defp request(token, method, headers, body, timeout \\ 35_000) do
+  defp request(token, method, headers, body, timeout \\ 35_000)
+  defp request(nil, _, _, _, _), do: {:error, :no_token}
+  defp request(token, method, headers, body, timeout) do
     case Finch.build(:post, bot_url(token, method), headers, body)
          |> Finch.request(Druzhok.Finch, receive_timeout: timeout) do
       {:ok, %{status: 200, body: resp}} ->

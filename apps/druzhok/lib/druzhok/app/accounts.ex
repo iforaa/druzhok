@@ -65,7 +65,9 @@ defmodule Druzhok.App.Accounts do
               Settings.positive_int("app_bot_cap", 20) ->
             {:error, :no_slots}
 
-          (Repo.aggregate(Instance, :max, :id) || 0) >= 999 ->
+          Repo.exists?(
+            from(s in "sqlite_sequence", where: s.name == "instances" and s.seq >= 999)
+          ) ->
             {:error, :no_slots}
 
           true ->
@@ -250,7 +252,15 @@ defmodule Druzhok.App.Accounts do
     for table <- ~w(app_sessions app_push_tokens app_link_codes app_runs app_paused_jobs),
         do: Repo.delete_all(rows(table, b))
 
-    Repo.update!(Ecto.Changeset.change(b, app_account_id: nil, app_main_session: nil))
+    Repo.update!(
+      Ecto.Changeset.change(b,
+        app_account_id: nil,
+        app_main_session: nil,
+        app_consent: true,
+        app_voice_replies: false
+      )
+    )
+
     if sessions == [] and b.active, do: BotManager.restart(b.name)
     %{result: "unlinked"}
   end

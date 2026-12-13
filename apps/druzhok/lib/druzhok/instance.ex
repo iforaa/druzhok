@@ -5,6 +5,8 @@ defmodule Druzhok.Instance do
   schema "instances" do
     field(:name, :string)
     field(:app_account_id, :string)
+    field(:app_consent, :boolean, default: true)
+    field(:app_voice_replies, :boolean, default: false)
     field(:app_main_session, :string)
     field(:api_server_key, :string, redact: true)
     field(:ruoc_partner, :string, default: "main")

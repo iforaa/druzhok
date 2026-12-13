@@ -1502,7 +1502,7 @@ defmodule Druzhok.Runtime.Hermes do
 
     platforms:
       telegram:
-        enabled: true
+        enabled: #{Map.get(instance, :ruoc_partner) != "app"}
         observe_unmentioned_group_messages: false
 
     streaming:

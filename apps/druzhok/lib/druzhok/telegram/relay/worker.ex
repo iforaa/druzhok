@@ -107,7 +107,7 @@ defmodule Druzhok.Telegram.Relay.Worker do
       from(u in Inbox, where: u.instance_id == ^state.id and is_nil(u.acked_at)) |> Repo.all()
 
     waiting =
-      if inst && inst.active && !inst.delete_requested && inst.telegram_mode == "webhook" do
+      if inst && inst.telegram_token && inst.active && !inst.delete_requested && inst.telegram_mode == "webhook" do
         rows
         |> Enum.reduce(%{}, fn row, chats ->
           case Druzhok.Lifecycle.Typing.chat_id(row.payload) do

@@ -9,6 +9,7 @@ defmodule Druzhok.App.Hermes do
     try do
       with {:ok, current} <- ensure_awake(bot), do: fun.(current)
     after
+      Druzhok.App.Identity.touch(bot.id)
       Inflight.leave(ref)
     end
   end

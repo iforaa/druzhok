@@ -64,6 +64,7 @@ defmodule DruzhokWebWeb.Router do
   scope "/hooks", DruzhokWebWeb do
     pipe_through :llm_api
 
+    post "/app-delivery", MobileController, :delivery
     post "/turn-complete", HooksController, :turn_complete
     get "/events", HooksController, :events
     post "/events/ack", HooksController, :ack
@@ -107,6 +108,41 @@ defmodule DruzhokWebWeb.Router do
     get "/me", AppController, :me
     post "/bot", AppController, :create
     post "/link", AppController, :link
+    get "/main", MobileController, :main
+    get "/sessions", MobileController, :sessions
+    post "/sessions", MobileController, :new_session
+    patch "/sessions/:id", MobileController, :rename
+    delete "/sessions/:id", MobileController, :delete
+    get "/sessions/:id/messages", MobileController, :messages
+    post "/sessions/:id/chat", MobileController, :chat
+    get "/runs/:run_id/events", MobileController, :events
+    get "/jobs", MobileController, :jobs
+    post "/jobs/:id/pause", MobileController, :pause
+    post "/jobs/:id/resume", MobileController, :resume
+    delete "/jobs/:id", MobileController, :delete_job
+    post "/consent", MobileController, :consent
+    post "/push-token", MobileController, :register
+    delete "/push-token", MobileController, :remove
+    get "/settings", MobileController, :settings
+    post "/settings", MobileController, :save_settings
+    get "/storage/file", MobileController, :download
+    get "/invites", MobileController, :invites
+    get "/files/:kind", MobileController, :file
+    get "/skills", MobileController, :skills
+    get "/skills/:name", MobileController, :skill
+    get "/skills/:category/:name", MobileController, :skill
+    get "/site", MobileController, :site
+    get "/site/published", MobileController, :published
+    get "/image-models", MobileController, :image_models
+    get "/voice-models", MobileController, :voice_models
+    post "/files/:kind", MobileController, :save_file
+    post "/skills/:name", MobileController, :save_skill
+    post "/skills/:category/:name", MobileController, :save_skill
+    get "/groups", MobileController, :groups
+    post "/groups/:chat_id", MobileController, :group
+    post "/group-privacy", MobileController, :group_privacy
+    get "/storage", MobileController, :storage
+    post "/storage/delete", MobileController, :storage_delete
   end
 
   scope "/app", DruzhokWebWeb do

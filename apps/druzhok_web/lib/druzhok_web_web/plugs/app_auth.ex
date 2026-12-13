@@ -10,11 +10,14 @@ defmodule DruzhokWebWeb.Plugs.AppAuth do
          "Bearer " <> key = bearer,
          true <- Limiter.allow?({:app, Identity.hash(key)}, 120),
          {:ok, account} <- Identity.lookup(key) do
+      bot = Accounts.bot(account)
+      if bot, do: Identity.touch(bot.id)
+
       conn
       |> put_resp_header("cache-control", "no-store")
       |> assign(:auth_date, System.system_time(:second))
       |> assign(:account_id, account)
-      |> assign(:instance, Accounts.bot(account))
+      |> assign(:instance, bot)
     else
       false -> error(conn, :too_many_attempts)
       {:error, type} -> error(conn, type)

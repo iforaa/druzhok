@@ -224,6 +224,8 @@ defmodule Druzhok.Cabinet do
     end
   end
 
+  defp start_notice(%Instance{telegram_token: nil}), do: :ok
+
   defp start_notice(
          %Instance{cabinet_off: false, cabinet_url: url, owner_telegram_id: owner} = inst
        )
@@ -434,7 +436,7 @@ defmodule Druzhok.Cabinet do
   def resume_now(%Instance{} = inst), do: bind_now(inst)
 
   defp notify(id) do
-    with %Instance{cabinet_url: url, cabinet_off: false} = inst when is_binary(url) <-
+    with %Instance{cabinet_url: url, cabinet_off: false, telegram_token: token} = inst when is_binary(url) and is_binary(token) <-
            Repo.get(Instance, id) do
       {line, label} = text(@notice, inst)
       url = Druzhok.Panel.url(inst, tab: "billing") || url

@@ -545,6 +545,13 @@ defmodule Druzhok.Panel do
   defp normalize_jobs(list) do
     for job <- list, is_map(job) do
       %{
+        id: job["id"],
+        origin_platform: case job["origin"] do
+          nil -> nil
+          %{"platform" => platform} when is_binary(platform) -> platform
+          _ -> "unknown"
+        end,
+        enabled: Map.get(job, "enabled", true) == true,
         name: job_name(job),
         prompt: text_field(job["prompt"]),
         schedule: job_schedule(job),

@@ -75,6 +75,15 @@ defmodule DruzhokWebWeb.PanelApiTest do
 
   defp error_type(conn), do: Jason.decode!(conn.resp_body)["error"]["type"]
 
+  test "only a fresh owner can issue an app code" do
+    path = "/app/api/app-code"
+    assert %{"code" => code, "expires_at" => _} = json_response(api(build_conn(), path, post: %{}), 200)
+    assert code =~ ~r/^\d{8}$/
+    assert api(build_conn(), path, post: %{}, user: 999).status == 403
+    old = F.build(123, @token, 456, auth_date: System.system_time(:second) - 660)
+    assert api(build_conn(), path, post: %{}, init: old).status == 401
+  end
+
   test "the owner gets the bot view and a Markdown file", %{conn: conn} do
     conn1 = api(conn, "/app/api/bot")
     assert conn1.status == 200

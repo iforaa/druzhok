@@ -380,6 +380,23 @@ defmodule Druzhok.Runtime.Hermes.Voice do
     |> Enum.join("\n\n")
   end
 
+  def app_rules(instance) do
+    [
+      "Правила CleoHub. Что ты умеешь:\n" <> Enum.map_join(capabilities(instance), "\n", &("- " <> &1)),
+      sites(instance),
+      "Стиль:\n" <> String.trim_trailing(@style),
+      language_rule(instance),
+      "Береги приватные данные. Деструктивные действия — только с разрешения владельца. Сомневаешься — спроси.",
+      memory_rule(instance),
+      documents_rule(instance),
+      String.replace(@storage_rule, "Кабинет → Файлы", "Файлы"),
+      "Проверяй лимиты инструментами cleohub. Не говори о провайдерах.",
+      "Ты в приложении КлеоХаб на iPhone. Не называй цены, тарифы и способы оплаты, не упоминай «Кабинет» и не предлагай что-либо купить. На вопрос о лимите скажи только, сколько осталось и когда обновится. Форматирование: обычный Markdown."
+    ]
+    |> Enum.reject(&is_nil/1)
+    |> Enum.join("\n\n")
+  end
+
   # The bot's language setting only picks hermes's own texts (Locale); without this
   # the model answers in the language of the last user turn. A photo sent without a
   # caption reaches it as hermes's English placeholder (agent/image_routing.py

@@ -19,6 +19,15 @@ defmodule Druzhok.App.Identity do
   end
 
   defp now, do: System.monotonic_time(:second)
+  def touch(id), do: put({:activity, id}, now(), 86_400)
+
+  def recent?(id, cutoff) do
+    case get({:activity, id}) do
+      nil -> false
+      at -> now() - at < DateTime.diff(DateTime.utc_now(), cutoff)
+    end
+  end
+
   def hash(value), do: :crypto.hash(:sha256, value)
 
   def lookup(key) do

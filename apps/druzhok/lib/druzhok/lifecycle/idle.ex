@@ -160,6 +160,7 @@ defmodule Druzhok.Lifecycle.Idle do
 
     cond do
       recent != 0 -> {:busy, :proxy}
+      inst.app_account_id != nil and Druzhok.App.Identity.recent?(inst.id, cutoff) -> {:busy, :app}
       app_busy?(inst) or (inst.app_account_id != nil and Druzhok.Inflight.busy?(inst.id)) -> {:busy, :in_flight}
       true -> :ok
     end
