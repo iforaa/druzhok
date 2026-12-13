@@ -384,4 +384,74 @@ defmodule DruzhokWebWeb.AppControllerTest do
              not Repo.exists?(Accounts.rows("app_push_tokens", b))
            end)
   end
+
+  test "me projects only the free windows and accounts for funded overflow", %{stub: stub} do
+    bot(10, app_account_id: "a", telegram_token: nil, sleeping: true)
+
+    for {overflow, balance, exhausted} <- [{true, 10, false}, {true, 0, true}, {false, 10, true}] do
+      Bypass.expect_once(stub.bypass, "GET", "/v1/balance", fn c ->
+        assert get_req_header(c, "authorization") == ["Bearer bot10"]
+
+        RuocStub.reply(c, 200, %{
+          balance_nanorub: balance,
+          limits: %{
+            plan_name: "secret",
+            overflow: overflow,
+            session: %{used_percent: 100, resets_at: "2026-12-13T10:00:00Z"},
+            weekly: %{used_percent: 100, resets_at: "2026-12-14T10:00:00Z"}
+          }
+        })
+      end)
+
+      body = json_response(get(phone("a"), "/m/api/me"), 200)["bot"]
+      assert body["state"] == "asleep"
+      assert body["limit"]["exhausted"] == exhausted
+      assert body["limit"]["exhausted_until"] == if(exhausted, do: "2026-12-14T10:00:00Z")
+      refute Jason.encode!(body) =~ "secret"
+    end
+  end
+
+  test "side chat creation ignores caller id and source, patch and delete keep the local list in sync",
+       %{hermes: h} do
+    bot(10, app_account_id: "a")
+
+    Bypass.expect_once(h, "POST", "/api/sessions", fn c ->
+      {:ok, body, c} = read_body(c)
+      assert Jason.decode!(body) == %{"source" => "api_server", "title" => "one"}
+      RuocStub.reply(c, 201, %{session: %{id: "side"}})
+    end)
+
+    assert post(phone("a"), "/m/api/sessions", ~s({"source":"telegram","id":"tg","title":"one"})).status ==
+             200
+
+    Bypass.expect_once(h, "PATCH", "/api/sessions/side", fn c ->
+      RuocStub.reply(c, 200, %{session: %{title: "two"}})
+    end)
+
+    assert patch(phone("a"), "/m/api/sessions/side", ~s({"title":"two"})).status == 200
+
+    assert [%{"session_id" => "side", "title" => "two"}] =
+             json_response(get(phone("a"), "/m/api/sessions"), 200)["sessions"]
+
+    Bypass.expect_once(h, "DELETE", "/api/sessions/side", fn c -> resp(c, 204, "") end)
+    assert delete(phone("a"), "/m/api/sessions/side").status == 200
+    assert json_response(get(phone("a"), "/m/api/sessions"), 200)["sessions"] == []
+  end
+
+  test "download is restricted to regular workspace files without waking" do
+    b = bot(10, app_account_id: "a", sleeping: true)
+    %{data_root: root} = Druzhok.BotFixtures.with_tmp_data_root()
+    path = Path.join([root, b.name, "workspace"])
+    File.mkdir_p!(path)
+    File.write!(Path.join(path, "file.txt"), "contents")
+    File.ln_s!("file.txt", Path.join(path, "link"))
+
+    for name <- ["../other", "link", "sites/other", ""] do
+      assert get(phone("a"), "/m/api/storage/file?path=" <> URI.encode_www_form(name)).status ==
+               404
+    end
+
+    assert get(phone("a"), "/m/api/storage/file?path=file.txt").resp_body == "contents"
+    assert Repo.get!(Instance, b.id).start_seq == 0
+  end
 end

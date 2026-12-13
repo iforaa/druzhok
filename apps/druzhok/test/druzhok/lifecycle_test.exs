@@ -36,6 +36,7 @@ defmodule Druzhok.LifecycleTest do
             name: name,
             workspace: Path.join([root, name, "workspace"]),
             telegram_mode: "webhook",
+            telegram_token: "T#{id}",
             telegram_webhook_secret: "s",
             sleep_enabled: true,
             started_mode: "webhook",
@@ -175,7 +176,7 @@ defmodule Druzhok.LifecycleTest do
     end
 
     test "turning sleep off or switching to polling wakes an asleep bot", %{root: root} do
-      for change <- [[sleep_enabled: false], [telegram_token: "T", telegram_mode: "polling"]] do
+      for change <- [[sleep_enabled: false], [telegram_mode: "polling"]] do
         inst = idle_bot(root, %{sleeping: true, unit: :inactive})
         set(inst, change)
         poke(inst)
@@ -438,8 +439,8 @@ defmodule Druzhok.LifecycleTest do
       end
 
       busy.([sleep_enabled: false], :sleep_disabled)
-      busy.([telegram_token: "T", telegram_mode: "polling"], :polling)
-      busy.([telegram_token: "T", started_mode: "polling"], :started_polling)
+      busy.([telegram_mode: "polling"], :polling)
+      busy.([started_mode: "polling"], :started_polling)
       busy.([start_seq: 1], :start_requested)
       busy.([started_at: nil], :recently_started)
       busy.([started_at: DateTime.utc_now() |> DateTime.truncate(:second)], :recently_started)

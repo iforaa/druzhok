@@ -347,6 +347,8 @@ defmodule Druzhok.LifecycleQueueTest do
     end
 
     test "a failed start frees its slot, waits out its backoff, then comes back", %{root: root} do
+      # Hold the retry until the other start is observed, even on a busy machine.
+      env(backoff_ms: [60_000])
       a = asleep(root)
       b = asleep(root)
       msg(a, 1, ago: 60)
@@ -362,6 +364,7 @@ defmodule Druzhok.LifecycleQueueTest do
       refute Enum.any?(Scheduler.line(), fn {name, _} -> name == a.name end)
 
       HostStub.on_start(a.name, :ok)
+      env(backoff_ms: [300, 600])
       assert eventually(fn -> Enum.any?(Scheduler.line(), fn {name, _} -> name == a.name end) end)
       assert :ok = BotManager.stop(b.name, wait: true)
       assert eventually(fn -> HostStub.status(a.name) == :active end)
@@ -757,7 +760,7 @@ defmodule Druzhok.LifecycleQueueTest do
 
       assert eventually(fn -> reload(a).sleeping end)
       assert is_nil(Repo.get_by!(Inbox, instance_id: a.id, update_id: 9).acked_at)
-      refute Webhook.paused(reload(a))
+      assert eventually(fn -> is_nil(Webhook.paused(reload(a))) end)
       assert eventually(fn -> started?(b) end)
 
       # b answers its message (no relay here), then its slice ends: a comes
