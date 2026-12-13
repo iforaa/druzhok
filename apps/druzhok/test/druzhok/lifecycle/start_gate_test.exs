@@ -115,7 +115,36 @@ defmodule Druzhok.Lifecycle.StartGateTest do
       assert StartGate.with_slot(fn -> {:ok, :v} end, fn _ -> :started end) == {:busy, :lock}
       send(holder, :release)
       Process.sleep(20)
-      assert StartGate.with_slot(fn -> {:ok, :v} end, fn _ -> :started end) == :started
+      # From another process: the same pid could take its own leaked permit again.
+      test = self()
+      spawn(fn -> send(test, StartGate.with_slot(fn -> {:ok, :v} end, fn _ -> :started end)) end)
+      assert_receive :started, 1_000
+    end
+
+    test "count and write under one lock: two starters, one slot, only one gets in" do
+      env(bot_slots: 8, start_concurrency: 2)
+      {:ok, slots} = Agent.start_link(fn -> 1 end)
+      test = self()
+
+      # Reads the count, waits (the window a race needs), then takes the slot.
+      admit = fn ->
+        left = Agent.get(slots, & &1)
+        Process.sleep(50)
+
+        if left > 0 do
+          Agent.update(slots, &(&1 - 1))
+          {:ok, nil}
+        else
+          {:busy, :full}
+        end
+      end
+
+      for _ <- 1..2,
+          do: spawn(fn -> send(test, {:result, StartGate.with_slot(admit, fn nil -> :started end)}) end)
+
+      results = for _ <- 1..2, do: receive(do: ({:result, r} -> r), after: (2_000 -> :timeout))
+      assert Enum.sort(results) == Enum.sort([:started, {:busy, :full}])
+      assert Agent.get(slots, & &1) == 0
     end
 
     test "what admit refuses with comes back, and start does not run" do
