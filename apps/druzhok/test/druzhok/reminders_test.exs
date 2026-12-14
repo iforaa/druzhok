@@ -145,6 +145,14 @@ defmodule Druzhok.RemindersTest do
 
   defp reload(r), do: Repo.get!(Reminder, r.id)
 
+  defp flush_queries do
+    receive do
+      {:query, _} -> flush_queries()
+    after
+      0 -> :ok
+    end
+  end
+
   # --- add -------------------------------------------------------------------
 
   describe "add" do
@@ -1747,6 +1755,60 @@ defmodule Druzhok.RemindersTest do
       assert {:ok, _, %{id: id}} = Task.await(task)
       assert {:ok, text, _} = Task.await(list)
       assert text =~ "##{id}"
+    end
+
+    test "an add numbered before a list that already ran refuses, nothing stored", %{inst: inst} do
+      # Numbered, then held up before it was entered; a list runs meanwhile.
+      seq = Druzhok.Reminders.Pending.next_seq()
+      assert {:ok, _, %{active: []}} = Reminders.list_tool(inst, origin())
+
+      register = fn id -> Druzhok.Reminders.Pending.register_at(id, seq) end
+
+      assert {:error, text} =
+               capture_log_result(fn -> add(inst, args(), register: register) end)
+
+      assert text =~ @fallback
+      assert count(inst) == 0
+
+      # Numbered after the list: stores.
+      assert {:ok, _, _} = add(inst)
+      assert count(inst) == 1
+    end
+
+    test "numbering and entering an add is one step", %{inst: inst} do
+      seq = Druzhok.Reminders.Pending.register(inst.id)
+      assert Druzhok.Reminders.Pending.registered?(inst.id, seq)
+      assert seq < Druzhok.Reminders.Pending.next_seq()
+      Druzhok.Reminders.Pending.unregister(inst.id, seq)
+    end
+
+    test "list and cancel read the owner once and use that value", %{inst: inst} do
+      me = self()
+      id = "reminders-test-queries"
+
+      :telemetry.attach(
+        id,
+        [:druzhok, :repo, :query],
+        fn _, _, meta, _ -> if self() == me, do: send(me, {:query, meta.source}) end,
+        nil
+      )
+
+      on_exit(fn -> :telemetry.detach(id) end)
+      r = row(%{instance_id: inst.id})
+
+      instance_reads = fn fun ->
+        fun.()
+
+        Process.info(self(), :messages)
+        |> elem(1)
+        |> Enum.count(&match?({:query, "instances"}, &1))
+        |> tap(fn _ -> flush_queries() end)
+      end
+
+      assert instance_reads.(fn -> {:ok, _, _} = Reminders.list_tool(inst, origin()) end) == 1
+
+      assert instance_reads.(fn -> {:ok, _, _} = Reminders.cancel_tool(inst, r.id, origin()) end) ==
+               1
     end
 
     test "a list waits for every add that started before it", %{inst: inst} do

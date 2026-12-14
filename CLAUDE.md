@@ -268,8 +268,9 @@ is maybe delivered, never resent (a rare missed reminder, never a double). The r
 A new owner (`BotSettings` → `Reminders.update_instance/1`) cancels the bot's active reminders in the same transaction; a send already connecting is accepted.
 An add stores its row in a transaction that re-reads the bot (still on, owner still the chat) and checks the 20 s deadline right before
 the insert (`timeout:` = what is left), so a mid-gate owner change or a late write refuses. Pending adds are registered per bot
-(`Druzhok.Reminders.Pending`, an ETS bag; callers are not linked) from the add's first step, and a list waits for every add that started
-before it; an add whose entry was lost (table restarted) refuses. Once the row is committed the add always answers it (post-commit cleanup
+(`Druzhok.Reminders.Pending`, ETS; callers are not linked) from the add's first step, numbered and entered in one call; a list takes
+its number from Pending, waits for every add numbered before it and records the highest number it covered; an add whose entry was lost
+(table restarted) or numbered below a list that already ran refuses. List and cancel validate the owner once and use that chat id. Once the row is committed the add always answers it (post-commit cleanup
 fails quietly). List, panel (`Panel.jobs/2` with the owner PanelAuth authenticated) and cancel show only the current owner's chat. By HTTP status: 429 and a connection never opened retry (5 tries, Telegram's retry_after uncapped), another 4xx fails a one-shot
 (a recurring one at 3 in a row), a 5xx, timeout or expired lease counts as sent with «не знаем, дошло ли» (never resent, resets the 4xx streak);
 a one-shot 24 h late fails «пропущено», a recurring one catches up once under 1 h (an expired claim counts only its own occurrence and

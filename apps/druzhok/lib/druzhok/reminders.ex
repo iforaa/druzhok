@@ -176,7 +176,10 @@ defmodule Druzhok.Reminders do
       deadline = started + Application.get_env(:druzhok, :reminder_deadline_ms, @deadline_ms)
 
       # Pending from the very start, so a list that comes after waits for it.
-      pending(inst.id, fn seq ->
+      # (`opts[:register]`: tests number an add earlier than they enter it.)
+      register = Keyword.get(opts, :register, &Pending.register/1)
+
+      pending(inst.id, register, fn seq ->
         with :ok <- check_enabled(inst),
              {:ok, origin} <- origin(inst, args["_origin"]),
              {:ok, fields} <- fields(args),
@@ -540,9 +543,9 @@ defmodule Druzhok.Reminders do
 
   # An add is pending from before it asks for the lock until it is done, so a
   # list can wait for every add that started before it (the lock is not FIFO).
-  defp pending(instance_id, fun) do
-    seq = :erlang.unique_integer([:monotonic])
-    true = Pending.register(instance_id, seq)
+  defp pending(instance_id, register, fun) do
+    # Numbered and entered in one step, inside Pending.
+    seq = register.(instance_id)
 
     try do
       fun.(seq)
@@ -553,8 +556,10 @@ defmodule Druzhok.Reminders do
 
   # The registry restarted since the add registered (it would no longer hold
   # a later list back): refuse rather than store unseen.
+  # Still entered (not lost to a table restart), and not numbered below a
+  # list that has already run (it could not have waited for this add).
   defp still_pending(instance_id, seq) do
-    if Pending.registered?(instance_id, seq),
+    if Pending.registered?(instance_id, seq) and seq > Pending.covered(instance_id),
       do: :ok,
       else: {:refuse, :pending, "не успел"}
   end
@@ -600,12 +605,13 @@ defmodule Druzhok.Reminders do
   @doc false
   # Like add: the owner's private chat only, the owner as they are now.
   def list_tool(%Instance{} = inst, origin) do
-    seq = :erlang.unique_integer([:monotonic])
+    # From Pending, so every add with a lower number is already in its table.
+    seq = Pending.next_seq()
     until = System.monotonic_time(:millisecond) + @list_wait_ms
 
     result =
       with :ok <- wait_adds(inst.id, seq, until),
-           do: locked(inst.id, until, fn -> list_checked(inst, origin) end)
+           do: locked(inst.id, until, fn -> list_checked(inst, origin, seq) end)
 
     case result do
       {:error, :busy} -> {:error, "Не удалось прочитать напоминания: попробуй ещё раз."}
@@ -613,18 +619,26 @@ defmodule Druzhok.Reminders do
     end
   end
 
-  defp list_checked(inst, origin) do
+  defp list_checked(inst, origin, seq) do
     case owners_chat(inst, origin) do
-      :ok -> list_now(inst)
-      :refused -> {:error, "Список напоминаний — только в личном чате владельца."}
+      {:ok, owner} ->
+        # Every add numbered below this list is now covered by it: one that
+        # was not yet in the table (and so not waited for) must not store.
+        Pending.cover(inst.id, seq)
+        list_now(inst, owner)
+
+      :refused ->
+        {:error, "Список напоминаний — только в личном чате владельца."}
     end
   end
 
+  # `{:ok, chat_id}` (the owner, as validated now; the one value every query
+  # of the operation uses) or `:refused`.
   defp owners_chat(inst, origin) do
     case Repo.get(Instance, inst.id) do
       %Instance{} = fresh ->
         case origin(fresh, origin) do
-          {:ok, _} -> :ok
+          {:ok, %{chat_id: chat_id}} -> {:ok, chat_id}
           _ -> :refused
         end
 
@@ -633,8 +647,7 @@ defmodule Druzhok.Reminders do
     end
   end
 
-  defp list_now(inst) do
-    owner = current_owner(inst.id)
+  defp list_now(inst, owner) do
     active = rows(inst.id, owner, "active", [asc: :next_at], @max_active)
     failed = rows(inst.id, owner, "failed", [desc: :updated_at], 20)
 
@@ -731,11 +744,11 @@ defmodule Druzhok.Reminders do
       {:refused, _} ->
         {:error, "Отменять напоминания можно только в личном чате владельца."}
 
-      {:ok, nil} ->
+      {{:ok, _}, nil} ->
         {:error, "Нужен номер напоминания (id) из cleohub_reminder_list."}
 
-      {:ok, n} ->
-        case cancel(inst.id, current_owner(inst.id), n) do
+      {{:ok, owner}, n} ->
+        case cancel(inst.id, owner, n) do
           1 ->
             Logger.info("[reminders] #{inst.name} ##{n} canceled by the bot")
             {:ok, "Напоминание ##{n} отменено.", %{id: n, canceled: true}}
