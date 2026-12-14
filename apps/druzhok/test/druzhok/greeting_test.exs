@@ -85,8 +85,8 @@ defmodule Druzhok.GreetingTest do
       assert Greeting.on_owner_update(inst, msg("/start")) == :drop
 
       assert [%{"chat_id" => @owner, "text" => text}] = sent(sent)
-      assert text =~ "Привет! Я Кузя."
-      assert text =~ "что бы вы с радостью сбросили с плеч"
+      assert text =~ "Привет! Я Кузя,"
+      assert text =~ "Я много что умею — рассказать подробнее?"
       inst = reload(inst)
       assert inst.greeting_state == "sent"
       assert inst.greeted_at
@@ -236,7 +236,7 @@ defmodule Druzhok.GreetingTest do
 
     test "the name falls back to the bot's Telegram name; English", %{inst: inst} do
       inst = set(inst, %{display_name: nil, language: "en"})
-      assert Greeting.welcome(inst) =~ "Hi! I'm Тестер."
+      assert Greeting.welcome(inst) =~ "Hi! I'm Тестер,"
     end
   end
 
@@ -257,7 +257,7 @@ defmodule Druzhok.GreetingTest do
 
       assert String.starts_with?(
                text,
-               "[Сервис, не владелец: ты уже поприветствовал владельца сообщением «Привет! Я Кузя."
+               "[Сервис, не владелец: ты уже поприветствовал владельца сообщением «Привет! Я Кузя,"
              )
 
       assert String.ends_with?(text, "\n\nПочта 📬 и отчёт")
