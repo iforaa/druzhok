@@ -87,6 +87,15 @@ defmodule Druzhok.Instance do
     # Unused since the first-tasks keyboard went (2026-12): kept, no migration.
     # Never in a cast list.
     field(:first_tasks_sent_at, :utc_datetime_usec)
+    # A new bot's first message (Druzhok.Greeting): "new" (not decided yet, only
+    # rows BotManager.insert/3 creates), "sending", "sent" or "skipped" (the
+    # column default). Never in a cast list.
+    field(:greeting_state, :string, default: "skipped")
+    field(:greeting_start_at, :utc_datetime_usec)
+    field(:greeting_owner_spoke_at, :utc_datetime_usec)
+    field(:greeting_claimed_at, :utc_datetime_usec)
+    field(:greeted_at, :utc_datetime_usec)
+    field(:greeting_reply_pending, :boolean, default: false)
     # The bot's voice (Runtime.Hermes.Voice): its Telegram name, and the hash
     # of what druzhok last wrote to SOUL.md and AGENTS.md ("deleted" when the
     # migration removed AGENTS.md).

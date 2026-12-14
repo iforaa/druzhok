@@ -44,6 +44,8 @@ defmodule Druzhok.Application do
           {Task.Supervisor, name: Druzhok.Music.TaskSup},
           # Plain reminders: the gate's classifier call and the poller's passes.
           {Task.Supervisor, name: Druzhok.Reminders.TaskSup},
+          # A new bot's welcome, sent from the webhook without holding its 200 (Druzhok.Greeting).
+          {Task.Supervisor, name: Druzhok.Greeting.TaskSup},
           # Long polls of GET /hooks/events waiting for a bot's song note (Druzhok.Music.Notes).
           {Registry, keys: :duplicate, name: Druzhok.Music.NoteWaiters},
           # The owners' last recordings, for a song «по записи» (the webhook keeps them).
@@ -68,7 +70,7 @@ defmodule Druzhok.Application do
   defp manager_bot do
     if Application.get_env(:druzhok, :manager_bot, true) do
       # Songs (Druzhok.Music): one poller, or a one-off BEAM would deliver twice.
-      [Druzhok.ManagerBot, check_scripts(), sweep_docs_jobs(), sweep_audio_jobs()] ++ music_poller() ++ reminders_poller() ++ backfill() ++ app_watcher()
+      [Druzhok.ManagerBot, check_scripts(), sweep_docs_jobs(), sweep_audio_jobs()] ++ music_poller() ++ reminders_poller() ++ greeting_poller() ++ backfill() ++ app_watcher()
     else
       []
     end
@@ -80,6 +82,11 @@ defmodule Druzhok.Application do
 
   defp music_poller do
     if Application.get_env(:druzhok, :music_poller, true), do: [Druzhok.Music.Poller], else: []
+  end
+
+  # A new bot's welcome (Druzhok.Greeting): one poller, or a one-off BEAM could send it twice.
+  defp greeting_poller do
+    if Application.get_env(:druzhok, :greeting_poller, true), do: [Druzhok.Greeting.Poller], else: []
   end
 
   # Plain reminders (Druzhok.Reminders): one sender, or a one-off BEAM would send twice.

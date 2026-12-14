@@ -45,6 +45,8 @@ config :druzhok, :bot_avatars, false
 config :druzhok, :music_poller, false
 # Druzhok.Reminders.Poller: tests call Reminders.send_due/1 themselves.
 config :druzhok, :reminders_poller, false
+config :druzhok, :greeting_poller, false
+config :druzhok, :greeting_send, :sync
 
 # priv/onboarding/intro.jpg ships with the app; tests send the /start intro as
 # plain text unless a test points this at its own picture.

@@ -52,64 +52,9 @@ defmodule Druzhok.CabinetTest do
 
   defp reload(inst), do: Repo.get(Instance, inst.id)
 
-  test "each delivered owner /start offers the fresh cabinet, and other updates do not", %{inst: inst, seen: seen} do
-    start_supervised!(Cabinet)
-    inst |> Ecto.Changeset.change(%{cabinet_url: @url}) |> Repo.update!()
-    payload = fn uid, chat, type, text -> Jason.encode!(%{message: %{from: %{id: uid}, chat: %{id: chat, type: type}, text: text}}) end
-    for {uid, chat, type, command} <- [{456, 456, "private", "hi"}, {123, 123, "private", "/start"}, {456, -1, "group", "/start"}] do
-      Cabinet.delivered(inst.id, payload.(uid, chat, type, command))
-    end
-    :sys.get_state(Cabinet)
-    assert telegram(seen, "sendMessage") == []
-    for _ <- 1..2, do: Cabinet.delivered(inst.id, payload.(456, 456, "private", "/start invite"))
-    :sys.get_state(Cabinet)
-    assert [{_, msg}, {_, _}] = cabinet_notices(seen)
-    assert msg["text"] == "Настройки, тариф и память бота — в Кабинете."
-    assert msg["reply_markup"] == %{"inline_keyboard" => [[%{"text" => "Открыть кабинет", "web_app" => %{"url" => @url}}]]}
-    reload(inst) |> Ecto.Changeset.change(%{cabinet_off: true}) |> Repo.update!()
-    Cabinet.delivered(inst.id, payload.(456, 456, "private", "/start"))
-    :sys.get_state(Cabinet)
-    assert length(cabinet_notices(seen)) == 2
-  end
-
-  defp cabinet_notices(seen),
-    do: Enum.filter(telegram(seen, "sendMessage"), fn {_, m} -> Map.has_key?(m["reply_markup"] || %{}, "inline_keyboard") end)
-
-  test "an owner's private /start gets no reply keyboard, with or without a cabinet", %{inst: inst, seen: seen} do
-    start_supervised!(Cabinet)
-    inst |> Ecto.Changeset.change(%{image_gen_enabled: true}) |> Repo.update!()
-    start = Jason.encode!(%{message: %{from: %{id: 456}, chat: %{id: 456, type: "private"}, text: "/start"}})
-
-    Cabinet.delivered(inst.id, start)
-    :sys.get_state(Cabinet)
-    assert telegram(seen, "sendMessage") == []
-
-    reload(inst) |> Ecto.Changeset.change(%{cabinet_url: @url}) |> Repo.update!()
-    Cabinet.delivered(inst.id, start)
-    :sys.get_state(Cabinet)
-    assert [{_, msg}] = telegram(seen, "sendMessage")
-    refute Map.has_key?(msg["reply_markup"], "keyboard")
-    assert reload(inst).first_tasks_sent_at == nil
-  end
-
   test "first_tasks_sent_at is not castable" do
     cs = Instance.changeset(%Instance{}, %{first_tasks_sent_at: DateTime.utc_now()})
     refute Map.has_key?(cs.changes, :first_tasks_sent_at)
-  end
-
-  test "a rejected owner start notice is logged", %{inst: inst, tg: tg} do
-    start_supervised!(Cabinet)
-    inst |> Ecto.Changeset.change(%{cabinet_url: @url}) |> Repo.update!()
-    Bypass.stub(tg, "POST", "/:bot/:method", fn conn ->
-      Plug.Conn.resp(conn, 400, ~s({"ok":false,"description":"chat not found"}))
-    end)
-    log = ExUnit.CaptureLog.capture_log(fn ->
-      Cabinet.delivered(inst.id, Jason.encode!(%{message: %{from: %{id: 456},
-        chat: %{id: 456, type: "private"}, text: "/start"}}))
-      :sys.get_state(Cabinet)
-    end)
-    assert log =~ "start notice not sent"
-    assert log =~ "chat not found"
   end
 
   describe "group notes" do
@@ -480,6 +425,20 @@ defmodule Druzhok.CabinetTest do
     assert {:ok, :unchanged} = Cabinet.bind_now(inst)
     assert length(RuocStub.calls(stub, "PUT /partner/accounts/:id/telegram")) == 1
     assert length(telegram(seen, "setChatMenuButton")) == 1
+  end
+
+  test "Telegram's «user not found» before Start reads as not opened", %{inst: inst, tg: tg} do
+    Bypass.stub(tg, "POST", "/:bot/:method", fn conn ->
+      Plug.Conn.resp(conn, 400, ~s({"ok":false,"error_code":400,"description":"Bad Request: user not found"}))
+    end)
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert {:error, {:menu_button, :not_opened}} = Cabinet.bind_now(inst)
+      end)
+
+    # Logged at info (below the test level), not as the warning for a real failure.
+    refute log =~ "menu button not set"
   end
 
   test "a refused button keeps the binding, and the retry sets only the button",

@@ -115,8 +115,9 @@ defmodule Druzhok.BotManager do
   # schema defaults stay, so rows made before keep theirs.
   defp insert(name, opts, workspace) do
     app = opts[:app_account_id]
+    # greeting_state "new": only a bot created here is greeted (Druzhok.Greeting).
     %Instance{app_account_id: app, ruoc_partner: if(app, do: "app", else: "main"),
-      api_server_key: app && Druzhok.AppPort.key()}
+      api_server_key: app && Druzhok.AppPort.key(), greeting_state: "new"}
     |> Instance.changeset(%{
       name: name,
       telegram_token: opts[:telegram_token],
