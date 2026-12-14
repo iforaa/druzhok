@@ -31,8 +31,17 @@ defmodule Druzhok.Reminders.Schedule do
   @doc """
   The schedule in a tool call's arguments (`"at"`, `"every"`, `"times"`) for a
   bot in `zone`: `{:ok, parsed}` or `{:error, reason}` with a short Russian reason.
+  `parse_lenient/3` then `check_window/2` is the same in two steps.
   """
   def parse(args, zone, now \\ DateTime.utc_now()) when is_map(args) do
+    with {:ok, parsed} <- parse_lenient(args, zone, now), do: check_window(parsed, now)
+  end
+
+  @doc """
+  `parse/3` without the 1 minute to 366 days window of `at`: a retry of an
+  add whose time is now close (or past) still finds the row it made.
+  """
+  def parse_lenient(args, zone, now \\ DateTime.utc_now()) when is_map(args) do
     at = blank_to_nil(args["at"])
     every = blank_to_nil(args["every"])
 
@@ -40,12 +49,25 @@ defmodule Druzhok.Reminders.Schedule do
       case {at, every} do
         {nil, nil} -> {:error, "нет времени: нужен at или every"}
         {at, nil} when times != nil and at != nil -> {:error, "times только для повторяющихся"}
-        {at, nil} -> parse_at(at, zone, now)
+        {at, nil} -> parse_at(at, zone)
         {nil, every} -> parse_every(every, zone, now, times)
         _ -> {:error, "нужен только один из at и every"}
       end
     end
   end
+
+  @doc "A one-shot's window: 1 minute to 366 days ahead of `now`. Recurring ones pass."
+  def check_window(%{kind: "once", next_at: at} = parsed, now) do
+    ahead = DateTime.diff(at, now, :second)
+
+    cond do
+      ahead < @min_ahead_s -> {:error, "время уже прошло или меньше чем через минуту"}
+      ahead > @max_ahead_days * 86_400 -> {:error, "дальше чем через #{@max_ahead_days} дней"}
+      true -> {:ok, parsed}
+    end
+  end
+
+  def check_window(parsed, _now), do: {:ok, parsed}
 
   defp blank_to_nil(v) when is_binary(v) do
     case String.trim(v) do
@@ -64,32 +86,21 @@ defmodule Druzhok.Reminders.Schedule do
 
   # --- at --------------------------------------------------------------------
 
-  defp parse_at(:bad, _zone, _now), do: {:error, "at — строка ISO 8601"}
+  defp parse_at(:bad, _zone), do: {:error, "at — строка ISO 8601"}
 
-  defp parse_at(at, zone, now) do
+  defp parse_at(at, zone) do
     with {:ok, instant} <- instant(at, zone) do
-      ahead = DateTime.diff(instant, now, :second)
-
-      cond do
-        ahead < @min_ahead_s ->
-          {:error, "время уже прошло или меньше чем через минуту"}
-
-        ahead > @max_ahead_days * 86_400 ->
-          {:error, "дальше чем через #{@max_ahead_days} дней"}
-
-        true ->
-          {:ok,
-           %{
-             kind: "once",
-             schedule:
-               instant
-               |> DateTime.shift_zone!(zone)
-               |> DateTime.truncate(:second)
-               |> DateTime.to_iso8601(),
-             next_at: usec(instant),
-             times_left: nil
-           }}
-      end
+      {:ok,
+       %{
+         kind: "once",
+         schedule:
+           instant
+           |> DateTime.shift_zone!(zone)
+           |> DateTime.truncate(:second)
+           |> DateTime.to_iso8601(),
+         next_at: usec(instant),
+         times_left: nil
+       }}
     end
   end
 

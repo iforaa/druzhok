@@ -125,6 +125,8 @@ defmodule Druzhok.Instance do
     # Not stored: what setting `disk_mb` on the host answered in
     # `BotSettings.update/3` (`:ok`, `:no_user`, `:unknown`), for the CLI to say.
     field(:disk_limit_result, :any, virtual: true)
+    # Which way BotSettings.update/3 saved it: :quiet (settings_seq) or :now.
+    field(:settings_path, :any, virtual: true)
 
     timestamps()
   end

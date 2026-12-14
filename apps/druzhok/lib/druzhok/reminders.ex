@@ -172,7 +172,8 @@ defmodule Druzhok.Reminders do
            {:ok, origin} <- origin(inst, args["_origin"]),
            {:ok, fields} <- fields(args),
            zone = zone(inst),
-           {:ok, sched} <- Schedule.parse(args, zone, DateTime.utc_now()) do
+           # The time window is checked under the lock, after the duplicate lookup.
+           {:ok, sched} <- Schedule.parse_lenient(args, zone, DateTime.utc_now()) do
         locked(inst.id, deadline, fn ->
           add_locked(inst, origin, fields, zone, sched, deadline, opts)
         end)
@@ -295,6 +296,7 @@ defmodule Druzhok.Reminders do
 
     with :ok <- before(deadline),
          nil <- duplicate(row),
+         :ok <- window(sched),
          :ok <- under_cap(inst),
          :ok <- gate(inst, fields, deadline, opts),
          :ok <- still_enabled(inst),
@@ -310,6 +312,13 @@ defmodule Druzhok.Reminders do
 
       {:refuse, why, text} ->
         refuse(inst, why, text)
+    end
+  end
+
+  defp window(sched) do
+    case Schedule.check_window(sched, DateTime.utc_now()) do
+      {:ok, _} -> :ok
+      {:error, text} -> {:refuse, :schedule, text}
     end
   end
 
@@ -631,11 +640,21 @@ defmodule Druzhok.Reminders do
   @doc """
   One poller pass: claim and send every due row of a bot that is active and
   not being deleted (spec §5). Each row is claimed with its own conditional
-  update, so a row is sent at most once per due time.
+  update, so a row is sent at most once per due time. Returns `:full` when the
+  pass took a whole batch (more may be due: the poller runs again at once),
+  else how many rows it took.
   """
   def send_due(now \\ DateTime.utc_now()) do
     now = usec(now)
     cutoff = DateTime.add(now, -@lease_s, :second)
+    batch = Application.get_env(:druzhok, :reminders_batch, @batch)
+    # Each row's own time: `now` plus what the pass has taken so far, so a retry
+    # delay or a next time counts from that row's send, not the pass's start.
+    started = System.monotonic_time(:millisecond)
+
+    clock = fn ->
+      DateTime.add(now, System.monotonic_time(:millisecond) - started, :millisecond)
+    end
 
     from(r in Reminder,
       join: i in Instance,
@@ -645,23 +664,25 @@ defmodule Druzhok.Reminders do
           (is_nil(r.claimed_at) or r.claimed_at < ^cutoff) and
           i.active == true and i.delete_requested == false,
       order_by: r.next_at,
-      limit: @batch,
+      limit: ^batch,
       select: {r, i}
     )
     |> Repo.all()
-    |> Task.async_stream(fn {r, i} -> process(r, i, now) end,
+    |> Task.async_stream(fn {r, i} -> process(r, i, clock) end,
       max_concurrency: 8,
       ordered: false,
       timeout: :infinity
     )
     |> Enum.count()
+    |> then(&if(&1 >= batch, do: :full, else: &1))
   end
 
-  defp process(%Reminder{} = r, %Instance{} = inst, now) do
+  defp process(%Reminder{} = r, %Instance{} = inst, clock) do
+    now = usec(clock.())
     due = due_for(r, now)
 
     case claim(r, due, now) do
-      {:ok, claimed} -> handle(claimed, r.claimed_at, inst, now)
+      {:ok, claimed} -> handle(claimed, r.claimed_at, inst, now, clock)
       :lost -> :lost
     end
   rescue
@@ -699,7 +720,7 @@ defmodule Druzhok.Reminders do
     end
   end
 
-  defp handle(r, previous_claim, inst, now) do
+  defp handle(r, previous_claim, inst, now, clock) do
     late = DateTime.diff(now, r.due_at, :second)
 
     cond do
@@ -721,11 +742,11 @@ defmodule Druzhok.Reminders do
         mark(r, failed(r, now, "владелец бота сменился"))
 
       true ->
-        deliver(r, inst, now)
+        deliver(r, inst, clock)
     end
   end
 
-  defp deliver(r, inst, now) do
+  defp deliver(r, inst, clock) do
     opts = if r.thread_id, do: %{message_thread_id: thread(r.thread_id)}, else: %{}
 
     outcome =
@@ -736,6 +757,9 @@ defmodule Druzhok.Reminders do
       catch
         _, _ -> {:unknown, "crash"}
       end
+
+    # After the send: a retry waits from here, the next time is the first after it.
+    now = usec(clock.())
 
     case outcome do
       :ok ->

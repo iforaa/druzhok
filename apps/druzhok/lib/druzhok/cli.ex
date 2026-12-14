@@ -193,11 +193,9 @@ defmodule Druzhok.CLI do
   defp run(["set", bot | pairs]) when pairs != [] do
     with {:ok, attrs} <- pairs(pairs),
          {:ok, inst, restarted?} <- BotSettings.update(bot, attrs) |> explain() do
-      quiet? = Enum.any?(Map.keys(attrs), &(to_string(&1) in Enum.map(BotSettings.quiet_only(), fn f -> to_string(f) end)))
-
       IO.puts(
         cond do
-          quiet? and restarted? -> "saved; applied at the bot's next quiet moment or wake (no restart now)"
+          inst.settings_path == :quiet and restarted? -> "saved; applied at the bot's next quiet moment or wake (no restart now)"
           restarted? -> "saved; restart requested"
           true -> "saved"
         end

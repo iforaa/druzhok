@@ -259,7 +259,7 @@ Add accepts only `telegram`, chat type `dm` (hermes's name for a private chat), 
 URL pre-checks (refuse only), then ruoc-gateway `POST /partner/classify/reminder` (partner token, 5 s), stored only on `200 {"verdict":"fixed"}`.
 Every refusal, and a crash, is `isError` ending «используй инструмент cronjob для этого напоминания». Add and list share the `:global` lock
 `{Druzhok.Reminders, id}`; add stores nothing 20 s after the request came in; a duplicate within 10 min returns the same row; 50 active per bot.
-`Druzhok.Reminders.Poller` (druzhok.service only, 15 s) claims each due row of an active, not-deleting bot (2-min lease) and sends `⏰ <text>`:
+`Druzhok.Reminders.Poller` (druzhok.service only, 15 s, at once again after a full batch of 200) claims each due row of an active, not-deleting bot (2-min lease) and sends `⏰ <text>`:
 429 and a connection never opened retry (5 tries), another 4xx fails a one-shot (a recurring one at 3 in a row), a 5xx, timeout or expired lease
 counts as sent with «не знаем, дошло ли» (never resent); a one-shot 24 h late fails «пропущено», a recurring one catches up once under 1 h.
 The panel's «Задачи» lists them read only (`Panel.jobs/1`, existing job fields, no app rebuild). Operator: `ops/druzhok reminders list [<bot>]`

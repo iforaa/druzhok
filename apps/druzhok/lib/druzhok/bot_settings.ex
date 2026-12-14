@@ -87,6 +87,12 @@ defmodule Druzhok.BotSettings do
   quiet moment (panel controls spec, «Applying a change»). `restarted?` is
   then whether a restart is pending.
 
+  A quiet-only field (`quiet_only/0`: `reminders_enabled`) always takes that
+  quiet path, from the CLI too. Saved together with another changed restart
+  field, the answer is `{:error, {:set_alone, fields}}` and nothing is touched
+  (checked before anything else, sites included). The instance returned says
+  which path ran in `settings_path`: `:quiet` or `:now`.
+
   Turning `website_hosting_enabled` off takes the bot's published sites down
   (`Druzhok.Sites`) first. If the gateway will not, nothing is saved and the answer
   is `{:error, {:unpublish_failed, reason}}`: the owner was told the pages are
@@ -105,30 +111,46 @@ defmodule Druzhok.BotSettings do
     with {:ok, inst} <- fetch(name),
          {:ok, changes} <- cast(attrs),
          :ok <- validate(changes),
+         {:ok, path} <- path(inst, changes, opts),
          :ok <- check_voice(inst, changes),
          :ok <- check_sandbox(inst, changes),
          :ok <- take_sites_down(inst, changes) do
       restart_field? =
         Enum.any?(changes, fn {k, v} -> k in @restart and Map.get(inst, k) != v end)
 
-      quiet_change? =
-        Enum.any?(changes, fn {k, v} -> k in @quiet_only and Map.get(inst, k) != v end)
-
-      other_restart? =
-        Enum.any?(changes, fn {k, v} ->
-          k in @restart and k not in @quiet_only and Map.get(inst, k) != v
-        end)
+      result =
+        case path do
+          :quiet -> update_when_quiet(inst, changes, restart_field?)
+          :now -> update_now(inst, changes, inst.active and restart_field?)
+        end
 
       result =
-        cond do
-          opts[:restart] == :when_quiet -> update_when_quiet(inst, changes, restart_field?)
-          quiet_change? and other_restart? -> {:error, {:set_alone, @quiet_only}}
-          quiet_change? -> update_when_quiet(inst, changes, restart_field?)
-          true -> update_now(inst, changes, inst.active and restart_field?)
-        end
+        with {:ok, updated, restarted?} <- result,
+             do: {:ok, %{updated | settings_path: path}, restarted?}
 
       if match?({:ok, _, _}, result), do: sweep_sites(inst, changes)
       apply_disk_limit(result, changes)
+    end
+  end
+
+  # Which way a save goes, decided before anything is touched (a site taken
+  # down, a row written): the quiet path for the panel and for a changed
+  # quiet-only field; a quiet-only field mixed with another changed restart
+  # field is refused.
+  defp path(inst, changes, opts) do
+    changed = fn k, v -> Map.get(inst, k) != v end
+    quiet? = Enum.any?(changes, fn {k, v} -> k in @quiet_only and changed.(k, v) end)
+
+    other? =
+      Enum.any?(changes, fn {k, v} ->
+        k in @restart and k not in @quiet_only and changed.(k, v)
+      end)
+
+    cond do
+      opts[:restart] == :when_quiet -> {:ok, :quiet}
+      quiet? and other? -> {:error, {:set_alone, @quiet_only}}
+      quiet? -> {:ok, :quiet}
+      true -> {:ok, :now}
     end
   end
 

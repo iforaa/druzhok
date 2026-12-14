@@ -329,6 +329,31 @@ defmodule Druzhok.RemindersTest do
       assert e2 != e1
     end
 
+    test "a retry of a one-shot now under a minute ahead returns the row it made", %{inst: inst} do
+      at = DateTime.utc_now() |> DateTime.add(30, :second) |> DateTime.truncate(:second)
+      local = at |> DateTime.shift_zone!("Europe/Moscow") |> DateTime.to_iso8601()
+
+      r =
+        row(%{
+          instance_id: inst.id,
+          text: "Позвонить маме",
+          schedule: local,
+          next_at: %{at | microsecond: {0, 6}}
+        })
+
+      assert {:ok, _, %{id: id}} = add(inst, args(%{"at" => DateTime.to_iso8601(at)}))
+      assert id == r.id
+      assert count(inst) == 1
+
+      # Without such a row the same time is still refused.
+      assert {:error, text} =
+               capture_log_result(fn ->
+                 add(inst, args(%{"text" => "Другое", "at" => DateTime.to_iso8601(at)}))
+               end)
+
+      assert text =~ "меньше чем через минуту"
+    end
+
     test "nothing is stored once 20 s passed since the request came in", %{inst: inst} do
       late = System.monotonic_time(:millisecond) - 20_001
       assert {:error, text} = capture_log_result(fn -> add(inst, args(), started_ms: late) end)
@@ -661,6 +686,36 @@ defmodule Druzhok.RemindersTest do
       assert length(sends(tg)) == 5
     end
 
+    test "a retry delay counts from that row's own send, not the pass's start", %{
+      inst: inst,
+      tg: tg
+    } do
+      r = row(%{instance_id: inst.id})
+
+      Bypass.stub(tg.bypass, "POST", "/:bot/sendMessage", fn conn ->
+        Process.sleep(400)
+
+        Plug.Conn.resp(
+          conn,
+          429,
+          ~s({"ok":false,"error_code":429,"parameters":{"retry_after":7}})
+        )
+      end)
+
+      now = DateTime.utc_now()
+      capture_log(fn -> Reminders.send_due(now) end)
+      assert DateTime.diff(reload(r).next_at, now, :millisecond) >= 7_400
+    end
+
+    test "a pass that takes a whole batch says :full", %{inst: inst} do
+      Application.put_env(:druzhok, :reminders_batch, 2)
+      on_exit(fn -> Application.delete_env(:druzhok, :reminders_batch) end)
+      for _ <- 1..3, do: row(%{instance_id: inst.id})
+      assert Reminders.send_due() == :full
+      assert Reminders.send_due() == 1
+      assert Reminders.send_due() == 0
+    end
+
     test "429 without retry_after waits 60 s; a recurring row moves on after 5 tries", %{
       inst: inst,
       tg: tg
@@ -972,6 +1027,30 @@ defmodule Druzhok.RemindersTest do
                })
 
       assert Repo.get!(Instance, inst.id).reminders_enabled
+      assert updated.settings_path == :quiet
+
+      assert {:ok, live, false} =
+               Druzhok.BotSettings.update(inst.name, %{"sleep_enabled" => "false"})
+
+      assert live.settings_path == :now
+    end
+
+    test "a mixed set is refused before anything is touched: sites stay up", %{inst: inst} do
+      stub = Druzhok.RuocStub.start()
+
+      Repo.update_all(from(i in Instance, where: i.id == ^inst.id),
+        set: [website_hosting_enabled: true]
+      )
+
+      assert {:error, {:set_alone, [:reminders_enabled]}} =
+               Druzhok.BotSettings.update(inst.name, %{
+                 "reminders_enabled" => "false",
+                 "website_hosting_enabled" => "false"
+               })
+
+      assert Druzhok.RuocStub.calls(stub, "GET /v1/sites") == []
+      assert Druzhok.RuocStub.calls(stub, "DELETE /v1/sites/:site") == []
+      assert Repo.get!(Instance, inst.id).website_hosting_enabled
     end
 
     test "ops/druzhok set / show / reminders", %{inst: inst} do
