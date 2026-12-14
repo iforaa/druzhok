@@ -44,6 +44,7 @@ defmodule Druzhok.Reminders do
   @max_fail_streak 3
   @default_retry_s 60
   @batch 200
+  @row_timeout_ms 30_000
   @default_tz "Europe/Moscow"
   @unknown "не знаем, дошло ли"
 
@@ -639,21 +640,27 @@ defmodule Druzhok.Reminders do
 
   @doc """
   One poller pass: claim and send every due row of a bot that is active and
-  not being deleted (spec §5). Each row is claimed with its own conditional
-  update, so a row is sent at most once per due time. Returns `:full` when the
-  pass claimed and handled a whole batch (more may be due: the poller runs again at once),
-  else how many rows it took.
+  not being deleted (spec §5). A claim is an optimistic lock on the row as the
+  pass read it (`next_at`, `due_at`, `tries`, `sent_count`, the previous claim)
+  and sets a fresh `claim_token`; every mark is conditional on that token, so a
+  stale pass can neither claim nor mark, and a row is sent at most once per
+  due time. Each row's work is bounded (`:reminders_send_timeout_ms`, 30 s,
+  well under the 2-minute lease); one cut off keeps its claim, and the lease
+  recovery counts it as maybe delivered. Returns `:full` when the pass claimed
+  and handled a whole batch (more may be due: the poller runs again at once),
+  else how many rows it handled.
   """
   def send_due(now \\ DateTime.utc_now()) do
     now = usec(now)
     cutoff = DateTime.add(now, -@lease_s, :second)
     batch = Application.get_env(:druzhok, :reminders_batch, @batch)
+    row_timeout = Application.get_env(:druzhok, :reminders_send_timeout_ms, @row_timeout_ms)
     # Each row's own time: `now` plus what the pass has taken so far, so a retry
     # delay or a next time counts from that row's send, not the pass's start.
     started = System.monotonic_time(:millisecond)
 
     clock = fn ->
-      DateTime.add(now, System.monotonic_time(:millisecond) - started, :millisecond)
+      usec(DateTime.add(now, System.monotonic_time(:millisecond) - started, :millisecond))
     end
 
     from(r in Reminder,
@@ -665,31 +672,37 @@ defmodule Druzhok.Reminders do
           i.active == true and i.delete_requested == false,
       order_by: r.next_at,
       limit: ^batch,
-      select: {r, i}
+      select: r
     )
     |> Repo.all()
-    |> Task.async_stream(fn {r, i} -> process(r, i, clock) end,
+    |> Task.async_stream(&process_row(&1, clock),
       max_concurrency: 8,
       ordered: false,
-      timeout: :infinity
+      timeout: row_timeout,
+      on_timeout: :kill_task
     )
-    # Only rows claimed and marked count: a row whose claim was lost, or whose
-    # pass crashed, never makes the poller run again without its pause.
-    |> Enum.count(&match?({:ok, {_n, _}}, &1))
+    # Only rows claimed and marked count: a lost claim, a crash or a send cut
+    # off never makes the poller run again without its pause.
+    |> Enum.count(&match?({:ok, {1, _}}, &1))
     |> then(&if(&1 >= batch, do: :full, else: &1))
   end
 
-  defp process(%Reminder{} = r, %Instance{} = inst, clock) do
-    now = usec(clock.())
+  @doc false
+  # One row as a pass read it (`r` may be stale: the claim decides). `clock`
+  # gives the row's own time; a DateTime is a fixed one (tests).
+  def process_row(%Reminder{} = r, %DateTime{} = now), do: process_row(r, fn -> usec(now) end)
+
+  def process_row(%Reminder{} = r, clock) when is_function(clock, 0) do
+    now = clock.()
     due = due_for(r, now)
 
     case claim(r, due, now) do
-      {:ok, claimed} -> handle(claimed, r.claimed_at, inst, now, clock)
+      {:ok, claimed} -> handle(claimed, r.claimed_at, now, clock)
       :lost -> :lost
     end
   rescue
     e ->
-      Logger.error("[reminders] #{inst.name} ##{r.id} pass crashed: #{crash_class(e)}")
+      Logger.error("[reminders] ##{r.id} pass crashed: #{crash_class(e)}")
       :crashed
   end
 
@@ -705,30 +718,48 @@ defmodule Druzhok.Reminders do
     bots =
       from(i in Instance, where: i.active == true and i.delete_requested == false, select: i.id)
 
+    cutoff = DateTime.add(now, -@lease_s, :second)
+
     q =
       from(x in Reminder,
         where:
-          x.id == ^r.id and x.state == "active" and x.next_at <= ^now and
+          x.id == ^r.id and x.state == "active" and x.next_at == ^r.next_at and
+            x.next_at <= ^now and x.tries == ^r.tries and x.sent_count == ^r.sent_count and
             x.instance_id in subquery(bots)
       )
+      |> same(:due_at, r.due_at)
+      |> same(:claim_token, r.claim_token)
 
     q =
       case r.claimed_at do
         nil -> where(q, [x], is_nil(x.claimed_at))
-        at -> where(q, [x], x.claimed_at == ^at)
+        at -> where(q, [x], x.claimed_at == ^at and x.claimed_at < ^cutoff)
       end
 
-    case Repo.update_all(q, set: [claimed_at: now, due_at: due, updated_at: now]) do
-      {1, _} -> {:ok, %{r | claimed_at: now, due_at: due}}
+    token = Base.url_encode64(:crypto.strong_rand_bytes(12), padding: false)
+
+    case Repo.update_all(q,
+           set: [claimed_at: now, claim_token: token, due_at: due, updated_at: now]
+         ) do
+      {1, _} -> {:ok, %{r | claimed_at: now, claim_token: token, due_at: due}}
       _ -> :lost
     end
   end
 
-  defp handle(r, previous_claim, inst, now, clock) do
+  defp same(q, field, nil), do: where(q, [x], is_nil(field(x, ^field)))
+  defp same(q, field, value), do: where(q, [x], field(x, ^field) == ^value)
+
+  defp handle(r, previous_claim, now, clock) do
     late = DateTime.diff(now, r.due_at, :second)
+    # The bot as it is now, not as the pass read it.
+    inst = Repo.get(Instance, r.instance_id)
 
     cond do
-      # A lease that expired with no mark: a crash mid-send. Maybe delivered.
+      inst == nil or inst.active != true or inst.delete_requested == true ->
+        # Stopped or deleting since the pass read it: the row waits.
+        release(r)
+
+      # A lease that expired with no mark: a crash or a cut-off send. Maybe delivered.
       previous_claim != nil ->
         log(inst, r, "lease expired, counted as sent")
         counted(r, now, @unknown)
@@ -737,7 +768,8 @@ defmodule Druzhok.Reminders do
         log(inst, r, "missed by #{div(late, 3600)} h")
         mark(r, failed(r, now, "пропущено"))
 
-      r.kind == "every" and r.tries == 0 and late >= @catch_up_s ->
+      # Retries too: an occurrence over 1 h old is not sent any more.
+      r.kind == "every" and late >= @catch_up_s ->
         log(inst, r, "missed by #{div(late, 60)} min, skipped")
         mark(r, advance(r, now, last_error: "пропущено"))
 
@@ -750,12 +782,18 @@ defmodule Druzhok.Reminders do
     end
   end
 
+  defp release(r) do
+    from(x in Reminder, where: x.id == ^r.id and x.claim_token == ^r.claim_token)
+    |> Repo.update_all(set: [claimed_at: nil, claim_token: nil])
+  end
+
   defp deliver(r, inst, clock) do
     opts = if r.thread_id, do: %{message_thread_id: thread(r.thread_id)}, else: %{}
 
     outcome =
       try do
-        API.send_message(inst.telegram_token, r.chat_id, "⏰ " <> r.text, opts) |> outcome()
+        API.send_message_status(inst.telegram_token, r.chat_id, "⏰ " <> r.text, opts)
+        |> outcome()
       rescue
         _ -> {:unknown, "crash"}
       catch
@@ -763,7 +801,7 @@ defmodule Druzhok.Reminders do
       end
 
     # After the send: a retry waits from here, the next time is the first after it.
-    now = usec(clock.())
+    now = clock.()
 
     case outcome do
       :ok ->
@@ -795,6 +833,7 @@ defmodule Druzhok.Reminders do
             tries: tries,
             next_at: DateTime.add(now, after_s, :second),
             claimed_at: nil,
+            claim_token: nil,
             updated_at: now
           )
         end
@@ -820,9 +859,13 @@ defmodule Druzhok.Reminders do
     end
   end
 
-  # Maybe delivered: counts as sent, never sent again.
+  # Maybe delivered: counts as sent (so not a refusal in a row), never sent again.
   defp counted(r, now, error),
-    do: mark(r, advance(r, now, sent: true, last_error: error) ++ [last_sent_at: now])
+    do:
+      mark(
+        r,
+        advance(r, now, sent: true, last_error: error) ++ [last_sent_at: now, fail_streak: 0]
+      )
 
   defp thread(t) do
     case Integer.parse(t) do
@@ -839,6 +882,11 @@ defmodule Druzhok.Reminders do
   # `{:unknown, why}`, which may have been delivered.
   def outcome({:ok, _}), do: :ok
   def outcome({:error, :no_token}), do: {:refused, "нет токена"}
+
+  # The HTTP status decides (`API.send_message_status/4`), whatever the body says.
+  def outcome({:error, {:http, 429, body}}), do: {:retry, retry_after(telegram_body(body)), "429"}
+  def outcome({:error, {:http, status, _}}) when status in 400..499, do: {:refused, status}
+  def outcome({:error, {:http, status, _}}), do: {:unknown, "http #{status}"}
 
   def outcome({:error, %{__struct__: s, reason: reason}})
       when s in [Mint.TransportError, Finch.TransportError] do
@@ -883,8 +931,9 @@ defmodule Druzhok.Reminders do
 
   defp telegram_body(_), do: nil
 
-  defp retry_after(%{"parameters" => %{"retry_after" => s}}) when is_integer(s) and s > 0,
-    do: min(s, 3600)
+  # Telegram's own value, uncapped: the lateness rules decide whether the
+  # retry is still worth sending when it comes.
+  defp retry_after(%{"parameters" => %{"retry_after" => s}}) when is_integer(s) and s > 0, do: s
 
   defp retry_after(_), do: @default_retry_s
 
@@ -902,6 +951,7 @@ defmodule Druzhok.Reminders do
       due_at: nil,
       tries: 0,
       claimed_at: nil,
+      claim_token: nil,
       updated_at: now
     ]
 
@@ -919,15 +969,17 @@ defmodule Druzhok.Reminders do
       due_at: nil,
       tries: 0,
       claimed_at: nil,
+      claim_token: nil,
       updated_at: now
     ]
 
   # Only the claim that is still ours, on a row still active (a cancel wins).
+  # A mark that finds no such row changes nothing.
   defp mark(r, fields) do
     fields = Keyword.new(fields)
 
     from(x in Reminder,
-      where: x.id == ^r.id and x.claimed_at == ^r.claimed_at and x.state == "active"
+      where: x.id == ^r.id and x.claim_token == ^r.claim_token and x.state == "active"
     )
     |> Repo.update_all(set: fields)
   end

@@ -15,6 +15,38 @@ defmodule Druzhok.Telegram.API do
     call(token, "sendMessage", Map.merge(%{chat_id: chat_id, text: text}, opts))
   end
 
+  @doc """
+  `send_message/4` keeping the HTTP status of a refusal: `{:ok, result}`,
+  `{:error, {:http, status, body}}` for a non-200 answer (body as sent),
+  `{:error, map}` for a 200 with `ok: false`, `{:error, transport}` when no
+  answer came. `receive_timeout` bounds each read, not the whole call.
+  Plain reminders (`Druzhok.Reminders`) classify by the status first.
+  """
+  def send_message_status(token, chat_id, text, opts \\ %{}, timeout \\ 35_000)
+  def send_message_status(nil, _, _, _, _), do: {:error, :no_token}
+
+  def send_message_status(token, chat_id, text, opts, timeout) do
+    body = Jason.encode!(Map.merge(%{chat_id: chat_id, text: text}, opts))
+
+    headers = [{"content-type", "application/json"}]
+
+    case Finch.build(:post, bot_url(token, "sendMessage"), headers, body)
+         |> Finch.request(Druzhok.Finch, receive_timeout: timeout) do
+      {:ok, %{status: 200, body: resp}} ->
+        case Jason.decode(resp) do
+          {:ok, %{"ok" => true, "result" => result}} -> {:ok, result}
+          {:ok, %{} = other} -> {:error, other}
+          _ -> {:error, {:http, 200, resp}}
+        end
+
+      {:ok, %{status: status, body: resp}} ->
+        {:error, {:http, status, resp}}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
   def delete_message(token, chat_id, message_id) do
     call(token, "deleteMessage", %{chat_id: chat_id, message_id: message_id})
   end

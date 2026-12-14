@@ -3,7 +3,8 @@ defmodule Druzhok.Reminders.Poller do
   Sends due plain reminders (`Druzhok.Reminders.send_due/1`) every 15 s, the
   first pass right after boot, so rows due while druzhok was down are picked up
   (late ones by the lateness rules there). The next pass is scheduled when one
-  ends, so two never overlap; a pass that took a whole batch (`:full`) is
+  ends, and a node-wide lock keeps a pass left over from a crashed poller from
+  overlapping a new one; a pass that took a whole batch (`:full`) is
   followed at once, until one comes back short. Runs in druzhok.service only
   (`Druzhok.Application`): a one-off BEAM must not send.
   """
@@ -62,8 +63,17 @@ defmodule Druzhok.Reminders.Poller do
   defp class(_), do: "crash"
 
   # `config :druzhok, :reminders_pass` stands in for send_due/0 in tests.
-  defp pass do
-    Application.get_env(:druzhok, :reminders_pass, &Druzhok.Reminders.send_due/0).()
+  # One pass at a time on this node: a pass outlives a poller that crashed
+  # (the task is not linked), so a restarted poller's pass waits its turn and
+  # comes back `:busy` (the poller pauses as usual).
+  @doc false
+  def pass do
+    fun = Application.get_env(:druzhok, :reminders_pass, &Druzhok.Reminders.send_due/0)
+
+    case :global.trans({{__MODULE__, :pass}, self()}, fun, [node()], 0) do
+      :aborted -> :busy
+      result -> result
+    end
   rescue
     e -> Logger.error("[reminders] poller pass crashed: #{inspect(e.__struct__)}")
   end

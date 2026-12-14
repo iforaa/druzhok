@@ -12,7 +12,8 @@ defmodule Druzhok.Reminders.Reminder do
   `due_at` is the occurrence being sent, set at claim and kept while a retry
   moves `next_at`; `tries` counts attempts at it; `fail_streak` occurrences in
   a row Telegram refused. `times_left` nil = no limit; `times_left + sent_count`
-  is the `times` asked for. `claimed_at` is the poller's 2-minute lease.
+  is the `times` asked for. `claimed_at` is the poller's 2-minute lease and
+  `claim_token` the claim's own token: every mark is conditional on it.
   """
 
   use Ecto.Schema
@@ -38,6 +39,7 @@ defmodule Druzhok.Reminders.Reminder do
     field(:last_sent_at, :utc_datetime_usec)
     field(:last_error, :string)
     field(:claimed_at, :utc_datetime_usec)
+    field(:claim_token, :string)
     timestamps(type: :utc_datetime_usec, inserted_at: :created_at)
   end
 end

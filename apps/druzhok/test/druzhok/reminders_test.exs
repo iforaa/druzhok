@@ -1015,6 +1015,240 @@ defmodule Druzhok.RemindersTest do
 
   # --- panel ------------------------------------------------------------------
 
+  # Telegram that accepts the connection, reads the request and then waits:
+  # each accepted connection is handed to the test as `{:tg_conn, holder}`;
+  # `send(holder, :close)` drops it with no answer.
+  defp silent_telegram do
+    {:ok, listen} = :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true])
+    {:ok, port} = :inet.port(listen)
+    me = self()
+
+    acceptor =
+      spawn(fn ->
+        Stream.repeatedly(fn -> :gen_tcp.accept(listen) end)
+        |> Enum.each(fn
+          {:ok, sock} ->
+            holder =
+              spawn(fn ->
+                receive do
+                  :go -> :ok
+                end
+
+                _ = :gen_tcp.recv(sock, 0)
+                send(me, {:tg_conn, self()})
+
+                receive do
+                  :close -> :gen_tcp.close(sock)
+                end
+              end)
+
+            :gen_tcp.controlling_process(sock, holder)
+            send(holder, :go)
+
+          _ ->
+            exit(:normal)
+        end)
+      end)
+
+    prev = Application.get_env(:druzhok, :telegram_api_base)
+    Application.put_env(:druzhok, :telegram_api_base, "http://127.0.0.1:#{port}")
+
+    restore = fn -> Application.put_env(:druzhok, :telegram_api_base, prev) end
+
+    on_exit(fn ->
+      Process.exit(acceptor, :kill)
+      :gen_tcp.close(listen)
+    end)
+
+    restore
+  end
+
+  describe "send path: claims, timeouts, fresh owner" do
+    test "a stale snapshot cannot claim: the row sent meanwhile is not sent again", %{
+      inst: inst,
+      tg: tg
+    } do
+      r =
+        row(%{
+          instance_id: inst.id,
+          kind: "every",
+          schedule: "every 1 hours",
+          next_at: ~U[2026-12-14 06:00:00.000000Z]
+        })
+
+      now = ~U[2026-12-14 06:00:01.000000Z]
+      assert Reminders.send_due(now) == 1
+      assert Reminders.process_row(r, now) == :lost
+      assert length(sends(tg)) == 1
+
+      # Same next_at but tried once meanwhile (another pass's 429): still lost.
+      two = row(%{instance_id: inst.id, next_at: ~U[2026-12-14 05:59:00.000000Z]})
+      Repo.update_all(from(x in Reminder, where: x.id == ^two.id), set: [tries: 1])
+      assert Reminders.process_row(two, now) == :lost
+      assert length(sends(tg)) == 1
+    end
+
+    test "a mark after the claim was taken over changes nothing", %{inst: inst, tg: tg} do
+      restore = silent_telegram()
+      r = row(%{instance_id: inst.id})
+      task = Task.async(fn -> capture_log(fn -> Reminders.send_due() end) end)
+      assert_receive {:tg_conn, holder}, 2_000
+
+      # Another claim took the row while our send hung.
+      Repo.update_all(from(x in Reminder, where: x.id == ^r.id), set: [claim_token: "other"])
+      send(holder, :close)
+      Task.await(task)
+      restore.()
+
+      r1 = reload(r)
+      assert {r1.state, r1.claim_token, r1.sent_count} == {"active", "other", 0}
+      assert sends(tg) == []
+    end
+
+    test "a send that hangs is cut off; the pass ends and the next ones run", %{
+      inst: inst,
+      tg: tg
+    } do
+      Application.put_env(:druzhok, :reminders_send_timeout_ms, 300)
+      on_exit(fn -> Application.delete_env(:druzhok, :reminders_send_timeout_ms) end)
+      restore = silent_telegram()
+      r = row(%{instance_id: inst.id})
+      now = DateTime.utc_now()
+
+      started = System.monotonic_time(:millisecond)
+      assert Reminders.send_due(now) == 0
+      assert System.monotonic_time(:millisecond) - started < 2_000
+      assert_received {:tg_conn, _}
+
+      # Left to the lease: claimed, not marked.
+      r1 = reload(r)
+      assert r1.state == "active" and r1.claimed_at != nil and r1.sent_count == 0
+
+      # The next pass inside the lease leaves it alone ...
+      assert Reminders.send_due(DateTime.add(now, 60, :second)) == 0
+      restore.()
+
+      # ... and after it, counts it as maybe delivered without sending.
+      capture_log(fn -> Reminders.send_due(DateTime.add(now, 180, :second)) end)
+      r2 = reload(r)
+      assert {r2.state, r2.last_error, r2.claim_token} == {"done", "не знаем, дошло ли", nil}
+      assert sends(tg) == []
+    end
+
+    test "the bot is read again at claim time: a new owner fails the row unsent", %{
+      inst: inst,
+      tg: tg
+    } do
+      r = row(%{instance_id: inst.id})
+      # Changed after the pass read the row.
+      Repo.update_all(from(i in Instance, where: i.id == ^inst.id), set: [owner_telegram_id: 999])
+      capture_log(fn -> Reminders.process_row(r, DateTime.utc_now()) end)
+      assert sends(tg) == []
+      assert {reload(r).state, reload(r).last_error} == {"failed", "владелец бота сменился"}
+
+      # Stopped after the pass read the row: not claimed, waits.
+      two = row(%{instance_id: inst.id, chat_id: 999})
+      Repo.update_all(from(i in Instance, where: i.id == ^inst.id), set: [active: false])
+      assert Reminders.process_row(two, DateTime.utc_now()) == :lost
+      assert {reload(two).state, reload(two).claimed_at} == {"active", nil}
+    end
+
+    test "retries obey the lateness rules too", %{inst: inst, tg: tg} do
+      now = ~U[2026-12-14 08:30:00.000000Z]
+
+      every =
+        row(%{
+          instance_id: inst.id,
+          kind: "every",
+          schedule: "daily 09:00",
+          tries: 2,
+          due_at: ~U[2026-12-14 06:00:00.000000Z],
+          next_at: ~U[2026-12-14 08:29:00.000000Z]
+        })
+
+      once =
+        row(%{
+          instance_id: inst.id,
+          tries: 1,
+          due_at: DateTime.add(now, -25 * 3600, :second),
+          next_at: DateTime.add(now, -60, :second)
+        })
+
+      capture_log(fn -> Reminders.send_due(now) end)
+      assert sends(tg) == []
+      e = reload(every)
+
+      assert {e.state, e.tries, e.sent_count, e.last_error, e.next_at} ==
+               {"active", 0, 0, "пропущено", ~U[2026-12-15 06:00:00.000000Z]}
+
+      assert {reload(once).state, reload(once).last_error} == {"failed", "пропущено"}
+    end
+
+    test "a maybe-delivered send resets the refusal streak", %{inst: inst, tg: tg} do
+      r =
+        row(%{
+          instance_id: inst.id,
+          kind: "every",
+          schedule: "daily 09:00",
+          fail_streak: 2,
+          next_at: ~U[2026-12-14 06:00:00.000000Z]
+        })
+
+      reply_next(tg, 502, "Bad Gateway")
+      capture_log(fn -> Reminders.send_due(~U[2026-12-14 06:00:01.000000Z]) end)
+      assert {reload(r).state, reload(r).fail_streak} == {"active", 0}
+    end
+
+    test "the HTTP status decides, whatever the body says", %{inst: inst, tg: tg} do
+      now = DateTime.utc_now()
+      a = row(%{instance_id: inst.id})
+      reply_next(tg, 429, "Too Many Requests")
+      capture_log(fn -> Reminders.send_due(now) end)
+      assert reload(a).tries == 1
+      assert DateTime.diff(reload(a).next_at, now) in 60..62
+      Repo.delete_all(from(x in Reminder, where: x.id == ^a.id))
+
+      b = row(%{instance_id: inst.id})
+      reply_next(tg, 403, "Forbidden")
+      capture_log(fn -> Reminders.send_due() end)
+      assert {reload(b).state, reload(b).last_error} == {"failed", "Telegram отказал (403)"}
+
+      c = row(%{instance_id: inst.id})
+      reply_next(tg, 502, ~s({"ok":false,"error_code":429,"parameters":{"retry_after":5}}))
+      capture_log(fn -> Reminders.send_due() end)
+      assert {reload(c).state, reload(c).last_error} == {"done", "не знаем, дошло ли"}
+      assert length(sends(tg)) == 3
+
+      big = ~s({"ok":false,"error_code":429,"parameters":{"retry_after":7200}})
+      assert {:retry, 7200, "429"} = Reminders.outcome({:error, {:http, 429, big}})
+      assert {:retry, 60, "429"} = Reminders.outcome({:error, {:http, 429, "x"}})
+      assert {:refused, 404} = Reminders.outcome({:error, {:http, 404, "x"}})
+      assert {:unknown, "http 503"} = Reminders.outcome({:error, {:http, 503, big}})
+
+      assert {:retry, 7200, "429"} =
+               Reminders.outcome(
+                 {:error, %{"error_code" => 429, "parameters" => %{"retry_after" => 7200}}}
+               )
+    end
+
+    test "a mark that hits no row does not count toward a full pass", %{inst: inst} do
+      Application.put_env(:druzhok, :reminders_batch, 1)
+      on_exit(fn -> Application.delete_env(:druzhok, :reminders_batch) end)
+      row(%{instance_id: inst.id})
+      row(%{instance_id: inst.id})
+
+      # Every mark loses (the claim's token is never cleared).
+      Repo.query!("""
+      CREATE TRIGGER reminders_test_lose_mark BEFORE UPDATE OF claim_token ON reminders
+      WHEN NEW.claim_token IS NULL AND OLD.claim_token IS NOT NULL BEGIN SELECT RAISE(IGNORE); END
+      """)
+
+      on_exit(fn -> Repo.query!("DROP TRIGGER IF EXISTS reminders_test_lose_mark") end)
+
+      assert Reminders.send_due() == 0
+    end
+  end
+
   test "panel_jobs: active and failed ones in the job shape, marked", %{inst: inst} do
     a =
       row(%{

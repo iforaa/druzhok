@@ -47,6 +47,41 @@ defmodule Druzhok.Reminders.PollerTest do
     refute_receive {:pass, _}, 300
   end
 
+  test "one pass at a time: a pass left from a crashed poller makes the new one wait" do
+    Application.put_env(:druzhok, :reminders_pass, fn -> 7 end)
+    on_exit(fn -> Application.delete_env(:druzhok, :reminders_pass) end)
+    me = self()
+
+    holder =
+      spawn(fn ->
+        :global.trans(
+          {{Druzhok.Reminders.Poller, :pass}, self()},
+          fn ->
+            send(me, :held)
+
+            receive do
+              :done -> :ok
+            end
+          end,
+          [node()],
+          0
+        )
+      end)
+
+    assert_receive :held
+    assert Druzhok.Reminders.Poller.pass() == :busy
+    send(holder, :done)
+    Process.sleep(50)
+    assert Druzhok.Reminders.Poller.pass() == 7
+  end
+
+  test "a pass that keeps coming back busy or crashing never stops the poller" do
+    start([:busy, :busy], 20)
+    assert_receive {:pass, _}, 1_000
+    assert_receive {:pass, _}, 1_000
+    assert_receive {:pass, _}, 1_000
+  end
+
   test "it is off in tests and one-off BEAMs" do
     assert Application.get_env(:druzhok, :reminders_poller) == false
     refute Process.whereis(Druzhok.Reminders.Poller)
