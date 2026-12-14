@@ -15,6 +15,86 @@ defmodule Druzhok.Telegram.API do
     call(token, "sendMessage", Map.merge(%{chat_id: chat_id, text: text}, opts))
   end
 
+  @doc """
+  `send_message/4` keeping the HTTP status of a refusal: `{:ok, result}`,
+  `{:error, {:http, status, body}}` for a non-200 answer (body as sent),
+  `{:error, map}` for a 200 with `ok: false`, `{:error, transport}` when no
+  answer came, `{:error, {:not_sent, why}}` for the known cases where Finch
+  had no connection (no pool, pool checkout timeout or exit): nothing went
+  out. Other failures raise or exit; `Druzhok.Reminders` decides by phase.
+  Options: `:finch` (default `Druzhok.Finch`), `:receive_timeout` (35 s, each
+  read), `:pool_timeout` (5 s).
+  Plain reminders (`Druzhok.Reminders`) classify by the status first.
+  """
+  def send_message_status(token, chat_id, text, params \\ %{}, opts \\ [])
+  def send_message_status(nil, _, _, _, _), do: {:error, :no_token}
+
+  def send_message_status(token, chat_id, text, params, opts) do
+    body = Jason.encode!(Map.merge(%{chat_id: chat_id, text: text}, params))
+    headers = [{"content-type", "application/json"}]
+    finch = Keyword.get(opts, :finch, Druzhok.Finch)
+
+    request_opts = [
+      receive_timeout: Keyword.get(opts, :receive_timeout, 35_000),
+      pool_timeout: Keyword.get(opts, :pool_timeout, 5_000)
+    ]
+
+    case Finch.build(:post, bot_url(token, "sendMessage"), headers, body)
+         |> Finch.request(finch, request_opts) do
+      {:ok, %{status: 200, body: resp}} ->
+        case Jason.decode(resp) do
+          {:ok, %{"ok" => true, "result" => result}} -> {:ok, result}
+          {:ok, %{} = other} -> {:error, other}
+          _ -> {:error, {:http, 200, resp}}
+        end
+
+      {:ok, %{status: status, body: resp}} ->
+        {:error, {:http, status, resp}}
+
+      # Finch found no pool to check a connection out of.
+      {:error, %Finch.Error{reason: :pool_not_available}} ->
+        {:error, {:not_sent, :pool_not_available}}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  rescue
+    # Finch 0.24's pool checkout timeout.
+    e in RuntimeError ->
+      if String.starts_with?(Exception.message(e), "Finch was unable to provide a connection"),
+        do: {:error, {:not_sent, :pool_timeout}},
+        else: reraise(e, __STACKTRACE__)
+
+    # This Finch instance not running: its own registry is unknown.
+    e in ArgumentError ->
+      finch = Keyword.get(opts, :finch, Druzhok.Finch)
+
+      if e.message == "unknown registry: " <> inspect(finch),
+        do: {:error, {:not_sent, :no_finch}},
+        else: reraise(e, __STACKTRACE__)
+
+    # Starting the host's pool found Finch's supervisor registry gone.
+    e in CaseClauseError ->
+      finch = Keyword.get(opts, :finch, Druzhok.Finch)
+      registry = "unknown registry: " <> inspect(:"#{finch}.SupervisorRegistry")
+
+      case e.term do
+        {:error, {%ArgumentError{message: ^registry}, _}} -> {:error, {:not_sent, :no_finch}}
+        _ -> reraise(e, __STACKTRACE__)
+      end
+  catch
+    # NimblePool's checkout call failed (pool dead or gone): no connection yet.
+    # Anything after the checkout stays a plain error (maybe delivered).
+    :exit, {_, {NimblePool, :checkout, _}} ->
+      {:error, {:not_sent, :checkout}}
+
+    # Starting the host's pool found Finch's pool supervisor gone.
+    :exit, {:noproc, {GenServer, :call, [sup | _]}} = reason ->
+      if sup == :"#{Keyword.get(opts, :finch, Druzhok.Finch)}.PoolSupervisor",
+        do: {:error, {:not_sent, :no_finch}},
+        else: exit(reason)
+  end
+
   def delete_message(token, chat_id, message_id) do
     call(token, "deleteMessage", %{chat_id: chat_id, message_id: message_id})
   end

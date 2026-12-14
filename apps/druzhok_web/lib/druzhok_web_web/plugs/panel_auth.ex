@@ -3,7 +3,8 @@ defmodule DruzhokWebWeb.Plugs.PanelAuth do
   Authenticates a bot panel API request (bot panel spec, "Authentication"),
   after `Plugs.Edge`: rate limit per client IP, Telegram's init data (Ed25519
   signature and bot-token HMAC, `Druzhok.Panel.InitData`), freshness, the
-  bot's owner, the cabinet not switched off. Assigns `:instance`.
+  bot's owner, the cabinet not switched off. Assigns `:instance` and
+  `:panel_owner` (the authenticated owner's Telegram id).
 
   Errors use ruoc's envelope, `{"error": {"type", "message"}}`, so the page's
   shared `api.ts` reads both APIs the same way.
@@ -24,7 +25,10 @@ defmodule DruzhokWebWeb.Plugs.PanelAuth do
          {:ok, who} <- verify(init_data, bot_id, inst),
          :ok <- owner(inst, who),
          :ok <- cabinet_on(inst) do
-      conn |> assign(:instance, inst) |> assign(:auth_date, who.auth_date)
+      conn
+      |> assign(:instance, inst)
+      |> assign(:auth_date, who.auth_date)
+      |> assign(:panel_owner, who.user_id)
     else
       {:error, status, type, message} -> error(conn, status, type, message)
     end

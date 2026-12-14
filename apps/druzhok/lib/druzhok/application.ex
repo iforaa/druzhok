@@ -22,6 +22,14 @@ defmodule Druzhok.Application do
         [
           {Finch, name: Druzhok.Finch},
           {Finch, name: Druzhok.LocalFinch},
+          # Plain reminder sends only (`Druzhok.Reminders`): above its 8 workers,
+          # so a send never queues behind other Telegram calls. HTTP/1 only:
+          # the not-sent cases (`Telegram.API.send_message_status/5`) are its pool's.
+          # Adds of plain reminders under way, per bot (`Druzhok.Reminders`).
+          Druzhok.Reminders.Pending,
+          {Finch,
+           name: Druzhok.Reminders.Finch,
+           pools: %{default: [size: 16, count: 1, protocols: [:http1]]}},
           # Site uploads (Ruoc.Client.put_stream), each holding one for minutes.
           {Finch, name: Druzhok.UploadFinch, pools: %{default: [size: 8, count: 1]}},
           Druzhok.Fetch.Worker,
@@ -34,6 +42,8 @@ defmodule Druzhok.Application do
           Druzhok.Speech.Jobs,
           # A song's submit after the owner's «Оплатить» (Druzhok.Music.pay/2).
           {Task.Supervisor, name: Druzhok.Music.TaskSup},
+          # Plain reminders: the gate's classifier call and the poller's passes.
+          {Task.Supervisor, name: Druzhok.Reminders.TaskSup},
           # Long polls of GET /hooks/events waiting for a bot's song note (Druzhok.Music.Notes).
           {Registry, keys: :duplicate, name: Druzhok.Music.NoteWaiters},
           # The owners' last recordings, for a song «по записи» (the webhook keeps them).
@@ -58,7 +68,7 @@ defmodule Druzhok.Application do
   defp manager_bot do
     if Application.get_env(:druzhok, :manager_bot, true) do
       # Songs (Druzhok.Music): one poller, or a one-off BEAM would deliver twice.
-      [Druzhok.ManagerBot, check_scripts(), sweep_docs_jobs(), sweep_audio_jobs()] ++ music_poller() ++ backfill() ++ app_watcher()
+      [Druzhok.ManagerBot, check_scripts(), sweep_docs_jobs(), sweep_audio_jobs()] ++ music_poller() ++ reminders_poller() ++ backfill() ++ app_watcher()
     else
       []
     end
@@ -70,6 +80,11 @@ defmodule Druzhok.Application do
 
   defp music_poller do
     if Application.get_env(:druzhok, :music_poller, true), do: [Druzhok.Music.Poller], else: []
+  end
+
+  # Plain reminders (Druzhok.Reminders): one sender, or a one-off BEAM would send twice.
+  defp reminders_poller do
+    if Application.get_env(:druzhok, :reminders_poller, true), do: [Druzhok.Reminders.Poller], else: []
   end
 
   # Job dirs a crash left (Druzhok.Docs). Only in druzhok.service: a one-off

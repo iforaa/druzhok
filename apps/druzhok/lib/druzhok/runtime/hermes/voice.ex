@@ -374,6 +374,7 @@ defmodule Druzhok.Runtime.Hermes.Voice do
         "Не отвечай про тариф и лимиты, не проверив их. " <>
         "Оплата и смена тарифа — только в «Кабинете». Цены тарифов называть можно; баланс и кредиты — никогда. " <>
         "О провайдерах не говори.",
+      reminders_rule(instance),
       "Стиль:\n" <> String.trim_trailing(@style),
       language_rule(instance),
       """
@@ -486,9 +487,27 @@ defmodule Druzhok.Runtime.Hermes.Voice do
       "memory/YYYY-MM-DD.md или TOOLS.md."
   end
 
+  # Plain reminders sent by druzhok (Druzhok.Reminders): the capability line with
+  # the switch on, the rule whenever the tools are exposed (switch on, or active
+  # reminders left after a switch-off). A bot with neither: today's prompt.
+  @reminders_capability "напоминания: простой текст в нужное время — cleohub_reminder_add; всё, что нужно " <>
+                          "проверить, найти, собрать или посчитать в момент отправки, — инструмент cronjob;"
+
+  defp reminders_rule(instance) do
+    if Druzhok.Reminders.exposed?(instance) do
+      "Напоминания бывают в двух местах: простые (cleohub_reminder_list) и задачи cronjob. Когда владелец " <>
+        "спрашивает о напоминаниях, меняет или отменяет их, смотри и cleohub_reminder_list, и cronjob. " <>
+        "Если cleohub_reminder_add не ответил (ошибка связи, таймаут), сначала вызови cleohub_reminder_list: " <>
+        "напоминание там — значит, оно поставлено; нет — поставь через cronjob. Если он отказал — ставь через cronjob."
+    end
+  end
+
   defp capabilities(instance) do
     [
-      "напоминания и задачи по расписанию (инструмент cronjob);",
+      if(Druzhok.Reminders.enabled?(instance),
+        do: @reminders_capability,
+        else: "напоминания и задачи по расписанию (инструмент cronjob);"
+      ),
       if(Map.get(instance, :image_gen_enabled) == true, do: "рисовать картинки по описанию;"),
       "голосовые: понимаешь их и можешь ответить голосом;",
       "фото: видишь их и разбираешь;",

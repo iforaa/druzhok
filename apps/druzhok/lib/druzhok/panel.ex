@@ -524,8 +524,14 @@ defmodule Druzhok.Panel do
 
   # --- Задачи --------------------------------------------------------------
 
-  @doc "Scheduled jobs from `cron/jobs.json`, shown as hermes's own list shows them."
-  def jobs(%Instance{} = inst) do
+  @doc "Scheduled jobs from `cron/jobs.json`, shown as hermes's own list shows them, then druzhok's plain reminders (`Druzhok.Reminders.panel_jobs/2`) for `opts[:owner]`, the Telegram user the panel authenticated (none without one)."
+  def jobs(%Instance{} = inst, opts \\ []) do
+    # Plain reminders sent by druzhok follow the bot's own jobs, read only.
+    reminders = Druzhok.Reminders.panel_jobs(inst, opts[:owner])
+    cron_jobs(inst) |> Map.update!(:jobs, &(&1 ++ reminders))
+  end
+
+  defp cron_jobs(inst) do
     case TenantFiles.read(tenant_dir(inst), ["cron", "jobs.json"], @json_limit) do
       {:ok, %{truncated: true}} ->
         %{jobs: [], error: "too_large"}

@@ -9,17 +9,26 @@ defmodule Druzhok.BotSettings do
   druzhok itself apply at once. A stored-only field (`net_isolated`, `root_image`,
   `runtime`) is written and nothing else: it reaches the bot at its next start.
   `runtime=gvisor`, or a new `root_image` on a gvisor bot, is saved only when
-  the host can run it (`Druzhok.BotSandbox.check_change/2`).
+  the host can run it (`Druzhok.BotSandbox.check_change/2`). A quiet-only
+  field (`reminders_enabled`) never restarts the bot immediately, from the CLI
+  either: it bumps `settings_seq` and reaches the bot at a quiet moment or its
+  next wake, and it must be set alone.
   """
 
   require Logger
 
-  alias Druzhok.{BotManager, I18n, Instance, Repo, Telegram}
+  alias Druzhok.{BotManager, I18n, Instance, Reminders, Repo, Telegram}
   alias Druzhok.Runtime.Hermes
 
   @restart ~w(model image_model language telegram_token mention_only
               website_hosting_enabled image_gen_enabled group_images_enabled memory_provider trigger_name
-              allowed_telegram_chats owner_telegram_id timezone)a
+              allowed_telegram_chats owner_telegram_id timezone reminders_enabled)a
+
+  # Restart fields applied only at a quiet moment or the next wake, from the CLI
+  # too (`restart: :when_quiet`): turning plain reminders on must never restart
+  # a chatting bot or wake a sleeping one. Saved alone, so a change that does
+  # want the CLI's immediate restart is never mixed with one that must not.
+  @quiet_only ~w(reminders_enabled)a
 
   # Read per request (image_gen_model and tts_model/tts_voice by the proxy), by
   # the lifecycle controller (sleep_enabled) or by druzhok (welcome_message).
@@ -35,6 +44,9 @@ defmodule Druzhok.BotSettings do
   @stored ~w(net_isolated root_image runtime)a
 
   @secret ~w(telegram_token tenant_key ruoc_api_key telegram_webhook_secret)a
+
+  @doc "Restart fields applied only through the quiet path (`update/3`)."
+  def quiet_only, do: @quiet_only
 
   @doc "The fields `update/2` takes."
   def fields, do: @restart ++ @live ++ @stored
@@ -78,6 +90,12 @@ defmodule Druzhok.BotSettings do
   quiet moment (panel controls spec, «Applying a change»). `restarted?` is
   then whether a restart is pending.
 
+  A quiet-only field (`quiet_only/0`: `reminders_enabled`) always takes that
+  quiet path, from the CLI too. Saved together with another changed restart
+  field, the answer is `{:error, {:set_alone, fields}}` and nothing is touched
+  (checked before anything else, sites included). The instance returned says
+  which path ran in `settings_path`: `:quiet` or `:now`.
+
   Turning `website_hosting_enabled` off takes the bot's published sites down
   (`Druzhok.Sites`) first. If the gateway will not, nothing is saved and the answer
   is `{:error, {:unpublish_failed, reason}}`: the owner was told the pages are
@@ -96,6 +114,7 @@ defmodule Druzhok.BotSettings do
     with {:ok, inst} <- fetch(name),
          {:ok, changes} <- cast(attrs),
          :ok <- validate(changes),
+         {:ok, path} <- path(inst, changes, opts),
          :ok <- check_voice(inst, changes),
          :ok <- check_sandbox(inst, changes),
          :ok <- take_sites_down(inst, changes) do
@@ -103,13 +122,38 @@ defmodule Druzhok.BotSettings do
         Enum.any?(changes, fn {k, v} -> k in @restart and Map.get(inst, k) != v end)
 
       result =
-        case opts[:restart] do
-          :when_quiet -> update_when_quiet(inst, changes, restart_field?)
-          _ -> update_now(inst, changes, inst.active and restart_field?)
+        case path do
+          :quiet -> update_when_quiet(inst, changes, restart_field?)
+          :now -> update_now(inst, changes, inst.active and restart_field?)
         end
+
+      result =
+        with {:ok, updated, restarted?} <- result,
+             do: {:ok, %{updated | settings_path: path}, restarted?}
 
       if match?({:ok, _, _}, result), do: sweep_sites(inst, changes)
       apply_disk_limit(result, changes)
+    end
+  end
+
+  # Which way a save goes, decided before anything is touched (a site taken
+  # down, a row written): the quiet path for the panel and for a changed
+  # quiet-only field; a quiet-only field mixed with another changed restart
+  # field is refused.
+  defp path(inst, changes, opts) do
+    changed = fn k, v -> Map.get(inst, k) != v end
+    quiet? = Enum.any?(changes, fn {k, v} -> k in @quiet_only and changed.(k, v) end)
+
+    other? =
+      Enum.any?(changes, fn {k, v} ->
+        k in @restart and k not in @quiet_only and changed.(k, v)
+      end)
+
+    cond do
+      opts[:restart] == :when_quiet -> {:ok, :quiet}
+      quiet? and other? -> {:error, {:set_alone, @quiet_only}}
+      quiet? -> {:ok, :quiet}
+      true -> {:ok, :now}
     end
   end
 
@@ -126,7 +170,7 @@ defmodule Druzhok.BotSettings do
   defp apply_disk_limit(result, _changes), do: result
 
   defp update_now(inst, changes, restart?) do
-    with {:ok, updated} <- inst |> Instance.changeset(changes) |> Repo.update() do
+    with {:ok, updated} <- inst |> Instance.changeset(changes) |> Reminders.update_instance() do
       if restart?, do: BotManager.restart(inst.name)
       {:ok, updated, restart?}
     end
@@ -144,7 +188,8 @@ defmodule Druzhok.BotSettings do
           ),
         else: changeset
 
-    with {:ok, updated} <- Repo.update(changeset), do: {:ok, updated, restart_field?}
+    with {:ok, updated} <- Reminders.update_instance(changeset),
+         do: {:ok, updated, restart_field?}
   end
 
   # Before the write, so a refusal leaves nothing to undo: not the column, and

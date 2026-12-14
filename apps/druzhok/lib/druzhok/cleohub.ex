@@ -131,14 +131,42 @@ defmodule Druzhok.Cleohub do
     }
   ]
 
-  @doc "The tools, as MCP's `tools/list` gives them."
-  def tools, do: @tools ++ @music_tools
+  @doc """
+  The tools bot `inst` is offered, as MCP's `tools/list` gives them: the same
+  for every bot, plus the plain reminder tools where `Druzhok.Reminders.tools/1`
+  says (its switch, or reminders left after a switch-off).
+  """
+  def tools(%Instance{} = inst), do: @tools ++ @music_tools ++ Druzhok.Reminders.tools(inst)
 
-  @doc "Whether `name` is one of the tools."
-  def tool?(name), do: Enum.any?(tools(), &(&1.name == name))
+  @doc """
+  Whether `name` is one of the tools of any bot. Global, so a call to a
+  reminder tool a bot loaded before a switch-off reaches `call/4` (and its
+  refusal), never the unknown-tool error.
+  """
+  def tool?(name),
+    do: Enum.any?(@tools ++ @music_tools ++ Druzhok.Reminders.all_tools(), &(&1.name == name))
 
-  @doc "Run tool `name` for bot `inst`: `{:ok, text, structured}` or `{:error, text}`."
-  def call(%Instance{} = inst, name, args) when is_map(args) do
+  # Added by the fork's cleohub plugin to every call; only the reminder tools read them.
+  @origin_keys ["_origin", "_turn_text"]
+
+  @doc """
+  Run tool `name` for bot `inst`: `{:ok, text, structured}` or `{:error, text}`.
+  `opts[:started_ms]`: when the request came in (monotonic ms), for the
+  reminder add's deadline.
+  """
+  def call(inst, name, args, opts \\ [])
+
+  def call(%Instance{} = inst, name, args, opts) when is_map(args) do
+    if Druzhok.Reminders.tool?(name),
+      do: Druzhok.Reminders.call(inst, name, args, opts),
+      else: call_tool(inst, name, Map.drop(args, @origin_keys))
+  rescue
+    e ->
+      Logger.error("[cleohub] #{inst.name} #{name} crashed: #{Exception.message(e) |> String.slice(0, 200)}")
+      {:error, "Не получилось, попробуйте позже."}
+  end
+
+  defp call_tool(inst, name, args) do
     case name do
       "cleohub_account" -> account(inst)
       "cleohub_plans" -> plans(inst)
@@ -150,10 +178,6 @@ defmodule Druzhok.Cleohub do
       "cleohub_music_models" -> Druzhok.Music.models_tool(inst)
       "cleohub_make_music" -> Druzhok.Music.request_tool(inst, args)
     end
-  rescue
-    e ->
-      Logger.error("[cleohub] #{inst.name} #{name} crashed: #{Exception.message(e)}")
-      {:error, "Не получилось, попробуйте позже."}
   end
 
   # --- cleohub_storage -------------------------------------------------------

@@ -33,6 +33,11 @@ defmodule Druzhok.CLI do
                                   bot_disk_files, disk_mb, plus bot_disk_reserve_mb hidden
                                   from owners), no restarts; after a settings change,
                                   a deploy that changes the reserve, and to reach sleeping bots
+    reminders list [<bot>]        plain reminders sent by druzhok (active, failed); no text
+    reminders cancel <bot>|--all  cancel a bot's (or every bot's) active plain reminders
+    reminders classify '<user words>' '<text>'
+                                  the reminder gate on one example: pre-check and the
+                                  gateway classifier's verdict (nothing stored or logged)
     settings                      global settings (secrets masked)
     settings set key=value...     change global settings; value "-" reads stdin
 
@@ -70,9 +75,62 @@ defmodule Druzhok.CLI do
       inst = Repo.get_by(Instance, name: bot)
       IO.puts("#{pad("cabinet", 26)} #{cabinet_state(inst)}")
       for {k, v} <- disk_rows(inst), do: IO.puts("#{pad(k, 26)} #{v}")
+      IO.puts("#{pad("reminders", 26)} #{Druzhok.Reminders.active(inst.id)} active")
       :ok
     end
   end
+
+  defp run(["reminders", "list" | rest]) when length(rest) <= 1 do
+    with {:ok, id} <- bot_id(rest) do
+      rows = Druzhok.Reminders.operator_list(id)
+
+      for {name, r} <- rows do
+        next = if r.state == "active", do: format(r.next_at), else: "-"
+        left = if r.times_left, do: " left=#{r.times_left}", else: ""
+        err = if r.last_error, do: " error=#{r.last_error}", else: ""
+
+        IO.puts(
+          "#{pad(name, 24)} ##{pad(Integer.to_string(r.id), 6)} #{pad(r.state, 7)} #{pad(r.kind, 5)} " <>
+            "#{pad(r.schedule, 26)} next=#{next} sent=#{r.sent_count}#{left} chars=#{String.length(r.text)}#{err}"
+        )
+      end
+
+      if rows == [], do: IO.puts("no active or failed reminders")
+      :ok
+    end
+  end
+
+  defp run(["reminders", "cancel", "--all"]) do
+    IO.puts("canceled #{Druzhok.Reminders.cancel_all(nil)}")
+  end
+
+  defp run(["reminders", "cancel", bot]) do
+    with {:ok, id} <- bot_id([bot]), do: IO.puts("canceled #{Druzhok.Reminders.cancel_all(id)}")
+  end
+
+  # The gate on one example, for the rollout's fixed list (spec «Rollout» 2).
+  defp run(["reminders", "classify", user_words, text]) do
+    fields = %{text: text, user_request: user_words, turn_text: ""}
+    alias Druzhok.Reminders.Gate
+
+    pre =
+      case Gate.precheck(fields) do
+        :ok -> "pass"
+        {:error, reason} -> "refuse (#{Gate.describe(reason)})"
+      end
+
+    model =
+      case Gate.classify(fields) do
+        {:ok, p} -> "fixed p_fixed=#{inspect(p)}"
+        {:error, reason} -> "refuse (#{Gate.describe(reason)})"
+      end
+
+    IO.puts("pre-check: #{pre}")
+    IO.puts("model:     #{model}")
+  end
+
+  defp run(["reminders" | _]),
+    do: {:error, "usage: reminders list [<bot>] | reminders cancel <bot>|--all | reminders classify '<user words>' '<text>'"}
 
   # Each bot's enforced limit (`DiskLimit.enforced/1`: Settings `bot_disk_mb`/
   # `bot_disk_files` or its `instances.disk_mb`, plus `bot_disk_reserve_mb`), set on the host with no start or
@@ -135,7 +193,13 @@ defmodule Druzhok.CLI do
   defp run(["set", bot | pairs]) when pairs != [] do
     with {:ok, attrs} <- pairs(pairs),
          {:ok, inst, restarted?} <- BotSettings.update(bot, attrs) |> explain() do
-      IO.puts(if restarted?, do: "saved; restart requested", else: "saved")
+      IO.puts(
+        cond do
+          inst.settings_path == :quiet and restarted? -> "saved; applied at the bot's next quiet moment or wake (no restart now)"
+          restarted? -> "saved; restart requested"
+          true -> "saved"
+        end
+      )
 
       if inst.disk_limit_result == :no_user,
         do: IO.puts("disk limit: set at first start (the bot never started)")
@@ -438,6 +502,15 @@ defmodule Druzhok.CLI do
     end
   end
 
+  defp bot_id([]), do: {:ok, nil}
+
+  defp bot_id([name]) do
+    case Repo.get_by(Instance, name: name) do
+      nil -> {:error, "no such bot"}
+      inst -> {:ok, inst.id}
+    end
+  end
+
   defp done(:ok, message), do: IO.puts(message)
   defp done(error, _message), do: error
 
@@ -457,6 +530,9 @@ defmodule Druzhok.CLI do
     do:
       {:error,
        "saved, but the disk limit was not set on the host: #{inspect(reason)}; try disk-apply"}
+
+  defp explain({:error, {:set_alone, fields}}),
+    do: {:error, "set #{Enum.join(fields, ", ")} on its own (it applies at a quiet moment, never with a restart now)"}
 
   defp explain({:error, {:sandbox_check, date, why}}),
     do: {:error, "not saved: this host cannot run a gvisor bot on root-#{date}: #{why}"}
