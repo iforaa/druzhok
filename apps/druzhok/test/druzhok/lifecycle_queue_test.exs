@@ -848,6 +848,12 @@ defmodule Druzhok.LifecycleQueueTest do
       # gateway_state.json unreadable: busy for ever, as today.
       File.rm!(Path.join(Path.dirname(a.workspace), "gateway_state.json"))
       msg(a, 1, ago: 130, acked: 120, chat: 777)
+      # A vote handed over since names no chat: the chat is still 777's.
+      :ok = Inbox.enqueue(a.id, 2, Jason.encode!(%{"poll" => %{"id" => "p"}}), wakes: false)
+
+      from(u in Inbox, where: u.instance_id == ^a.id and u.update_id == 2)
+      |> Repo.update_all(set: [acked_at: DateTime.add(DateTime.utc_now(), -110)])
+
       b = asleep(root)
       msg(b, 1)
       poke([a, b])

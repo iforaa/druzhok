@@ -11,6 +11,9 @@ defmodule Druzhok.Telegram.Addressed do
   bot. When in doubt this says yes: a needless wake costs a start, a missed
   one costs an answer.
 
+  A vote (`poll`, `poll_answer`: `GroupChats.vote?/1`) never wakes: hermes only
+  writes it to its poll store and answers nothing, so it waits for the next wake.
+
   A skipped row stays queued and is delivered, in order, on the next wake.
   Only approved groups get this far (`Druzhok.GroupChats`).
 
@@ -29,6 +32,10 @@ defmodule Druzhok.Telegram.Addressed do
 
   @doc "`true` when `update` (a decoded map) should wake `instance`."
   def wakes?(instance, update) do
+    if Druzhok.GroupChats.vote?(update), do: false, else: message_wakes?(instance, update)
+  end
+
+  defp message_wakes?(instance, update) do
     case group_message(update) do
       nil ->
         true

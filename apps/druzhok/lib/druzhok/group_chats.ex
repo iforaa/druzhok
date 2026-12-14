@@ -47,36 +47,53 @@ defmodule Druzhok.GroupChats do
   @message_keys ~w(message edited_message channel_post edited_channel_post)
 
   # What hermes has a handler for (adapter.py `_register_handlers`). A join, a pin or
-  # a title change is never answered, so it must not use up anyone's limit.
-  @answered_payloads ~w(text photo video audio voice document sticker location venue)
+  # a title change is never answered, so it must not use up anyone's limit. `poll` is
+  # a poll a person posted, which hermes reads as a note.
+  @answered_payloads ~w(text photo video audio voice document sticker location venue poll)
 
   # --- The gate ----------------------------------------------------------------
 
   @doc """
   `:pass` to store the update as usual, or `:drop` to acknowledge it and store nothing.
+
+  A vote (`vote?/1`) passes before any chat is looked for: Telegram sends one only
+  for a poll this bot sent, and hermes ignores a poll id it does not have. A vote
+  never wakes the bot (`Telegram.Addressed`) and is delivered on its next wake.
   """
   def gate(%Instance{} = inst, update_id, update) when is_map(update) do
-    case chat_of(update) do
-      :none -> if chatless_poll?(update), do: :drop, else: :pass
-      :private -> :pass
-      {:group, %{"id" => id} = chat} when is_integer(id) -> group(inst, update_id, update, chat)
-      {:group, _malformed} -> :drop
+    if vote?(update) do
+      :pass
+    else
+      case chat_of(update) do
+        :none -> :pass
+        :private -> :pass
+        {:group, %{"id" => id} = chat} when is_integer(id) -> group(inst, update_id, update, chat)
+        {:group, _malformed} -> :drop
+      end
     end
   end
 
   @doc """
+  `true` for a vote: a `poll` update (a poll's new state) or a `poll_answer` (one
+  person's answer). Neither names the chat the poll is in.
+  """
+  def vote?(update) when is_map(update),
+    do: Map.has_key?(update, "poll") or Map.has_key?(update, "poll_answer")
+
+  @doc """
   Where an update's chat is, whatever its type: `update.<kind>.chat` (messages,
-  membership, reactions, boosts, join requests), `update.<kind>.message.chat`
-  (callback queries) or `update.poll_answer.voter_chat`. Looked for generically, so
-  a type Telegram adds later is gated too. Only `"private"` counts as private: a chat
-  of any other or missing type is gated.
+  membership, reactions, boosts, join requests) or `update.<kind>.message.chat`
+  (callback queries). Looked for generically, so a type Telegram adds later is gated
+  too. Only `"private"` counts as private: a chat of any other or missing type is
+  gated. A vote is `:none`: `poll_answer.voter_chat` is who voted (a channel, or a
+  group voting as itself), not where the poll is.
   """
   def chat_of(update) when is_map(update) do
     update
     |> Enum.find_value(fn
+      {kind, _} when kind in ["poll", "poll_answer"] -> nil
       {_kind, %{"chat" => %{} = chat}} -> chat
       {_kind, %{"message" => %{"chat" => %{} = chat}}} -> chat
-      {_kind, %{"voter_chat" => %{} = chat}} -> chat
       _ -> nil
     end)
     |> case do
@@ -85,11 +102,6 @@ defmodule Druzhok.GroupChats do
       chat -> {:group, chat}
     end
   end
-
-  # A poll update names no chat, so it could come from any group, and hermes has no
-  # handler for it: it could only wake the bot for nothing.
-  defp chatless_poll?(update),
-    do: Map.has_key?(update, "poll") or Map.has_key?(update, "poll_answer")
 
   defp group(inst, update_id, update, chat) do
     case refresh_title(Repo.get_by(__MODULE__, instance_id: inst.id, chat_id: chat["id"]), chat) do

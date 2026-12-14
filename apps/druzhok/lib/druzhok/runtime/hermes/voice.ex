@@ -365,7 +365,8 @@ defmodule Druzhok.Runtime.Hermes.Voice do
   def product_rules(instance) do
     [
       "Правила CleoHub. Они важнее более ранних инструкций в этом разговоре.",
-      "Что ты умеешь:\n" <> Enum.map_join(capabilities(instance), "\n", &("- " <> &1)),
+      "Что ты умеешь:\n" <>
+        Enum.map_join(capabilities(instance, polls: true), "\n", &("- " <> &1)),
       sites(instance),
       "«Кабинет» — кнопка меню бота: там тариф, лимиты, память и приглашения. Вопросы о тарифе, лимитах, " <>
         "других тарифах, Cleo, приглашениях, сбоях и смене аватарки — вызывай инструменты cleohub. " <>
@@ -521,7 +522,11 @@ defmodule Druzhok.Runtime.Hermes.Voice do
     end
   end
 
-  defp capabilities(instance) do
+  # The fork's `telegram_poll` tool, on only in Telegram turns: an app bot
+  # (`app_rules`) does not have it.
+  @polls_capability "опросы в Telegram: создать, посмотреть голоса, закрыть (инструмент telegram_poll);"
+
+  defp capabilities(instance, opts \\ []) do
     [
       if(Druzhok.Reminders.enabled?(instance),
         do: @reminders_capability,
@@ -531,6 +536,7 @@ defmodule Druzhok.Runtime.Hermes.Voice do
       "голосовые: понимаешь их и можешь ответить голосом;",
       "фото: видишь их и разбираешь;",
       "поиск в интернете;",
+      if(Keyword.get(opts, :polls, false), do: @polls_capability),
       if(sites?(instance), do: "сайты: делаешь и публикуешь простые сайты (как — ниже).")
     ]
     |> Enum.reject(&is_nil/1)

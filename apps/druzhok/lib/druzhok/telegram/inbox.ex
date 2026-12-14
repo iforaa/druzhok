@@ -9,13 +9,30 @@ defmodule Druzhok.Telegram.Inbox do
   Telegram's own 24 h retention; group chatter, `wakes: false`, waits 7 days),
   `"mode_switch"` (dropped by a forced switch back to polling, or chatter when
   group reading went off, `Druzhok.GroupReading`), `"group_refused"` (its group was
-  blocked or removed, `Druzhok.GroupChats`) or `"chatter_cap"` (chatter past the
-  newest 500 of its chat).
+  blocked or removed, `Druzhok.GroupChats`), `"chatter_cap"` (chatter past the
+  newest 500 of its chat) or `"vote_cap"` (a vote past the bot's newest 2000).
+
+  Votes (`poll` and `poll_answer` updates, `Druzhok.GroupChats.vote?/1`) are
+  `wakes: false` too and wait 7 days like chatter, but they are not group chatter:
+  they name no chat, so they are capped per bot, and a group reading switch
+  (`drop_chatter/2`) keeps them.
   """
 
   use Ecto.Schema
   import Ecto.Query
   alias Druzhok.{Instance, Repo}
+
+  # A vote row (`GroupChats.vote?/1`) in SQL: a top-level `poll` or `poll_answer`
+  # key. A poll a person posted is `message.poll`, a message like any other.
+  defmacrop vote(payload) do
+    quote do
+      fragment(
+        "(json_type(?, '$.poll') IS NOT NULL OR json_type(?, '$.poll_answer') IS NOT NULL)",
+        unquote(payload),
+        unquote(payload)
+      )
+    end
+  end
 
   schema "telegram_updates" do
     field(:instance_id, :integer)
@@ -35,6 +52,9 @@ defmodule Druzhok.Telegram.Inbox do
   # reads it then as context. Bounded per chat instead.
   @chatter_expire_after_s 7 * 24 * 60 * 60
   @chatter_cap 500
+  # Votes name no chat, so the per-chat cap cannot see them; a busy poll is bounded
+  # per bot instead.
+  @vote_cap 2000
   @prune_after_s 3 * 24 * 60 * 60
 
   @doc """
@@ -72,25 +92,54 @@ defmodule Druzhok.Telegram.Inbox do
            conflict_target: [:instance_id, :update_id]
          ) do
       {1, _} ->
-        unless wakes, do: cap_chatter(instance_id, payload)
+        unless wakes, do: cap_quiet(instance_id, payload)
         :ok
 
       {0, _} -> if stored?(instance_id, update_id), do: :ok, else: {:error, :not_webhook}
     end
   end
 
+  defp cap_quiet(instance_id, payload) do
+    case Jason.decode(payload) do
+      {:ok, %{} = update} ->
+        if Druzhok.GroupChats.vote?(update),
+          do: cap_votes(instance_id),
+          else: cap_chatter(instance_id, update)
+
+      _ ->
+        :ok
+    end
+  end
+
+  # Keeps the bot's newest @vote_cap pending vote rows; older ones are dropped.
+  defp cap_votes(instance_id) do
+    if count_rows(vote_rows(instance_id)) > @vote_cap do
+      ids =
+        from(u in vote_rows(instance_id),
+          order_by: [desc: u.update_id],
+          limit: 1_000_000,
+          offset: @vote_cap,
+          select: u.id
+        )
+        |> Repo.all()
+
+      from(u in __MODULE__, where: u.id in ^ids and is_nil(u.acked_at))
+      |> Repo.update_all(set: [acked_at: DateTime.utc_now(), dropped_reason: "vote_cap"])
+    end
+
+    :ok
+  end
+
   # Keeps the newest @chatter_cap pending chatter rows of the new row's chat; older
-  # ones are dropped. Counted for the bot first, through the index, so a quiet
-  # queue costs one count.
-  defp cap_chatter(instance_id, payload) do
-    with true <- chatter_count(instance_id) > @chatter_cap,
-         {:ok, update} <- Jason.decode(payload),
+  # ones are dropped. Counted for the bot first, so a quiet queue costs one count
+  # (over its pending `wakes: false` rows, each payload read to tell votes apart).
+  defp cap_chatter(instance_id, update) do
+    with true <- count_rows(chatter_rows(instance_id)) > @chatter_cap,
          chat_id when is_integer(chat_id) <- chatter_chat(update) do
       ids =
-        from(u in __MODULE__,
+        from(u in chatter_rows(instance_id),
           where:
-            u.instance_id == ^instance_id and is_nil(u.acked_at) and not u.wakes and
-              fragment(
+            fragment(
                 "coalesce(json_extract(?, '$.message.chat.id'), json_extract(?, '$.edited_message.chat.id'))",
                 u.payload,
                 u.payload
@@ -109,15 +158,22 @@ defmodule Druzhok.Telegram.Inbox do
     :ok
   end
 
-  defp chatter_count(instance_id) do
+  defp count_rows(query), do: from(u in query, select: count()) |> Repo.one()
+
+  # The bot's pending `wakes: false` rows are its votes and its group chatter.
+  defp vote_rows(instance_id), do: from(u in pending_quiet(instance_id), where: vote(u.payload))
+
+  defp chatter_rows(instance_id),
+    do: from(u in pending_quiet(instance_id), where: not vote(u.payload))
+
+  defp pending_quiet(instance_id) do
     from(u in __MODULE__,
-      where: u.instance_id == ^instance_id and is_nil(u.acked_at) and not u.wakes,
-      select: count()
+      where: u.instance_id == ^instance_id and is_nil(u.acked_at) and not u.wakes
     )
-    |> Repo.one()
   end
 
-  # Only a group message is ever stored as chatter (`Telegram.Addressed`).
+  # Only a group message is ever stored as chatter (`Telegram.Addressed`); a vote
+  # (`poll`, `poll_answer`) is `wakes: false` too but names no chat.
   defp chatter_chat(update) do
     get_in(update, ["message", "chat", "id"]) || get_in(update, ["edited_message", "chat", "id"])
   end
@@ -168,11 +224,15 @@ defmodule Druzhok.Telegram.Inbox do
     |> Map.new()
   end
 
-  @doc "The last row handed to the bot (not dropped), or nil."
+  @doc """
+  The last row handed to the bot (not dropped), or nil. Votes are left out: they
+  name no chat, and the caller wants the chat that spoke last.
+  """
   def last_delivered(instance_id) do
     from(u in __MODULE__,
       where:
-        u.instance_id == ^instance_id and not is_nil(u.acked_at) and is_nil(u.dropped_reason),
+        u.instance_id == ^instance_id and not is_nil(u.acked_at) and is_nil(u.dropped_reason) and
+          not vote(u.payload),
       order_by: [desc: u.acked_at],
       limit: 1
     )
@@ -223,12 +283,13 @@ defmodule Druzhok.Telegram.Inbox do
     |> Repo.update_all(set: [acked_at: DateTime.utc_now(), dropped_reason: reason])
   end
 
-  @doc "Drops the bot's pending chatter (`wakes: false`) rows. Returns how many."
+  @doc """
+  Drops the bot's pending chatter (`wakes: false`) rows, votes kept: they are not
+  chatter, and hermes reads them in either mode. Returns how many.
+  """
   def drop_chatter(instance_id, reason) do
     {dropped, _} =
-      from(u in __MODULE__,
-        where: u.instance_id == ^instance_id and is_nil(u.acked_at) and not u.wakes
-      )
+      chatter_rows(instance_id)
       |> Repo.update_all(set: [acked_at: DateTime.utc_now(), dropped_reason: reason])
 
     dropped
@@ -263,7 +324,7 @@ defmodule Druzhok.Telegram.Inbox do
   end
 
   @doc """
-  Expire pending rows older than 24 h (chatter, `wakes: false`: 7 days) and
+  Expire pending rows older than 24 h (chatter and votes, `wakes: false`: 7 days) and
   delete handled rows older than 3 days. Returns `{expired, pruned}`.
   """
   def housekeep(instance_id, now \\ DateTime.utc_now()) do

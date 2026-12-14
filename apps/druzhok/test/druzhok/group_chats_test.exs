@@ -29,7 +29,6 @@ defmodule Druzhok.GroupChatsTest do
           {"message_reaction_count", %{"chat" => %{"id" => -1, "type" => "group"}}},
           {"chat_boost", %{"chat" => %{"id" => -1, "type" => "group"}}},
           {"callback_query", %{"message" => %{"chat" => %{"id" => -1, "type" => "group"}}}},
-          {"poll_answer", %{"voter_chat" => %{"id" => -1, "type" => "group"}}},
           {"some_future_update", %{"chat" => %{"id" => -1, "type" => "group"}}}
         ] do
       test "finds the group in #{kind}" do
@@ -48,6 +47,37 @@ defmodule Druzhok.GroupChatsTest do
     test "updates with no chat" do
       assert GroupChats.chat_of(%{"update_id" => 1, "inline_query" => %{"id" => "x"}}) == :none
       assert GroupChats.chat_of(%{"update_id" => 1, "poll" => %{"id" => "x"}}) == :none
+    end
+
+    test "a vote cast as a chat names who voted, not where" do
+      vote = %{"update_id" => 1, "poll_answer" => %{"voter_chat" => %{"id" => -1, "type" => "group"}}}
+      assert GroupChats.chat_of(vote) == :none
+    end
+  end
+
+  describe "gate/3: votes" do
+    for {name, update} <- [
+          {"a poll", %{"poll" => %{"id" => "p"}}},
+          {"a user's answer", %{"poll_answer" => %{"poll_id" => "p", "user" => %{"id" => 7}, "option_ids" => [0]}}},
+          {"a channel's answer", %{"poll_answer" => %{"poll_id" => "p", "voter_chat" => %{"id" => -1001, "type" => "channel"}}}},
+          {"a group's answer", %{"poll_answer" => %{"poll_id" => "p", "voter_chat" => %{"id" => -1001, "type" => "supergroup"}}}}
+        ] do
+      test "#{name} passes and opens no group row", %{inst: inst} do
+        assert GroupChats.gate(inst, 1, unquote(Macro.escape(update))) == :pass
+        assert GroupChats.list(inst) == []
+      end
+    end
+
+    test "a vote passes even when its voter_chat is a blocked group", %{inst: inst} do
+      group(inst, "blocked")
+      vote = %{"poll_answer" => %{"poll_id" => "p", "voter_chat" => %{"id" => @chat, "type" => "supergroup"}}}
+      assert GroupChats.gate(inst, 1, vote) == :pass
+    end
+
+    test "vote?/1: only a top-level poll or poll_answer" do
+      assert GroupChats.vote?(%{"poll" => %{}})
+      assert GroupChats.vote?(%{"poll_answer" => %{}})
+      refute GroupChats.vote?(%{"message" => %{"poll" => %{}}})
     end
   end
 

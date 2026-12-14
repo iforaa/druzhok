@@ -6,6 +6,7 @@
 - See photos and make sense of them: text, receipts, screenshots.
 - Read documents: PDF, Word, Excel, presentations. I can make such a file too.
 - Set reminders and run tasks on a schedule.
+- Make polls in Telegram: create one, see who voted for what, and close it. In an anonymous poll I see only the counts, and I can't see the votes in polls other people post.
 - Remember what you ask me to remember.
 <!-- pictures -->
 - Draw pictures from a description and edit a picture you send.
