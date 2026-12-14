@@ -13,6 +13,13 @@ defmodule Druzhok.Telegram.Addressed do
 
   A skipped row stays queued and is delivered, in order, on the next wake.
   Only approved groups get this far (`Druzhok.GroupChats`).
+
+  With group reading on (`Druzhok.GroupReading.running?/1`: the mode the bot runs
+  or is starting in, or for an asleep or stopped bot the one it will start in) hermes answers in a group only what is addressed to it,
+  whatever `mention_only` and the free-response chats say, and keeps the rest as
+  context. So a group message wakes only when addressed, a command included
+  (`/new@thisbot`, or a reply to the bot): such a command is answered, so it also
+  counts in the group rate limits. An unaddressed command is chatter.
   """
 
   require Logger
@@ -27,8 +34,12 @@ defmodule Druzhok.Telegram.Addressed do
         true
 
       msg ->
-        not command?(msg) and not mentions_only_other_bots?(instance, msg) and
-          (not Map.get(instance, :mention_only, false) or addressed?(instance, msg))
+        if Druzhok.GroupReading.running?(instance) do
+          not mentions_only_other_bots?(instance, msg) and called?(instance, msg)
+        else
+          not command?(msg) and not mentions_only_other_bots?(instance, msg) and
+            (not Map.get(instance, :mention_only, false) or addressed?(instance, msg))
+        end
     end
   end
 
@@ -42,8 +53,11 @@ defmodule Druzhok.Telegram.Addressed do
   end
 
   defp addressed?(instance, msg) do
-    free_response?(instance, msg) or reply_to_bot?(instance, msg) or
-      mentions_bot?(instance, msg) or trigger?(instance, msg)
+    free_response?(instance, msg) or called?(instance, msg)
+  end
+
+  defp called?(instance, msg) do
+    reply_to_bot?(instance, msg) or mentions_bot?(instance, msg) or trigger?(instance, msg)
   end
 
   defp free_response?(instance, %{"chat" => %{"id" => id}}),

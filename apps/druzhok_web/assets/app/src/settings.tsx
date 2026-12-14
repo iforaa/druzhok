@@ -177,25 +177,28 @@ export default function Settings({ bot, onBot, go }: { bot: Bot; onBot: (b: Bot)
           busy={settings.busy}
           onPick={(language) => settings.save({ language })}
         />
-        <Segmented
-          icon="group"
-          tone="purple"
-          title="В группах"
-          sub={
-            s.mention_only
-              ? name
-                ? `по имени «${name}» или упоминанию`
-                : "по имени или упоминанию"
-              : "на каждое сообщение в группе"
-          }
-          options={[
-            ["mention", "когда зовут"],
-            ["all", "на всё"],
-          ]}
-          value={s.mention_only ? "mention" : "all"}
-          busy={settings.busy}
-          onPick={(v) => settings.save({ mention_only: v === "mention" })}
-        />
+        {/* With group reading on the bot answers in groups only when called, whatever this says. */}
+        {s.group_reading ? null : (
+          <Segmented
+            icon="group"
+            tone="purple"
+            title="В группах"
+            sub={
+              s.mention_only
+                ? name
+                  ? `по имени «${name}» или упоминанию`
+                  : "по имени или упоминанию"
+                : "на каждое сообщение в группе"
+            }
+            options={[
+              ["mention", "когда зовут"],
+              ["all", "на всё"],
+            ]}
+            value={s.mention_only ? "mention" : "all"}
+            busy={settings.busy}
+            onPick={(v) => settings.save({ mention_only: v === "mention" })}
+          />
+        )}
         <Row icon="group" tone="purple" title="Имя в группах" sub={name || "не задано"} onClick={() => open("trigger")} />
         <Row icon="clock" tone="teal" title="Часовой пояс" sub={zoneName(s.timezone)} onClick={() => open("timezone")} />
         <Row icon="image" tone="orange" title="Картинки" sub={s.image_gen_enabled ? "рисует" : "выключены"} onClick={() => open("images")} />
@@ -220,8 +223,9 @@ export default function Settings({ bot, onBot, go }: { bot: Bot; onBot: (b: Bot)
 
       <AppCode />
       <GroupReading bot={bot} onBot={onBot} />
-      <GroupImages bot={bot} settings={settings} />
-      <Groups onBot={onBot} pictures={s.image_gen_enabled && s.group_images_enabled} />
+      {/* With group reading on the bot has every ability in a group, pictures included. */}
+      {s.group_reading ? null : <GroupImages bot={bot} settings={settings} />}
+      <Groups onBot={onBot} pictures={s.image_gen_enabled && s.group_images_enabled} reading={s.group_reading} />
 
       <section className="card">
         <dl className="pairs">
@@ -245,10 +249,12 @@ export default function Settings({ bot, onBot, go }: { bot: Bot; onBot: (b: Bot)
                 : `${a.allowed_users} ${plural(a.allowed_users, "человек", "человека", "человек")}`}
             </dd>
           </div>
-          <div>
-            <dt>Группы без упоминания</dt>
-            <dd>{a.free_response_chats || "нет"}</dd>
-          </div>
+          {s.group_reading ? null : (
+            <div>
+              <dt>Группы без упоминания</dt>
+              <dd>{a.free_response_chats || "нет"}</dd>
+            </div>
+          )}
         </dl>
       </section>
 
@@ -272,15 +278,17 @@ export default function Settings({ bot, onBot, go }: { bot: Bot; onBot: (b: Bot)
 /**
  * Whether the bot gets every message in its groups (Telegram's privacy mode
  * off). Needed for the group name to work without an @mention; when it
- * answers is still «В группах». Telegram holds it, so this shows what getMe
- * said and nothing when Telegram did not answer.
+ * answers is still «В группах», and with group reading on it answers only when
+ * called, so the texts are the mention-only ones then. Telegram holds it, so this
+ * shows what getMe said and nothing when Telegram did not answer.
  */
 function GroupReading({ bot, onBot }: { bot: Bot; onBot: (b: Bot) => void }) {
   const [busy, setBusy] = useState(false)
   const [failed, setFailed] = useState<string | null>(null)
   const on = bot.settings.read_all_group_messages
   if (on === null) return null
-  const { mention_only: mentionOnly, trigger_name: name } = bot.settings
+  const { trigger_name: name } = bot.settings
+  const mentionOnly = bot.settings.mention_only || bot.settings.group_reading
 
   // What it means depends on «В группах»: a bot that answers everything
   // answers every message it now sees.
@@ -367,7 +375,7 @@ const groupStatus: Record<GroupChat["status"], string> = {
 }
 
 /** The groups the bot was added to; it answers only in those the owner allowed. */
-function Groups({ onBot, pictures }: { onBot: (b: Bot) => void; pictures: boolean }) {
+function Groups({ onBot, pictures, reading }: { onBot: (b: Bot) => void; pictures: boolean; reading: boolean }) {
   const { data, error, reload } = useLoad(panelApi.groups)
   const [groups, setGroups] = useState<GroupChat[] | null>(null)
   const [busy, setBusy] = useState(false)
@@ -383,7 +391,9 @@ function Groups({ onBot, pictures }: { onBot: (b: Bot) => void; pictures: boolea
     const name = title.length > 40 ? `${title.slice(0, 40)}…` : title
     const ok = await confirmDialog(
       {
-        approve: `Разрешить боту отвечать в группе «${name}»? Бот сразу перезапустится, если сейчас не спит. Писать ему сможет любой участник.`,
+        approve: reading
+          ? `Разрешить боту отвечать в группе «${name}»? Бот будет видеть всю переписку и отвечать, когда к нему обращаются. Участникам будут доступны его память, файлы и инструменты, а расходы пойдут с вашего баланса.`
+          : `Разрешить боту отвечать в группе «${name}»? Бот сразу перезапустится, если сейчас не спит. Писать ему сможет любой участник.`,
         block: `Запретить боту отвечать в группе «${name}»? Сообщения оттуда перестанут доходить до него сразу.`,
         remove: `Убрать группу «${name}» из списка? Бот перестанет там отвечать. Если он всё ещё в этой группе, она появится здесь снова и будет ждать решения.`,
       }[action],
@@ -429,12 +439,19 @@ function Groups({ onBot, pictures }: { onBot: (b: Bot) => void; pictures: boolea
         ))}
       </section>
       {failed ? <p className="note-error">{failed}</p> : null}
-      <p className="hint">
-        {pictures
-          ? "В группе бот ищет в интернете, рисует картинки и смотрит фото."
-          : "В группе бот только ищет в интернете."}{" "}
-        Вашей памяти и файлов у него там нет, а его описание участники могут увидеть.
-      </p>
+      {reading ? (
+        <p className="hint">
+          В группе бот видит всю переписку и отвечает, когда к нему обращаются. Участникам доступны его память,
+          файлы и инструменты.
+        </p>
+      ) : (
+        <p className="hint">
+          {pictures
+            ? "В группе бот ищет в интернете, рисует картинки и смотрит фото."
+            : "В группе бот только ищет в интернете."}{" "}
+          Вашей памяти и файлов у него там нет, а его описание участники могут увидеть.
+        </p>
+      )}
     </>
   )
 }

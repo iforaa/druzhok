@@ -401,13 +401,16 @@ defmodule Druzhok.Cleohub do
   speaks English), keeping the section between `<!-- pictures -->` markers when
   pictures are on and the one between `<!-- no-pictures -->` markers otherwise;
   `group-pictures` / `no-group-pictures` the same for «Картинки в группах»
-  (`Voice.group_images?/1`).
+  (`Voice.group_images?/1`), and `group-reading` / `no-group-reading` for group
+  reading (`Druzhok.GroupReading.on?/1`), done first: the off variant holds the
+  group-pictures ones.
   """
   def help_text(inst) do
     lang = if inst.language == "en", do: "en", else: "ru"
     path = Path.join([:code.priv_dir(:druzhok), "cleohub", "faq.#{lang}.md"])
 
     [
+      {"group-reading", Druzhok.GroupReading.on?(inst)},
       {"pictures", inst.image_gen_enabled == true},
       {"group-pictures", Druzhok.Runtime.Hermes.Voice.group_images?(inst)}
     ]

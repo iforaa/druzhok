@@ -132,6 +132,72 @@ defmodule Druzhok.CLITest do
   defp host_override?(call, stub),
     do: List.keyfind(call.headers, "host", 0) not in [nil, {"host", "localhost:#{stub.bypass.port}"}]
 
+  describe "group_reading" do
+    setup do
+      clear = fn -> Repo.delete_all(from(s in Druzhok.Settings, where: s.key == "group_reading")) end
+      clear.()
+      on_exit(clear)
+    end
+
+    test "settings set applies the change: bumps the bot, names a typo" do
+      name = "grcli#{System.unique_integer([:positive])}"
+      inst = bot(name, %{active: true})
+
+      assert {0, out} = run_cli(["settings", "set", "group_reading=#{name},nobody-here"])
+      assert out =~ "settings_seq bumped for #{name}"
+      assert out =~ "no bot named nobody-here"
+      assert Repo.get!(Instance, inst.id).settings_seq == 1
+      assert Druzhok.Settings.get("group_reading") == "#{name},nobody-here"
+
+      # Once it runs in that mode, the same value asks for nothing.
+      Repo.update_all(from(i in Instance, where: i.id == ^inst.id), set: [started_group_reading: true])
+      assert {0, out} = run_cli(["settings", "set", "group_reading=#{name}"])
+      assert out =~ "settings_seq bumped for no bot"
+      assert Repo.get!(Instance, inst.id).settings_seq == 1
+    end
+
+    test "group-privacy-off is a dry run unless --apply" do
+      tg = Bypass.open()
+      Application.put_env(:druzhok, :telegram_api_base, "http://localhost:#{tg.port}")
+      on_exit(fn -> Application.delete_env(:druzhok, :telegram_api_base) end)
+      test = self()
+      read_all = :counters.new(1, [])
+
+      Bypass.stub(tg, "POST", "/:bot/:method", fn conn ->
+        method = conn.request_path |> String.split("/") |> List.last()
+        send(test, {:tg, method})
+
+        result =
+          case method do
+            "setMySettings" ->
+              :counters.put(read_all, 1, 1)
+              true
+
+            "getMe" ->
+              %{"id" => 1, "username" => "x_bot", "can_read_all_group_messages" => :counters.get(read_all, 1) == 1}
+          end
+
+        Plug.Conn.resp(conn, 200, Jason.encode!(%{"ok" => true, "result" => result}))
+      end)
+
+      name = "grpriv#{System.unique_integer([:positive])}"
+      bot(name, %{telegram_token: "TOKPRIV"})
+
+      assert {0, out} = run_cli(["group-privacy-off", name])
+      assert out =~ "privacy on: would turn it off"
+      assert out =~ "dry run"
+      refute_received {:tg, "setMySettings"}
+
+      assert {0, out} = run_cli(["group-privacy-off", "--apply", name])
+      assert out =~ "privacy turned off"
+      assert_received {:tg, "setMySettings"}
+
+      assert {0, out} = run_cli(["group-privacy-off", "--apply", name])
+      assert out =~ "reads every group message already"
+      assert {1, _} = run_cli(["group-privacy-off", "no-such-bot"])
+    end
+  end
+
   describe "bind-cabinet" do
     test "binds one bot and prints the outcome" do
       stub = RuocStub.start()

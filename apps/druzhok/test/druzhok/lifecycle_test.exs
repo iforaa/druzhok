@@ -309,6 +309,28 @@ defmodule Druzhok.LifecycleTest do
       assert eventually(fn -> reload(inst).started_runtime == "native" end)
     end
 
+    test "a start records whether it runs with group reading, from its env", %{root: root} do
+      inst = idle_bot(root, %{sleep_enabled: false, unit: :inactive})
+      Druzhok.Settings.set("group_reading", inst.name)
+
+      on_exit(fn ->
+        Repo.delete_all(from(s in Druzhok.Settings, where: s.key == "group_reading"))
+      end)
+
+      poke(inst)
+      assert eventually(fn -> reload(inst).started_group_reading end)
+
+      # Chatter queued under the mode is not handed to the bot leaving it.
+      payload = Jason.encode!(%{"message" => %{"chat" => %{"id" => -1, "type" => "group"}}})
+      :ok = Inbox.enqueue(inst.id, 77, payload, wakes: false)
+
+      Druzhok.Settings.set("group_reading", "")
+      HostStub.set_unit(inst.name, :inactive)
+      BotManager.restart(inst.name)
+      assert eventually(fn -> not reload(inst).started_group_reading end)
+      assert Repo.get_by!(Inbox, instance_id: inst.id, update_id: 77).dropped_reason == "mode_switch"
+    end
+
     test "a request during an activation waits for it to settle", %{root: root} do
       inst = idle_bot(root, %{sleep_enabled: false})
       HostStub.set_unit(inst.name, :activating)

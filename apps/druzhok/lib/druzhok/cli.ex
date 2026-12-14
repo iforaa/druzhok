@@ -6,7 +6,7 @@ defmodule Druzhok.CLI do
   """
 
   import Ecto.Query, only: [from: 2]
-  alias Druzhok.{BotManager, BotSettings, DiskLimit, Instance, Repo, Ruoc, Settings}
+  alias Druzhok.{BotManager, BotSettings, DiskLimit, GroupReading, Instance, Repo, Ruoc, Settings}
 
   @help """
   usage: druzhok <command> [args]
@@ -39,7 +39,13 @@ defmodule Druzhok.CLI do
                                   the reminder gate on one example: pre-check and the
                                   gateway classifier's verdict (nothing stored or logged)
     settings                      global settings (secrets masked)
-    settings set key=value...     change global settings; value "-" reads stdin
+    settings set key=value...     change global settings; value "-" reads stdin.
+                                  group_reading=on|<bot>,<bot>|(empty): quiet-restarts the
+                                  awake bots whose mode changed; on → off drops their
+                                  queued group chatter
+    group-privacy-off [--apply] [<bot>]
+                                  let each bot (or one) read every group message
+                                  (Telegram's privacy mode off); a dry run unless --apply
 
   bot fields: #{Enum.join(BotSettings.fields(), " ")}
   """
@@ -286,8 +292,17 @@ defmodule Druzhok.CLI do
     with {:ok, attrs} <- pairs(pairs) do
       case Enum.reject(Map.keys(attrs), &(&1 in Settings.keys())) do
         [] ->
+          old_reading = Settings.get("group_reading")
           Enum.each(attrs, fn {k, v} -> {:ok, _} = Settings.set(k, v) end)
           IO.puts("saved")
+
+          if Map.has_key?(attrs, "group_reading") do
+            new = attrs["group_reading"]
+            report_reading(GroupReading.apply_change(old_reading, new))
+            warn_unknown_bots(new)
+          end
+
+          :ok
 
         unknown ->
           {:error,
@@ -296,7 +311,96 @@ defmodule Druzhok.CLI do
     end
   end
 
+  defp run(["group-privacy-off" | args]) when length(args) <= 2 do
+    {apply, names} = Enum.split_with(args, &(&1 == "--apply"))
+
+    bots =
+      case names do
+        [] -> Repo.all(from(i in Instance, where: i.delete_requested == false, order_by: i.name))
+        [name] -> List.wrap(Repo.get_by(Instance, name: name))
+        _ -> :usage
+      end
+
+    case bots do
+      :usage ->
+        {:error, "usage: group-privacy-off [--apply] [<bot>]"}
+
+      [] ->
+        {:error, "no such bot"}
+
+      bots ->
+        results = for inst <- bots, do: privacy_off(inst, apply != [])
+        if apply == [], do: IO.puts("dry run: nothing changed; --apply to switch")
+
+        if Enum.any?(results, &(&1 == :error)),
+          do: {:error, "some bots were not switched; see above"},
+          else: :ok
+    end
+  end
+
   defp run(args), do: {:error, "unknown command: #{Enum.join(args, " ")} (try: druzhok help)"}
+
+  defp report_reading(%{restart: restart, dropped: dropped}) do
+    IO.puts(
+      "group_reading: settings_seq bumped for " <>
+        if(restart == [], do: "no bot", else: Enum.join(restart, ", ")) <>
+        " (awake ones restart when quiet, asleep ones take it at their wake)"
+    )
+
+    for {name, n} <- Enum.sort(dropped),
+        do: IO.puts("group_reading: #{name}: #{n} queued group message(s) dropped (mode_switch)")
+  end
+
+  # A typo in a list turns nobody on; say so rather than leave it quiet.
+  defp warn_unknown_bots(value) do
+    case GroupReading.names(value) do
+      :all ->
+        :ok
+
+      names ->
+        known = Repo.all(from(i in Instance, where: i.name in ^names, select: i.name))
+
+        for name <- names -- known,
+            do: IO.puts("group_reading: no bot named #{name} (ignored)")
+    end
+  end
+
+  # One bot of group-privacy-off: what getMe says, then (with --apply) the switch.
+  defp privacy_off(%Instance{telegram_token: token} = inst, apply?)
+       when is_binary(token) and token != "" do
+    {line, result} =
+      case Druzhok.Telegram.API.get_me(token) do
+        {:ok, %{"can_read_all_group_messages" => true}} ->
+          {"reads every group message already", :ok}
+
+        {:ok, %{"can_read_all_group_messages" => false}} when not apply? ->
+          {"privacy on: would turn it off", :ok}
+
+        {:ok, %{"can_read_all_group_messages" => false}} ->
+          case Druzhok.Telegram.GroupPrivacy.set(token, true) do
+            # The panel's getMe cache is the server's: it shows this within the hour.
+            {:ok, true, _me} ->
+              {"privacy turned off", :ok}
+
+            {:error, reason} ->
+              {"error: #{inspect(reason) |> String.slice(0, 200)}", :error}
+          end
+
+        {:ok, _me} ->
+          {"getMe does not say (older Bot API?): skipped", :ok}
+
+        {:error, reason} ->
+          {"getMe failed: #{inspect(reason) |> String.slice(0, 200)}", :error}
+      end
+
+    IO.puts("#{pad(inst.name, 28)} #{line}")
+    result
+  end
+
+  defp privacy_off(inst, _apply?) do
+    IO.puts("#{pad(inst.name, 28)} no token: skipped")
+    :ok
+  end
 
   defp describe_limit(:off), do: "off"
   defp describe_limit({mb, files}), do: "#{mb} MB, #{files} files"

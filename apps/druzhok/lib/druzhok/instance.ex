@@ -66,6 +66,9 @@ defmodule Druzhok.Instance do
     # Its own gVisor sandbox (Druzhok.BotSandbox): the runtime the running bot
     # was started with, "native" or "gvisor". The choice itself, runtime, is below.
     field(:started_runtime, :string)
+    # Group reading (Druzhok.GroupReading): whether the running bot was started
+    # with it on. The switch itself is Settings `group_reading`.
+    field(:started_group_reading, :boolean, default: false)
     field(:woke_at, :utc_datetime)
     field(:start_error, :string)
     field(:start_failed_at, :utc_datetime_usec)

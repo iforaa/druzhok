@@ -203,6 +203,8 @@ export interface Bot {
     memory_provider: string
     /** Whether the bot gets every group message (Telegram's privacy mode off); null when Telegram did not say. */
     read_all_group_messages: boolean | null
+    /** Group reading (operator's switch): sees whole groups, answers when called, full abilities there. */
+    group_reading: boolean
   }
   /** What happens to settings saved in the panel (panel controls spec). */
   apply: { state: ApplyState; error: string | null }
