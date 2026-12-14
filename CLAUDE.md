@@ -134,7 +134,12 @@ Always use `/my-commit` for committing changes.
   the fork then sends that turn's own generated pictures and lets the bot see photos posted there; no `vision` tool, no other media.
   Redraws use only current-run `ref:` values in «Фото N» labels, issued for attached or replied-to photos and usable for refinements while that run is working; without a current label, ask for a reply to the photo and a bot mention. Limits, counted on what would be answered (`group_rate_events`, so they
   survive a restart and a sleep): Settings `group_rate_user_per_min` (5) and `group_rate_chat_per_hour` (30); over them the update is acknowledged and not stored, with one notice an hour per chat.
-  `group_shared_memory` is forced off whatever the column says. `poll` and chatless `poll_answer` updates name no chat and are dropped.
+  `group_shared_memory` is forced off whatever the column says.
+  **Polls** (fork tool `telegram_poll`, Telegram turns only: `Voice.product_rules/1` names it, `app_rules` not): votes
+  (`poll`, `poll_answer` updates: `GroupChats.vote?/1`) pass the gate before any chat is looked for (`voter_chat` is who voted, never a group row
+  or an owner note), are stored `wakes: false` and never wake (`Addressed`), wait 7 days like chatter but are not chatter (`drop_chatter` keeps
+  them), and are capped per bot at the newest 2000 (`vote_cap`); hermes keeps them in its poll store and ignores unknown poll ids. A poll a person
+  posts is a message (`message.poll`, in `@answered_payloads`), gated and rate-limited like text.
   **Privacy mode** (`Telegram.GroupPrivacy`): new managed bots get it off at provisioning (Bot API 10.5 `setMySettings`,
   `can_read_all_group_messages: true`), so the group name (`trigger_name`) works without an @mention and no admin is needed. Telegram
   holds the value, no column: `getMe` reads it, the panel switches it (`POST /app/api/group-privacy {"on": bool}`, init data under 10 min).
@@ -151,7 +156,7 @@ Always use `/my-commit` for committing changes.
   Hermes reads env at start, so wakes and rate limits judge an awake bot by `instances.started_group_reading` (written from the env it started
   with) and an asleep or stopped one by the live setting. `ops/druzhok settings set group_reading=…` applies a change at once
   (`GroupReading.apply_change/2`): `settings_seq` bumped for every bot whose mode differs from its started one (quiet restart), and a bot going
-  on → off has its pending `wakes: false` rows dropped (`mode_switch`), which an off-mode bot answering everything would otherwise answer.
+  on → off has its pending chatter (`wakes: false` rows other than votes) dropped (`mode_switch`), which an off-mode bot answering everything would otherwise answer.
   Rollback: `group_reading=` (empty). Older bots that still have privacy mode on: `sudo ops/druzhok group-privacy-off` (dry run), then `--apply`.
 - `hermes-agent/` is a separate, gitignored git repo (the hermes fork clone) — never `git add` it into druzhok.
 

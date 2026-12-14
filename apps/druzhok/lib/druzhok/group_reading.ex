@@ -88,8 +88,9 @@ defmodule Druzhok.GroupReading do
       already under way read that one): `settings_seq` is bumped, so the
       lifecycle controller quiet-restarts an awake bot into it (an asleep one
       takes it at its wake);
-    * mode went on → off (by the setting, or it runs on): its pending
-      `wakes: false` rows are dropped as `"mode_switch"`. With
+    * mode went on → off (by the setting, or it runs on): its pending chatter
+      (`wakes: false` rows other than votes, `Inbox.drop_chatter/2`) is dropped
+      as `"mode_switch"`. With
       `TELEGRAM_REQUIRE_MENTION=false` an off-mode bot would answer every one of
       them, up to a week of chatter, outside the group rate limits.
 

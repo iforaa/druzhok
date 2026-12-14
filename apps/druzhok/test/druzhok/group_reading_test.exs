@@ -326,6 +326,69 @@ defmodule Druzhok.GroupReadingTest do
       assert :ok = Inbox.enqueue(inst.id, 702, payload.(-1), wakes: false)
       refute pending?(inst, 2)
     end
+
+    test "votes: at most the bot's newest 2000, apart from chatter", %{inst: inst} do
+      now = DateTime.utc_now()
+      answer = Jason.encode!(%{"poll_answer" => %{"poll_id" => "p", "user" => %{"id" => 7}, "option_ids" => [0]}})
+      poll = Jason.encode!(%{"poll" => %{"id" => "p", "options" => [], "total_voter_count" => 1}})
+
+      rows =
+        for id <- 1..2000,
+            do: %{instance_id: inst.id, update_id: id, payload: answer, received_at: now, wakes: false, attempts: 0}
+
+      Repo.insert_all(Inbox, rows)
+      # Chatter, and a poll a person posted in a group (a message), are not votes.
+      row(inst, 2500, %{wakes: false})
+
+      group_poll =
+        Jason.encode!(%{"message" => %{"chat" => %{"id" => -1, "type" => "group"}, "poll" => %{"id" => "q"}}})
+
+      assert :ok = Inbox.enqueue(inst.id, 2501, group_poll, wakes: false)
+      assert pending?(inst, 1)
+
+      assert :ok = Inbox.enqueue(inst.id, 3000, poll, wakes: false)
+      assert reason(inst, 1) == "vote_cap"
+      assert pending?(inst, 2)
+      assert pending?(inst, 3000)
+      assert pending?(inst, 2500)
+      assert pending?(inst, 2501)
+    end
+
+    test "the chatter cap never drops a vote", %{inst: inst} do
+      now = DateTime.utc_now()
+      vote = Jason.encode!(%{"poll" => %{"id" => "p"}})
+      chatter = Jason.encode!(%{"message" => %{"chat" => %{"id" => -1, "type" => "group"}}})
+
+      rows =
+        for id <- 1..600,
+            do: %{instance_id: inst.id, update_id: id, payload: vote, received_at: now, wakes: false, attempts: 0}
+
+      Repo.insert_all(Inbox, rows)
+      row(inst, 700, %{wakes: false})
+      assert :ok = Inbox.enqueue(inst.id, 701, chatter, wakes: false)
+
+      assert pending?(inst, 1)
+      assert pending?(inst, 700)
+    end
+
+    test "votes wait 7 days, like chatter", %{inst: inst} do
+      now = DateTime.utc_now()
+      vote = Jason.encode!(%{"poll" => %{"id" => "p"}})
+
+      for {id, h} <- [{1, 6 * 24 + 23}, {2, 7 * 24 + 1}] do
+        Repo.insert!(%Inbox{
+          instance_id: inst.id,
+          update_id: id,
+          payload: vote,
+          received_at: DateTime.add(now, -h * 3600),
+          wakes: false
+        })
+      end
+
+      assert {1, 0} = Inbox.housekeep(inst.id, now)
+      assert pending?(inst, 1)
+      assert reason(inst, 2) == "expired"
+    end
   end
 
   describe "apply_change/2" do
@@ -341,9 +404,12 @@ defmodule Druzhok.GroupReadingTest do
 
       payload = Jason.encode!(%{"message" => %{"chat" => %{"id" => -1, "type" => "group"}}})
 
+      vote = Jason.encode!(%{"poll_answer" => %{"poll_id" => "p", "user" => %{"id" => 7}, "option_ids" => [0]}})
+
       for inst <- [was_on, asleep_on, turns_on, stays_off] do
         :ok = Inbox.enqueue(inst.id, 1, payload, wakes: false)
         :ok = Inbox.enqueue(inst.id, 2, payload, wakes: true)
+        :ok = Inbox.enqueue(inst.id, 3, vote, wakes: false)
       end
 
       result = GroupReading.apply_change("gr-was-on,gr-asleep-on", "gr-turns-on")
@@ -362,6 +428,9 @@ defmodule Druzhok.GroupReadingTest do
       assert dropped.(was_on, 1) == "mode_switch"
       assert dropped.(asleep_on, 1) == "mode_switch"
       assert dropped.(was_on, 2) == nil
+      # A vote is not chatter: hermes reads it in either mode.
+      assert dropped.(was_on, 3) == nil
+      assert dropped.(asleep_on, 3) == nil
       assert dropped.(turns_on, 1) == nil
       # Off before and after: its chatter is delivered at the next wake as today.
       assert dropped.(stays_off, 1) == nil

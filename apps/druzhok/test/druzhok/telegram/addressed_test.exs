@@ -33,6 +33,17 @@ defmodule Druzhok.Telegram.AddressedTest do
     end
   end
 
+  test "votes never wake: hermes only stores them", %{inst: inst} do
+    refute Addressed.wakes?(inst, %{"poll" => %{"id" => "p"}})
+    refute Addressed.wakes?(inst, %{"poll_answer" => %{"poll_id" => "p", "user" => %{"id" => 1}}})
+
+    refute Addressed.wakes?(inst, %{
+             "poll_answer" => %{"poll_id" => "p", "voter_chat" => %{"id" => -100, "type" => "channel"}}
+           })
+
+    refute Addressed.wakes?(%{inst | mention_only: false}, %{"poll" => %{"id" => "p"}})
+  end
+
   test "private chats, callbacks and other updates wake", %{inst: inst} do
     assert Addressed.wakes?(inst, %{"message" => %{"chat" => %{"id" => 5, "type" => "private"}}})
     assert Addressed.wakes?(inst, %{"callback_query" => %{}})

@@ -183,8 +183,7 @@ defmodule DruzhokWebWeb.TelegramWebhookControllerTest do
         %{"chat_join_request" => %{"chat" => @group}},
         %{"message_reaction" => %{"chat" => @group}},
         %{"message_reaction_count" => %{"chat" => @group}},
-        %{"chat_boost" => %{"chat" => @group}},
-        %{"poll_answer" => %{"voter_chat" => @group}}
+        %{"chat_boost" => %{"chat" => @group}}
       ]
 
       for {kind, i} <- Enum.with_index(kinds) do
@@ -194,10 +193,19 @@ defmodule DruzhokWebWeb.TelegramWebhookControllerTest do
       assert Inbox.pending_count(bot.id) == 0
     end
 
-    test "a poll update names no chat, so it is dropped", %{bot: bot} do
-      send_update(bot, %{"update_id" => 601, "poll" => %{"id" => "1"}})
-      send_update(bot, %{"update_id" => 602, "poll_answer" => %{"user" => %{"id" => 1}}})
-      assert Inbox.pending_count(bot.id) == 0
+    test "votes are queued not waking, one cast as a chat too, and open no group row", %{bot: bot} do
+      sleeping = Repo.update!(Ecto.Changeset.change(bot, sleeping: true, active: true))
+
+      send_update(sleeping, %{"update_id" => 601, "poll" => %{"id" => "1"}})
+      send_update(sleeping, %{"update_id" => 602, "poll_answer" => %{"poll_id" => "1", "user" => %{"id" => 1}}})
+      send_update(sleeping, %{"update_id" => 603, "poll_answer" => %{"poll_id" => "1", "voter_chat" => @group}})
+
+      assert Inbox.pending_count(bot.id) == 3
+      refute Inbox.next_waking(bot.id)
+      refute row(bot)
+      after_ = Repo.get!(Instance, bot.id)
+      assert after_.sleeping
+      assert after_.start_seq == sleeping.start_seq
     end
 
     test "private chats pass as before, callbacks too", %{bot: bot} do
@@ -364,6 +372,19 @@ defmodule DruzhokWebWeb.TelegramWebhookControllerTest do
 
       send_update(bot, message(603))
       assert Inbox.pending_count(bot.id) == 3
+    end
+
+    test "a poll a person posts is answered, so it counts in the limits", %{bot: bot} do
+      Settings.set("group_rate_user_per_min", "1")
+      approve(bot)
+
+      poll = update_in(message(601, %{"poll" => %{"id" => "q"}}), ["message"], &Map.delete(&1, "text"))
+      send_update(bot, poll)
+      [[count]] = Repo.query!("SELECT count(*) FROM group_rate_events").rows
+      assert count == 1
+
+      send_update(bot, message(602))
+      assert Inbox.pending_count(bot.id) == 1
     end
 
     test "old rate events are pruned", %{bot: bot} do

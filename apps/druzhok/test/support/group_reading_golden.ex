@@ -4,7 +4,10 @@ defmodule Druzhok.GroupReadingGolden do
   telegram extra, the prompt, the help text and the wake decisions, for a few
   bots. `outputs/0` computes them; `test/fixtures/group_reading_off.json` holds
   what `origin/main` (8964ab3, before the switch) computed with this same module,
-  and `GroupReadingTest` compares the two.
+  and `GroupReadingTest` compares the two. Since then it is rewritten only for a
+  deliberate prompt or help change (the Telegram polls line): rebuild it with the
+  same command from the branch making that change, with group reading off, and
+  check that its diff holds that change and nothing else.
 
   To regenerate, in a checkout of 8964ab3 (test DB migrated):
   `MIX_ENV=test mix run -e 'Code.require_file("<this file>"); File.write!("<fixture>",

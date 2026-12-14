@@ -74,6 +74,13 @@ defmodule Druzhok.Runtime.Hermes.VoiceTest do
     assert soul(home) == "мои правила"
   end
 
+  test "polls are a Telegram capability: app rules do not name the tool" do
+    line = "- опросы в Telegram: создать, посмотреть голоса, закрыть (инструмент telegram_poll);"
+    assert Voice.product_rules(%{name: "b"}) =~ line
+    refute Voice.app_rules(%{name: "b"}) =~ "telegram_poll"
+    refute Voice.product_rules(%{name: "b", ruoc_partner: "app"}) =~ "telegram_poll"
+  end
+
   defp soul(home), do: File.read!(Path.join(home, "SOUL.md"))
   defp put_soul(home, text), do: File.write!(Path.join(home, "SOUL.md"), text)
   defp agents(home), do: Path.join([home, "workspace", "AGENTS.md"])
