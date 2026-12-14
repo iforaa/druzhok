@@ -49,13 +49,11 @@ hermes's own /start greeting.
 
 ru (bot `language` ru, the default):
 
-> Привет! Я {имя}. Говорят, первое впечатление нельзя произвести дважды, так что я немного волнуюсь 😅
-> Давайте по-простому: что бы вы с радостью сбросили с плеч на этой неделе?
+> Привет! Я {имя}, ваш новый помощник 😊 Я много что умею — рассказать подробнее?
 
 en:
 
-> Hi! I'm {name}. They say you never get a second chance at a first impression, so I'm a little nervous 😅
-> Let's keep it simple: what would you happily take off your plate this week?
+> Hi! I'm {name}, your new assistant 😊 I can do a lot — want me to tell you more?
 
 `{имя}` is the row's `display_name`, else the bot's Telegram first name. Plain text (no parse mode), one emoji,
 no button (the «Кабинет» menu button next to the input stays). Sent by druzhok with the bot's token
@@ -165,8 +163,9 @@ In `store/2`, for a private message from the owner while `greeting_reply_pending
 The note (bot's language) does not depend on where hermes puts it: for voice the fork places the transcript
 before the caption (`gateway/run_inbound_transcription.py` `_prepend_media_prefix`).
 
-> [Сервис, не владелец: ты уже поприветствовал владельца сообщением «<the welcome>». Это сообщение владельца
-> — ответ на приветствие: отнесись всерьёз, предложи конкретную помощь, запомни, что он рассказал.]
+> [Сервис, не владелец: ты уже поприветствовал владельца сообщением «<the welcome>». Это сообщение владельца —
+> ответ на него. Если он согласен узнать больше, коротко расскажи, что умеешь, и предложи попробовать одну
+> конкретную задачу; если он сразу пишет о деле — помоги с ним. Запомни, что он о себе рассказал.]
 
 Hermes sees one ordinary owner turn with the note; it is in the session from then on, and /new drops it with
 everything else.

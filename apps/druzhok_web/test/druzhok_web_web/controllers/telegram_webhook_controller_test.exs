@@ -436,7 +436,7 @@ defmodule DruzhokWebWeb.TelegramWebhookControllerTest do
          %{conn: conn, bot: bot, sent: sent} do
       assert response(push(conn, bot.name, owner(701, "/start"), "sekret"), 200) == ""
       assert Inbox.pending_count(bot.id) == 0
-      assert [%{"chat_id" => 7, "text" => "Привет! Я Кузя." <> _}] = messages(sent)
+      assert [%{"chat_id" => 7, "text" => "Привет! Я Кузя," <> _}] = messages(sent)
 
       assert response(push(build_conn(), bot.name, owner(702, "разобрать почту"), "sekret"), 200)
       text = Jason.decode!(Inbox.next_pending(bot.id).payload)["message"]["text"]

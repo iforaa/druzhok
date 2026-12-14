@@ -27,23 +27,21 @@ defmodule Druzhok.Greeting do
   alias Druzhok.Telegram.API
 
   @welcome %{
-    "ru" =>
-      "Привет! Я %{name}. Говорят, первое впечатление нельзя произвести дважды, так что я немного волнуюсь 😅\n" <>
-        "Давайте по-простому: что бы вы с радостью сбросили с плеч на этой неделе?",
-    "en" =>
-      "Hi! I'm %{name}. They say you never get a second chance at a first impression, so I'm a little nervous 😅\n" <>
-        "Let's keep it simple: what would you happily take off your plate this week?"
+    "ru" => "Привет! Я %{name}, ваш новый помощник 😊 Я много что умею — рассказать подробнее?",
+    "en" => "Hi! I'm %{name}, your new assistant 😊 I can do a lot — want me to tell you more?"
   }
 
   @note %{
     "ru" =>
       "[Сервис, не владелец: ты уже поприветствовал владельца сообщением «%{welcome}». " <>
-        "Это сообщение владельца — ответ на приветствие: отнесись всерьёз, предложи конкретную помощь, " <>
-        "запомни, что он рассказал.]",
+        "Это сообщение владельца — ответ на него. Если он согласен узнать больше, коротко расскажи, " <>
+        "что умеешь, и предложи попробовать одну конкретную задачу; если он сразу пишет о деле — " <>
+        "помоги с ним. Запомни, что он о себе рассказал.]",
     "en" =>
       "[Service, not the owner: you already greeted the owner with «%{welcome}». " <>
-        "This message from the owner answers that greeting: take it seriously, offer concrete help, " <>
-        "remember what they tell you.]"
+        "This message from the owner answers it. If they want to know more, briefly say what you can do " <>
+        "and suggest one concrete task to try; if they go straight to a task, help with it. " <>
+        "Remember what they tell you about themselves.]"
   }
 
   @media ~w(voice audio photo document video video_note animation)
