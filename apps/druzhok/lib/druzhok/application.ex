@@ -5,6 +5,7 @@ defmodule Druzhok.Application do
 
   @impl true
   def start(_type, _args) do
+    :ok = Druzhok.Reminders.attach_telemetry()
     # The tenant-fs helper, kept open (Druzhok.TenantFiles).
     children =
       [

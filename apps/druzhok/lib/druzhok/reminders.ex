@@ -43,6 +43,9 @@ defmodule Druzhok.Reminders do
   @max_tries 5
   @max_fail_streak 3
   @default_retry_s 60
+  # Process keys of a send in progress (`attach_telemetry/0`).
+  @send_finch :druzhok_reminder_send_finch
+  @send_started :druzhok_reminder_send_started
   @batch 200
   @row_timeout_ms 30_000
   @default_tz "Europe/Moscow"
@@ -300,7 +303,6 @@ defmodule Druzhok.Reminders do
          :ok <- window(sched),
          :ok <- under_cap(inst),
          :ok <- gate(inst, fields, deadline, opts),
-         :ok <- still_enabled(inst),
          :ok <- before(deadline) do
       # Built before the insert: once the row is stored nothing can turn into a refusal.
       shape = struct(Reminder, row)
@@ -330,10 +332,18 @@ defmodule Druzhok.Reminders do
   end
 
   # The switch read again: it may have gone off while the gate ran.
-  defp still_enabled(inst) do
+  # The bot as it is at the insert (the gate took seconds): still on, and
+  # still owned by the chat the reminder is for.
+  defp still_ours(inst, chat_id) do
     case Repo.get(Instance, inst.id) do
-      %Instance{} = fresh -> check_enabled(fresh)
-      nil -> {:refuse, :off, "бота нет"}
+      nil ->
+        {:refuse, :off, "бота нет"}
+
+      %Instance{owner_telegram_id: ^chat_id} = fresh ->
+        check_enabled(fresh)
+
+      %Instance{} ->
+        {:refuse, :origin, "владелец бота сменился"}
     end
   end
 
@@ -360,16 +370,29 @@ defmodule Druzhok.Reminders do
     end
   end
 
+  # Conditional on the bot as it is now, in one transaction with the insert
+  # (an owner change cancels in a transaction too: `update_instance/1`).
   defp insert(inst, row, reply, shape) do
     changeset = Ecto.Changeset.change(%Reminder{}, row)
 
-    case Repo.insert(changeset) do
+    result =
+      Repo.transaction(fn ->
+        with :ok <- still_ours(inst, row.chat_id),
+             {:ok, stored} <- Repo.insert(changeset) do
+          stored
+        else
+          {:refuse, _, _} = refusal -> Repo.rollback(refusal)
+          {:error, _} -> Repo.rollback({:refuse, :insert, "не сохранилось"})
+        end
+      end)
+
+    case result do
       {:ok, stored} ->
         log_stored(inst, stored)
         {:ok, reply.(stored.id), structured(shape, stored.id)}
 
-      {:error, _} ->
-        refuse(inst, :insert, "не сохранилось")
+      {:error, {:refuse, why, text}} ->
+        refuse(inst, why, text)
     end
   end
 
@@ -834,18 +857,28 @@ defmodule Druzhok.Reminders do
   defp deliver(r, inst, clock) do
     opts = if r.thread_id, do: %{message_thread_id: thread(r.thread_id)}, else: %{}
 
-    outcome =
+    finch = Application.get_env(:druzhok, :reminders_finch, Druzhok.Reminders.Finch)
+    send = Application.get_env(:druzhok, :reminders_send, &API.send_message_status/5)
+    # Marked by `send_started/4` when Finch starts writing this request.
+    Process.put(@send_finch, finch)
+    Process.delete(@send_started)
+
+    result =
       try do
-        API.send_message_status(inst.telegram_token, r.chat_id, "⏰ " <> r.text, opts,
-          finch: Application.get_env(:druzhok, :reminders_finch, Druzhok.Reminders.Finch),
+        send.(inst.telegram_token, r.chat_id, "⏰ " <> r.text, opts,
+          finch: finch,
           pool_timeout: Application.get_env(:druzhok, :reminders_pool_timeout_ms, 5_000)
         )
-        |> outcome()
       rescue
-        _ -> {:unknown, "crash"}
+        e -> {:crashed, crash_class(e)}
       catch
-        _, _ -> {:unknown, "crash"}
+        kind, _ -> {:crashed, inspect(kind)}
       end
+
+    started? = Process.get(@send_started, false)
+    Process.delete(@send_finch)
+    Process.delete(@send_started)
+    outcome = phase_outcome(result, started?)
 
     # After the send: a retry waits from here, the next time is the first after it.
     now = clock.()
@@ -925,6 +958,57 @@ defmodule Druzhok.Reminders do
   end
 
   @never_opened [:econnrefused, :nxdomain, :ehostunreach, :enetunreach]
+
+  @doc """
+  Attach the handler that tells a reminder send whether Finch started writing
+  its request (`[:finch, :send, :start]`, run in the calling process). Called
+  once at boot (`Druzhok.Application`); attaching again is harmless.
+  """
+  def attach_telemetry do
+    :telemetry.attach(
+      "druzhok-reminders-send-start",
+      [:finch, :send, :start],
+      &__MODULE__.send_started/4,
+      nil
+    )
+
+    :ok
+  end
+
+  @doc false
+  def send_started(_event, _measurements, %{name: name}, _config) do
+    if name != nil and Process.get(@send_finch) == name, do: Process.put(@send_started, true)
+    :ok
+  end
+
+  def send_started(_, _, _, _), do: :ok
+
+  # By phase: a reply (or a known no-connection case) speaks for itself; any
+  # other error, exception or exit before Finch started writing the request
+  # is certainly not sent (retry); after it, maybe delivered.
+  defp phase_outcome({:ok, _} = r, _), do: outcome(r)
+  defp phase_outcome({:error, {:http, _, _}} = r, _), do: outcome(r)
+  defp phase_outcome({:error, {:not_sent, _}} = r, _), do: outcome(r)
+  defp phase_outcome({:error, :no_token} = r, _), do: outcome(r)
+  defp phase_outcome({:error, %{"error_code" => _}} = r, _), do: outcome(r)
+
+  defp phase_outcome({:crashed, class}, false),
+    do: {:retry, @default_retry_s, "not sent: #{class}"}
+
+  defp phase_outcome({:crashed, _}, true), do: {:unknown, "crash"}
+
+  defp phase_outcome({:error, reason}, false),
+    do: {:retry, @default_retry_s, "not sent: #{error_class(reason)}"}
+
+  defp phase_outcome(other, true), do: outcome(other)
+  defp phase_outcome(_, false), do: {:retry, @default_retry_s, "not sent: odd reply"}
+
+  defp error_class(%{__struct__: mod, reason: reason}) when is_atom(reason),
+    do: "#{inspect(mod)} #{reason}"
+
+  defp error_class(%{__struct__: mod}), do: inspect(mod)
+  defp error_class(reason) when is_atom(reason), do: inspect(reason)
+  defp error_class(_), do: "error"
 
   @doc false
   # What a send's result means (spec §5): `:ok`; `{:retry, seconds, why}`,

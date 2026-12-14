@@ -19,9 +19,11 @@ defmodule Druzhok.Telegram.API do
   `send_message/4` keeping the HTTP status of a refusal: `{:ok, result}`,
   `{:error, {:http, status, body}}` for a non-200 answer (body as sent),
   `{:error, map}` for a 200 with `ok: false`, `{:error, transport}` when no
-  answer came, `{:error, {:not_sent, why}}` when Finch failed before it had a
-  connection (no pool, pool checkout timeout or exit): nothing went out. Options: `:finch` (default
-  `Druzhok.Finch`), `:receive_timeout` (35 s, each read), `:pool_timeout` (5 s).
+  answer came, `{:error, {:not_sent, why}}` for the known cases where Finch
+  had no connection (no pool, pool checkout timeout or exit): nothing went
+  out. Other failures raise or exit; `Druzhok.Reminders` decides by phase.
+  Options: `:finch` (default `Druzhok.Finch`), `:receive_timeout` (35 s, each
+  read), `:pool_timeout` (5 s).
   Plain reminders (`Druzhok.Reminders`) classify by the status first.
   """
   def send_message_status(token, chat_id, text, params \\ %{}, opts \\ [])
@@ -62,24 +64,10 @@ defmodule Druzhok.Telegram.API do
       if String.starts_with?(Exception.message(e), "Finch was unable to provide a connection"),
         do: {:error, {:not_sent, :pool_timeout}},
         else: reraise(e, __STACKTRACE__)
-
-    # The Finch instance not running: its registry lookup fails.
-    e in ArgumentError ->
-      if finch_lookup?(e, __STACKTRACE__),
-        do: {:error, {:not_sent, :no_finch}},
-        else: reraise(e, __STACKTRACE__)
   catch
     # NimblePool's checkout call failed (pool dead or gone): no connection yet.
     # Anything after the checkout stays a plain error (maybe delivered).
     :exit, {_, {NimblePool, :checkout, _}} -> {:error, {:not_sent, :checkout}}
-  end
-
-  defp finch_lookup?(e, stack) do
-    Exception.message(e) =~ ~r/^(unknown registry|Finch instance .* is not running)/ and
-      Enum.any?(stack, fn
-        {mod, _, _, _} -> mod in [Finch, Finch.Pool.Manager, Registry]
-        _ -> false
-      end)
   end
 
   def delete_message(token, chat_id, message_id) do

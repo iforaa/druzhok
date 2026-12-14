@@ -276,6 +276,21 @@ defmodule Druzhok.RemindersTest do
       assert count(inst) == 0
     end
 
+    test "the owner changed while the gate ran: refused, nothing stored", %{inst: inst} do
+      fun = fn _, _ ->
+        Repo.update_all(from(i in Instance, where: i.id == ^inst.id),
+          set: [owner_telegram_id: 999]
+        )
+
+        @fixed
+      end
+
+      assert {:error, text} = capture_log_result(fn -> add(inst, args(), classify: fun) end)
+      assert text =~ "владелец бота сменился"
+      assert text =~ @fallback
+      assert count(inst) == 0
+    end
+
     test "a crash inside add is a refusal with the fallback", %{inst: inst} do
       log =
         capture_log(fn ->
@@ -1478,11 +1493,6 @@ defmodule Druzhok.RemindersTest do
       now = DateTime.utc_now()
       capture_log(fn -> Reminders.send_due(now) end)
       assert_not_sent(r, now, tg, "no finch")
-
-      assert {:error, {:not_sent, :no_finch}} =
-               Druzhok.Telegram.API.send_message_status(@token, 1, "x", %{},
-                 finch: :reminders_test_no_such_finch
-               )
     end
 
     test "the pool's worker gone: pool_not_available, not sent", %{inst: inst, tg: tg} do
@@ -1533,6 +1543,92 @@ defmodule Druzhok.RemindersTest do
 
       assert {:error, {:not_sent, :checkout}} =
                Druzhok.Telegram.API.send_message_status(@token, 1, "x", %{}, finch: f.name)
+    end
+
+    # A fresh Finch of its own (no pool started yet) with one of its
+    # supervisor's children stopped.
+    defp finch_without(child) do
+      name = :"reminders_test_finch_#{System.unique_integer([:positive])}"
+      start_supervised!({Finch, name: name, pools: %{default: [size: 1, count: 1]}})
+      Application.put_env(:druzhok, :reminders_finch, name)
+      on_exit(fn -> Application.delete_env(:druzhok, :reminders_finch) end)
+      top = :"#{name}.Supervisor"
+      pid = Process.whereis(:"#{name}.#{child}")
+
+      {id, _, _, _} =
+        Supervisor.which_children(top) |> Enum.find(fn {_, p, _, _} -> p == pid end)
+
+      :ok = Supervisor.terminate_child(top, id)
+      name
+    end
+
+    test "Finch's pool supervisor gone (noproc starting the pool): not sent", %{
+      inst: inst,
+      tg: tg
+    } do
+      name = finch_without("PoolSupervisor")
+
+      assert catch_exit(
+               Druzhok.Telegram.API.send_message_status(@token, 1, "x", %{}, finch: name)
+             )
+             |> elem(0) == :noproc
+
+      r = row(%{instance_id: inst.id})
+      now = DateTime.utc_now()
+      capture_log(fn -> Reminders.send_due(now) end)
+      assert_not_sent(r, now, tg, "noproc")
+    end
+
+    test "Finch's supervisor registry gone: not sent", %{inst: inst, tg: tg} do
+      name = finch_without("SupervisorRegistry")
+
+      assert_raise CaseClauseError, fn ->
+        Druzhok.Telegram.API.send_message_status(@token, 1, "x", %{}, finch: name)
+      end
+
+      r = row(%{instance_id: inst.id})
+      now = DateTime.utc_now()
+      capture_log(fn -> Reminders.send_due(now) end)
+      assert_not_sent(r, now, tg, "supervisor registry")
+    end
+
+    test "by phase: a failure before the request went out retries, after it counts as sent", %{
+      inst: inst,
+      tg: tg
+    } do
+      on_exit(fn -> Application.delete_env(:druzhok, :reminders_send) end)
+
+      Application.put_env(:druzhok, :reminders_send, fn _, _, _, _, _ ->
+        raise ArgumentError, "before"
+      end)
+
+      a = row(%{instance_id: inst.id})
+      now = DateTime.utc_now()
+      capture_log(fn -> Reminders.send_due(now) end)
+      assert_not_sent(a, now, tg, "raised before the send")
+      Repo.delete_all(from(x in Reminder, where: x.id == ^a.id))
+
+      # The real send goes out, then something raises.
+      Application.put_env(:druzhok, :reminders_send, fn t, c, x, p, o ->
+        _ = Druzhok.Telegram.API.send_message_status(t, c, x, p, o)
+        raise ArgumentError, "after"
+      end)
+
+      b = row(%{instance_id: inst.id})
+      capture_log(fn -> Reminders.send_due() end)
+      assert length(sends(tg)) == 1
+      assert {reload(b).state, reload(b).last_error} == {"done", "не знаем, дошло ли"}
+
+      # An exit after the request went out: the same.
+      Application.put_env(:druzhok, :reminders_send, fn t, c, x, p, o ->
+        _ = Druzhok.Telegram.API.send_message_status(t, c, x, p, o)
+        exit(:boom)
+      end)
+
+      c = row(%{instance_id: inst.id})
+      capture_log(fn -> Reminders.send_due() end)
+      assert length(sends(tg)) == 2
+      assert reload(c).state == "done"
     end
 
     test "an expired claim counts its own occurrence once and leaves a newer one due", %{

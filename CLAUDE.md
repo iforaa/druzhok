@@ -262,8 +262,10 @@ Every refusal, and a crash, is `isError` ending «используй инстр�
 `Druzhok.Reminders.Poller` (druzhok.service only, 15 s, at once again after a full batch of 200) claims each due row of an active, not-deleting bot (2-min lease; the claim is an optimistic lock on the row as read plus a `claim_token`
 every mark must match; one pass at a time per node) and sends `⏰ <text>` after re-reading the bot (a new owner fails the row; a stopped bot releases an untried claim
 as it was, while an expired claim is always counted as sent); sends use their own Finch pool (`Druzhok.Reminders.Finch`, 16) and are cut off at
-30 s, left to the lease; a Finch failure before a connection (no instance, no pool, checkout timeout or exit) is a retry.
-A new owner (`BotSettings` → `Reminders.update_instance/1`) cancels the bot's active reminders in the same transaction; a send already connecting is accepted. By HTTP status: 429 and a connection never opened retry (5 tries, Telegram's retry_after uncapped), another 4xx fails a one-shot
+30 s, left to the lease; sent-or-not is decided by phase: any failure before Finch's `[:finch, :send, :start]` for that send
+(`Reminders.attach_telemetry/0`, attached at boot) is a retry, after it maybe delivered.
+A new owner (`BotSettings` → `Reminders.update_instance/1`) cancels the bot's active reminders in the same transaction; a send already connecting is accepted.
+An add stores its row in a transaction that re-reads the bot (still on, owner still the chat), so a mid-gate owner change refuses. By HTTP status: 429 and a connection never opened retry (5 tries, Telegram's retry_after uncapped), another 4xx fails a one-shot
 (a recurring one at 3 in a row), a 5xx, timeout or expired lease counts as sent with «не знаем, дошло ли» (never resent, resets the 4xx streak);
 a one-shot 24 h late fails «пропущено», a recurring one catches up once under 1 h (an expired claim counts only its own occurrence and
 leaves a newer one due); retries obey the same limits, and a recurring retry
