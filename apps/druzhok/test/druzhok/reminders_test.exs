@@ -1395,12 +1395,176 @@ defmodule Druzhok.RemindersTest do
 
       assert {r1.state, r1.tries, r1.sent_count, r1.claim_token} == {"active", 1, 0, nil}
       assert DateTime.diff(r1.next_at, now) in 60..62
-      assert {:retry, 60, "pool busy"} = Reminders.outcome({:error, :pool_timeout})
+
+      assert {:retry, 60, "not sent: pool_timeout"} =
+               Reminders.outcome({:error, {:not_sent, :pool_timeout}})
 
       send(conn, :close)
       Process.exit(holder, :kill)
       restore.()
       assert sends(tg) == []
+    end
+  end
+
+  describe "send path: owner change, Finch failures, expired claim occurrence" do
+    test "a new owner cancels the bot's active reminders in the same write", %{inst: inst} do
+      a = row(%{instance_id: inst.id})
+      done = row(%{instance_id: inst.id, state: "done"})
+
+      assert {:ok, _, _} =
+               Druzhok.BotSettings.update(inst.name, %{"owner_telegram_id" => "999"},
+                 restart: :when_quiet
+               )
+
+      assert {reload(a).state, reload(a).last_error} == {"canceled", "владелец бота сменился"}
+      assert reload(done).state == "done"
+
+      # Anything else saved leaves them alone.
+      b = row(%{instance_id: inst.id, chat_id: 999})
+
+      assert {:ok, _, _} =
+               Druzhok.BotSettings.update(
+                 inst.name,
+                 %{"owner_telegram_id" => "999", "mention_only" => "true"},
+                 restart: :when_quiet
+               )
+
+      assert reload(b).state == "active"
+
+      # A refused write cancels nothing.
+      cs = Instance.changeset(Repo.get!(Instance, inst.id), %{owner_telegram_id: 7, name: ""})
+      assert {:error, _} = Reminders.update_instance(cs)
+      assert reload(b).state == "active"
+    end
+
+    # A Finch of its own, its pool for the Telegram stub already started.
+    defp own_finch(tg) do
+      name = :"reminders_test_finch_#{System.unique_integer([:positive])}"
+      start_supervised!({Finch, name: name, pools: %{default: [size: 1, count: 1]}})
+      Application.put_env(:druzhok, :reminders_finch, name)
+      on_exit(fn -> Application.delete_env(:druzhok, :reminders_finch) end)
+      base = Application.get_env(:druzhok, :telegram_api_base)
+      {:ok, _} = Finch.build(:post, base <> "/warm/sendMessage", [], "{}") |> Finch.request(name)
+      Agent.update(tg.agent, &%{&1 | calls: []})
+
+      [{pool_name, pid, mod}] =
+        Registry.select(name, [{{:"$1", :"$2", :"$3"}, [], [{{:"$1", :"$2", :"$3"}}]}])
+
+      %{name: name, pool_name: pool_name, pid: pid, mod: mod}
+    end
+
+    # Stop the pool's only worker (its supervisor keeps it stopped).
+    defp stop_pool(%{pid: pid}) do
+      [sup | _] = Process.info(pid, :dictionary) |> elem(1) |> Keyword.fetch!(:"$ancestors")
+
+      {id, _, _, _} =
+        Supervisor.which_children(sup) |> Enum.find(fn {_, p, _, _} -> p == pid end)
+
+      :ok = Supervisor.terminate_child(sup, id)
+    end
+
+    defp assert_not_sent(r, now, tg, why) do
+      r1 = reload(r)
+      assert {r1.state, r1.tries, r1.sent_count, r1.claim_token} == {"active", 1, 0, nil}
+      assert r1.last_error == nil
+      assert DateTime.diff(r1.next_at, now) in 60..62, why
+      assert sends(tg) == []
+    end
+
+    test "the Finch instance not running: not sent, retried", %{inst: inst, tg: tg} do
+      Application.put_env(:druzhok, :reminders_finch, :reminders_test_no_such_finch)
+      on_exit(fn -> Application.delete_env(:druzhok, :reminders_finch) end)
+      r = row(%{instance_id: inst.id})
+      now = DateTime.utc_now()
+      capture_log(fn -> Reminders.send_due(now) end)
+      assert_not_sent(r, now, tg, "no finch")
+
+      assert {:error, {:not_sent, :no_finch}} =
+               Druzhok.Telegram.API.send_message_status(@token, 1, "x", %{},
+                 finch: :reminders_test_no_such_finch
+               )
+    end
+
+    test "the pool's worker gone: pool_not_available, not sent", %{inst: inst, tg: tg} do
+      f = own_finch(tg)
+      stop_pool(f)
+      r = row(%{instance_id: inst.id})
+      now = DateTime.utc_now()
+      capture_log(fn -> Reminders.send_due(now) end)
+      assert_not_sent(r, now, tg, "pool not available")
+
+      assert {:error, {:not_sent, :pool_not_available}} =
+               Druzhok.Telegram.API.send_message_status(@token, 1, "x", %{}, finch: f.name)
+    end
+
+    test "the pool dies on checkout: not sent", %{inst: inst, tg: tg} do
+      f = own_finch(tg)
+      stop_pool(f)
+      me = self()
+
+      # A stand-in registered as the pool, dying at the checkout call.
+      fake =
+        spawn(fn ->
+          {:ok, _} = Registry.register(f.name, f.pool_name, f.mod)
+          send(me, :registered)
+
+          receive do
+            _ -> exit(:boom)
+          end
+        end)
+
+      assert_receive :registered
+      r = row(%{instance_id: inst.id})
+      now = DateTime.utc_now()
+      capture_log(fn -> Reminders.send_due(now) end)
+      refute Process.alive?(fake)
+      assert_not_sent(r, now, tg, "checkout exit")
+
+      spawn(fn ->
+        {:ok, _} = Registry.register(f.name, f.pool_name, f.mod)
+        send(me, :registered)
+
+        receive do
+          _ -> exit(:boom)
+        end
+      end)
+
+      assert_receive :registered
+
+      assert {:error, {:not_sent, :checkout}} =
+               Druzhok.Telegram.API.send_message_status(@token, 1, "x", %{}, finch: f.name)
+    end
+
+    test "an expired claim counts its own occurrence once and leaves a newer one due", %{
+      inst: inst,
+      tg: tg
+    } do
+      # Claimed for 03:00, lease long gone; 05:00 is due and 20 min old.
+      r =
+        row(%{
+          instance_id: inst.id,
+          kind: "every",
+          schedule: "every 1 hours",
+          times_left: 5,
+          due_at: ~U[2026-12-14 03:00:00.000000Z],
+          claimed_at: ~U[2026-12-14 03:00:01.000000Z],
+          claim_token: "old",
+          next_at: ~U[2026-12-14 03:00:00.000000Z]
+        })
+
+      capture_log(fn -> Reminders.send_due(~U[2026-12-14 05:20:00.000000Z]) end)
+      r1 = reload(r)
+
+      assert {r1.sent_count, r1.times_left, r1.last_error, r1.next_at, r1.claimed_at} ==
+               {1, 4, "не знаем, дошло ли", ~U[2026-12-14 04:00:00.000000Z], nil}
+
+      assert sends(tg) == []
+
+      # Its own claim: the latest due occurrence, 05:00, sent once.
+      Reminders.send_due(~U[2026-12-14 05:20:01.000000Z])
+      assert length(sends(tg)) == 1
+      r2 = reload(r)
+      assert {r2.sent_count, r2.next_at} == {2, ~U[2026-12-14 06:00:00.000000Z]}
     end
   end
 

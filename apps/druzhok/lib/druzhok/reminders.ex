@@ -595,6 +595,33 @@ defmodule Druzhok.Reminders do
     n
   end
 
+  @doc """
+  Save a bot's changeset. A new owner (`owner_telegram_id`) cancels the bot's
+  active reminders in the same transaction (they were made for the old
+  owner's chat): `last_error` «владелец бота сменился». A send already
+  connecting is not stopped (its mark then finds the row canceled).
+  """
+  def update_instance(%Ecto.Changeset{} = cs) do
+    if Map.has_key?(cs.changes, :owner_telegram_id) and cs.data.id do
+      Repo.transaction(fn ->
+        case Repo.update(cs) do
+          {:ok, inst} ->
+            from(r in Reminder, where: r.instance_id == ^inst.id and r.state == "active")
+            |> Repo.update_all(
+              set: [state: "canceled", last_error: "владелец бота сменился", updated_at: now()]
+            )
+
+            inst
+
+          {:error, cs} ->
+            Repo.rollback(cs)
+        end
+      end)
+    else
+      Repo.update(cs)
+    end
+  end
+
   @doc "Cancel every active reminder of a bot (nil: of every bot). The count."
   def cancel_all(instance_id) do
     q = from(r in Reminder, where: r.state == "active")
@@ -694,7 +721,10 @@ defmodule Druzhok.Reminders do
 
   def process_row(%Reminder{} = r, clock) when is_function(clock, 0) do
     now = clock.()
-    {due, tries} = due_for(r, now)
+
+    # An expired claim resolves the occurrence it was sending, nothing newer.
+    {due, tries} =
+      if r.claimed_at, do: {r.due_at || r.next_at, r.tries}, else: due_for(r, now)
 
     case claim(r, due, tries, now) do
       {:ok, claimed} -> handle(claimed, r, now, clock)
@@ -769,7 +799,7 @@ defmodule Druzhok.Reminders do
       # delivered, whatever the bot's state now: never released, never resent.
       read.claimed_at != nil ->
         log(inst, r, "lease expired, counted as sent")
-        counted(r, now, @unknown)
+        counted(r, now, @unknown, from: r.due_at)
 
       inst == nil or inst.active != true or inst.delete_requested == true ->
         # Stopped or deleting since the pass read it, nothing tried: the row
@@ -877,11 +907,14 @@ defmodule Druzhok.Reminders do
   end
 
   # Maybe delivered: counts as sent (so not a refusal in a row), never sent again.
-  defp counted(r, now, error),
+  # `from:` the occurrence it was: the next one is the first after it, even if
+  # already due (an expired claim leaves a newer occurrence to its own claim).
+  defp counted(r, now, error, opts \\ []),
     do:
       mark(
         r,
-        advance(r, now, sent: true, last_error: error) ++ [last_sent_at: now, fail_streak: 0]
+        advance(r, now, [sent: true, last_error: error] ++ opts) ++
+          [last_sent_at: now, fail_streak: 0]
       )
 
   defp thread(t) do
@@ -899,9 +932,8 @@ defmodule Druzhok.Reminders do
   # `{:unknown, why}`, which may have been delivered.
   def outcome({:ok, _}), do: :ok
   def outcome({:error, :no_token}), do: {:refused, "нет токена"}
-  # No connection was had: certainly not sent.
-  def outcome({:error, :pool_timeout}), do: {:retry, @default_retry_s, "pool busy"}
-  def outcome({:error, :no_pool}), do: {:retry, @default_retry_s, "no pool"}
+  # Finch failed before it had a connection: certainly not sent.
+  def outcome({:error, {:not_sent, why}}), do: {:retry, @default_retry_s, "not sent: #{why}"}
 
   # The HTTP status decides (`API.send_message_status/4`), whatever the body says.
   def outcome({:error, {:http, 429, body}}), do: {:retry, retry_after(telegram_body(body)), "429"}
@@ -976,9 +1008,15 @@ defmodule Druzhok.Reminders do
     ]
 
     cond do
-      r.kind == "once" -> base ++ [state: if(sent?, do: "done", else: "failed")]
-      times_left != nil and times_left <= 0 -> base ++ [state: "done"]
-      true -> base ++ [next_at: Schedule.next_after(r.schedule, r.timezone, r.due_at, now)]
+      r.kind == "once" ->
+        base ++ [state: if(sent?, do: "done", else: "failed")]
+
+      times_left != nil and times_left <= 0 ->
+        base ++ [state: "done"]
+
+      true ->
+        t = Keyword.get(opts, :from, now)
+        base ++ [next_at: Schedule.next_after(r.schedule, r.timezone, r.due_at, t)]
     end
   end
 

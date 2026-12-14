@@ -17,7 +17,7 @@ defmodule Druzhok.BotSettings do
 
   require Logger
 
-  alias Druzhok.{BotManager, I18n, Instance, Repo, Telegram}
+  alias Druzhok.{BotManager, I18n, Instance, Reminders, Repo, Telegram}
   alias Druzhok.Runtime.Hermes
 
   @restart ~w(model image_model language telegram_token mention_only
@@ -170,7 +170,7 @@ defmodule Druzhok.BotSettings do
   defp apply_disk_limit(result, _changes), do: result
 
   defp update_now(inst, changes, restart?) do
-    with {:ok, updated} <- inst |> Instance.changeset(changes) |> Repo.update() do
+    with {:ok, updated} <- inst |> Instance.changeset(changes) |> Reminders.update_instance() do
       if restart?, do: BotManager.restart(inst.name)
       {:ok, updated, restart?}
     end
@@ -188,7 +188,8 @@ defmodule Druzhok.BotSettings do
           ),
         else: changeset
 
-    with {:ok, updated} <- Repo.update(changeset), do: {:ok, updated, restart_field?}
+    with {:ok, updated} <- Reminders.update_instance(changeset),
+         do: {:ok, updated, restart_field?}
   end
 
   # Before the write, so a refusal leaves nothing to undo: not the column, and

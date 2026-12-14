@@ -19,8 +19,8 @@ defmodule Druzhok.Telegram.API do
   `send_message/4` keeping the HTTP status of a refusal: `{:ok, result}`,
   `{:error, {:http, status, body}}` for a non-200 answer (body as sent),
   `{:error, map}` for a 200 with `ok: false`, `{:error, transport}` when no
-  answer came, `{:error, :pool_timeout}` / `{:error, :no_pool}` when no
-  connection was had (nothing sent). Options: `:finch` (default
+  answer came, `{:error, {:not_sent, why}}` when Finch failed before it had a
+  connection (no pool, pool checkout timeout or exit): nothing went out. Options: `:finch` (default
   `Druzhok.Finch`), `:receive_timeout` (35 s, each read), `:pool_timeout` (5 s).
   Plain reminders (`Druzhok.Reminders`) classify by the status first.
   """
@@ -49,18 +49,37 @@ defmodule Druzhok.Telegram.API do
       {:ok, %{status: status, body: resp}} ->
         {:error, {:http, status, resp}}
 
+      # Finch found no pool to check a connection out of.
+      {:error, %Finch.Error{reason: :pool_not_available}} ->
+        {:error, {:not_sent, :pool_not_available}}
+
       {:error, reason} ->
         {:error, reason}
     end
   rescue
-    # Finch's pool checkout timeout: no connection, so nothing went out.
+    # Finch 0.24's pool checkout timeout.
     e in RuntimeError ->
       if String.starts_with?(Exception.message(e), "Finch was unable to provide a connection"),
-        do: {:error, :pool_timeout},
+        do: {:error, {:not_sent, :pool_timeout}},
+        else: reraise(e, __STACKTRACE__)
+
+    # The Finch instance not running: its registry lookup fails.
+    e in ArgumentError ->
+      if finch_lookup?(e, __STACKTRACE__),
+        do: {:error, {:not_sent, :no_finch}},
         else: reraise(e, __STACKTRACE__)
   catch
-    # The pool not running (`:noproc`): nothing went out either.
-    :exit, {:noproc, _} -> {:error, :no_pool}
+    # NimblePool's checkout call failed (pool dead or gone): no connection yet.
+    # Anything after the checkout stays a plain error (maybe delivered).
+    :exit, {_, {NimblePool, :checkout, _}} -> {:error, {:not_sent, :checkout}}
+  end
+
+  defp finch_lookup?(e, stack) do
+    Exception.message(e) =~ ~r/^(unknown registry|Finch instance .* is not running)/ and
+      Enum.any?(stack, fn
+        {mod, _, _, _} -> mod in [Finch, Finch.Pool.Manager, Registry]
+        _ -> false
+      end)
   end
 
   def delete_message(token, chat_id, message_id) do
