@@ -46,6 +46,8 @@ defmodule Druzhok.Reminders do
   # Process keys of a send in progress (`attach_telemetry/0`).
   @send_finch :druzhok_reminder_send_finch
   @send_started :druzhok_reminder_send_started
+  @handler_id "druzhok-reminders-send-start"
+  @pending Druzhok.Reminders.Pending
   @batch 200
   @row_timeout_ms 30_000
   @default_tz "Europe/Moscow"
@@ -178,8 +180,10 @@ defmodule Druzhok.Reminders do
            zone = zone(inst),
            # The time window is checked under the lock, after the duplicate lookup.
            {:ok, sched} <- Schedule.parse_lenient(args, zone, DateTime.utc_now()) do
-        locked(inst.id, deadline, fn ->
-          add_locked(inst, origin, fields, zone, sched, deadline, opts)
+        pending(inst.id, fn ->
+          locked(inst.id, deadline, fn ->
+            add_locked(inst, origin, fields, zone, sched, deadline, opts)
+          end)
         end)
         |> case do
           {:error, :busy} -> refuse(inst, :busy, "не успел")
@@ -306,7 +310,7 @@ defmodule Druzhok.Reminders do
          :ok <- before(deadline) do
       # Built before the insert: once the row is stored nothing can turn into a refusal.
       shape = struct(Reminder, row)
-      insert(inst, row, reply_for(shape), shape)
+      insert(inst, row, reply_for(shape), shape, deadline)
     else
       %Reminder{} = dup ->
         # A retry after a lost reply: the row it made, not a second one.
@@ -372,19 +376,41 @@ defmodule Druzhok.Reminders do
 
   # Conditional on the bot as it is now, in one transaction with the insert
   # (an owner change cancels in a transaction too: `update_instance/1`).
-  defp insert(inst, row, reply, shape) do
+  # The deadline holds inside it too: checked right before the insert, and the
+  # wait for a connection is bounded by what is left.
+  defp insert(inst, row, reply, shape, deadline) do
     changeset = Ecto.Changeset.change(%Reminder{}, row)
+    left = deadline - System.monotonic_time(:millisecond)
 
     result =
-      Repo.transaction(fn ->
-        with :ok <- still_ours(inst, row.chat_id),
-             {:ok, stored} <- Repo.insert(changeset) do
-          stored
-        else
-          {:refuse, _, _} = refusal -> Repo.rollback(refusal)
-          {:error, _} -> Repo.rollback({:refuse, :insert, "не сохранилось"})
+      if left <= 0 do
+        {:error, {:refuse, :deadline, "не успел"}}
+      else
+        try do
+          Repo.transaction(
+            fn ->
+              # `:reminders_before_insert` (tests): time spent here, as a slow write would.
+              hook = Application.get_env(:druzhok, :reminders_before_insert)
+              if hook, do: hook.()
+
+              with :ok <- still_ours(inst, row.chat_id),
+                   :ok <- before(deadline),
+                   {:ok, stored} <- Repo.insert(changeset) do
+                stored
+              else
+                {:refuse, _, _} = refusal -> Repo.rollback(refusal)
+                {:error, _} -> Repo.rollback({:refuse, :insert, "не сохранилось"})
+              end
+            end,
+            timeout: left
+          )
+        rescue
+          # No connection within what was left (the wait counts): nothing stored.
+          DBConnection.ConnectionError -> {:error, {:refuse, :deadline, "не успел"}}
+          # The database busy with another writer: rolled back, nothing stored.
+          Exqlite.Error -> {:error, {:refuse, :insert, "не сохранилось"}}
         end
-      end)
+      end
 
     case result do
       {:ok, stored} ->
@@ -472,6 +498,35 @@ defmodule Druzhok.Reminders do
     end
   end
 
+  # An add is pending from before it asks for the lock until it is done, so a
+  # list can wait for every add that started before it (the lock is not FIFO).
+  defp pending(instance_id, fun) do
+    seq = :erlang.unique_integer([:monotonic])
+    {:ok, _} = Registry.register(@pending, instance_id, seq)
+
+    try do
+      fun.()
+    after
+      Registry.unregister_match(@pending, instance_id, seq)
+    end
+  end
+
+  defp wait_adds(instance_id, seq, until_ms) do
+    earlier? = Registry.lookup(@pending, instance_id) |> Enum.any?(fn {_, s} -> s < seq end)
+
+    cond do
+      not earlier? ->
+        :ok
+
+      System.monotonic_time(:millisecond) >= until_ms ->
+        {:error, :busy}
+
+      true ->
+        Process.sleep(20)
+        wait_adds(instance_id, seq, until_ms)
+    end
+  end
+
   defp acquire(id, until_ms) do
     cond do
       :global.set_lock(id, [node()], 0) ->
@@ -490,17 +545,23 @@ defmodule Druzhok.Reminders do
 
   @doc false
   def list_tool(%Instance{} = inst) do
+    seq = :erlang.unique_integer([:monotonic])
     until = System.monotonic_time(:millisecond) + @list_wait_ms
 
-    case locked(inst.id, until, fn -> list_now(inst) end) do
+    result =
+      with :ok <- wait_adds(inst.id, seq, until),
+           do: locked(inst.id, until, fn -> list_now(inst) end)
+
+    case result do
       {:error, :busy} -> {:error, "Не удалось прочитать напоминания: попробуй ещё раз."}
       other -> other
     end
   end
 
   defp list_now(inst) do
-    active = rows(inst.id, "active", [asc: :next_at], @max_active)
-    failed = rows(inst.id, "failed", [desc: :updated_at], 20)
+    owner = current_owner(inst.id)
+    active = rows(inst.id, owner, "active", [asc: :next_at], @max_active)
+    failed = rows(inst.id, owner, "failed", [desc: :updated_at], 20)
 
     sent =
       from(r in Reminder,
@@ -508,6 +569,7 @@ defmodule Druzhok.Reminders do
         order_by: [desc: r.last_sent_at],
         limit: 20
       )
+      |> owned(owner)
       |> Repo.all()
 
     lines =
@@ -527,14 +589,25 @@ defmodule Druzhok.Reminders do
      }}
   end
 
-  defp rows(instance_id, state, order, limit) do
+  defp rows(instance_id, owner, state, order, limit) do
     from(r in Reminder,
       where: r.instance_id == ^instance_id and r.state == ^state,
       order_by: ^order,
       limit: ^limit
     )
+    |> owned(owner)
     |> Repo.all()
   end
+
+  # Owner-facing reads and cancels: only the current owner's chat (rows made
+  # for a former owner stay for the operator, never for the new owner).
+  defp current_owner(instance_id) do
+    from(i in Instance, where: i.id == ^instance_id, select: i.owner_telegram_id)
+    |> Repo.one()
+  end
+
+  defp owned(q, owner) when is_integer(owner), do: where(q, [r], r.chat_id == ^owner)
+  defp owned(q, _), do: where(q, [r], false)
 
   defp active_line(r) do
     left = if r.times_left, do: ", осталось #{r.times_left} раз", else: ""
@@ -584,7 +657,7 @@ defmodule Druzhok.Reminders do
         {:error, "Нужен номер напоминания (id) из cleohub_reminder_list."}
 
       n ->
-        case cancel(inst.id, n) do
+        case cancel(inst.id, current_owner(inst.id), n) do
           1 ->
             Logger.info("[reminders] #{inst.name} ##{n} canceled by the bot")
             {:ok, "Напоминание ##{n} отменено.", %{id: n, canceled: true}}
@@ -608,11 +681,12 @@ defmodule Druzhok.Reminders do
 
   defp int(_), do: nil
 
-  defp cancel(instance_id, id) do
+  defp cancel(instance_id, owner, id) do
     {n, _} =
       from(r in Reminder,
         where: r.id == ^id and r.instance_id == ^instance_id and r.state == "active"
       )
+      |> owned(owner)
       |> Repo.update_all(set: [state: "canceled", updated_at: now()])
 
     n
@@ -665,6 +739,7 @@ defmodule Druzhok.Reminders do
       order_by: [asc: r.state, asc: r.next_at],
       limit: 70
     )
+    |> owned(current_owner(id))
     |> Repo.all()
     |> Enum.map(fn r ->
       %{
@@ -860,6 +935,9 @@ defmodule Druzhok.Reminders do
     finch = Application.get_env(:druzhok, :reminders_finch, Druzhok.Reminders.Finch)
     send = Application.get_env(:druzhok, :reminders_send, &API.send_message_status/5)
     # Marked by `send_started/4` when Finch starts writing this request.
+    # Without the handler at both ends of the send, a failure has no phase
+    # to go by: it is maybe delivered (a retry needs proof nothing went out).
+    armed? = ensure_handler()
     Process.put(@send_finch, finch)
     Process.delete(@send_started)
 
@@ -876,9 +954,11 @@ defmodule Druzhok.Reminders do
       end
 
     started? = Process.get(@send_started, false)
+    armed? = armed? and handler_attached?()
+    phase = if(not armed?, do: :unknown, else: if(started?, do: :after, else: :before))
     Process.delete(@send_finch)
     Process.delete(@send_started)
-    outcome = phase_outcome(result, started?)
+    outcome = phase_outcome(result, phase)
 
     # After the send: a retry waits from here, the next time is the first after it.
     now = clock.()
@@ -965,14 +1045,33 @@ defmodule Druzhok.Reminders do
   once at boot (`Druzhok.Application`); attaching again is harmless.
   """
   def attach_telemetry do
-    :telemetry.attach(
-      "druzhok-reminders-send-start",
-      [:finch, :send, :start],
-      &__MODULE__.send_started/4,
-      nil
-    )
+    case :telemetry.attach(@handler_id, [:finch, :send, :start], &__MODULE__.send_started/4, nil) do
+      :ok ->
+        :ok
 
-    :ok
+      {:error, :already_exists} ->
+        :ok
+
+      other ->
+        Logger.error("[reminders] send telemetry handler not attached: #{inspect(other)}")
+        {:error, other}
+    end
+  rescue
+    e ->
+      Logger.error("[reminders] send telemetry handler not attached: #{crash_class(e)}")
+      {:error, e}
+  end
+
+  @doc false
+  def handler_attached? do
+    :telemetry.list_handlers([:finch, :send, :start]) |> Enum.any?(&(&1.id == @handler_id))
+  rescue
+    _ -> false
+  end
+
+  # Attached, or attached again now (a telemetry restart drops handlers).
+  defp ensure_handler do
+    handler_attached?() or (attach_telemetry() == :ok and handler_attached?())
   end
 
   @doc false
@@ -992,16 +1091,24 @@ defmodule Druzhok.Reminders do
   defp phase_outcome({:error, :no_token} = r, _), do: outcome(r)
   defp phase_outcome({:error, %{"error_code" => _}} = r, _), do: outcome(r)
 
-  defp phase_outcome({:crashed, class}, false),
+  # Before Finch started writing: certainly not sent.
+  defp phase_outcome({:crashed, class}, :before),
     do: {:retry, @default_retry_s, "not sent: #{class}"}
 
-  defp phase_outcome({:crashed, _}, true), do: {:unknown, "crash"}
-
-  defp phase_outcome({:error, reason}, false),
+  defp phase_outcome({:error, reason}, :before),
     do: {:retry, @default_retry_s, "not sent: #{error_class(reason)}"}
 
-  defp phase_outcome(other, true), do: outcome(other)
-  defp phase_outcome(_, false), do: {:retry, @default_retry_s, "not sent: odd reply"}
+  defp phase_outcome(_, :before), do: {:retry, @default_retry_s, "not sent: odd reply"}
+
+  # After it: maybe delivered, by class.
+  defp phase_outcome({:crashed, _}, :after), do: {:unknown, "crash"}
+  defp phase_outcome(other, :after), do: outcome(other)
+
+  # No phase known (handler missing): maybe delivered, whatever the error.
+  defp phase_outcome({:error, reason}, :unknown),
+    do: {:unknown, "no phase: #{error_class(reason)}"}
+
+  defp phase_outcome(_, :unknown), do: {:unknown, "no phase"}
 
   defp error_class(%{__struct__: mod, reason: reason}) when is_atom(reason),
     do: "#{inspect(mod)} #{reason}"

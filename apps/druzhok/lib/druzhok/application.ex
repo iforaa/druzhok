@@ -5,7 +5,8 @@ defmodule Druzhok.Application do
 
   @impl true
   def start(_type, _args) do
-    :ok = Druzhok.Reminders.attach_telemetry()
+    # Logs if it fails; each reminder send checks it again (fails safe).
+    _ = Druzhok.Reminders.attach_telemetry()
     # The tenant-fs helper, kept open (Druzhok.TenantFiles).
     children =
       [
@@ -24,8 +25,13 @@ defmodule Druzhok.Application do
           {Finch, name: Druzhok.Finch},
           {Finch, name: Druzhok.LocalFinch},
           # Plain reminder sends only (`Druzhok.Reminders`): above its 8 workers,
-          # so a send never queues behind other Telegram calls.
-          {Finch, name: Druzhok.Reminders.Finch, pools: %{default: [size: 16, count: 1]}},
+          # so a send never queues behind other Telegram calls. HTTP/1 only: the
+          # send-start telemetry that tells sent from not sent is HTTP/1's.
+          # Adds of plain reminders under way, per bot (`Druzhok.Reminders`).
+          {Registry, keys: :duplicate, name: Druzhok.Reminders.Pending},
+          {Finch,
+           name: Druzhok.Reminders.Finch,
+           pools: %{default: [size: 16, count: 1, protocols: [:http1]]}},
           # Site uploads (Ruoc.Client.put_stream), each holding one for minutes.
           {Finch, name: Druzhok.UploadFinch, pools: %{default: [size: 8, count: 1]}},
           Druzhok.Fetch.Worker,

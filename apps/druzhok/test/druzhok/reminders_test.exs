@@ -1664,6 +1664,217 @@ defmodule Druzhok.RemindersTest do
     end
   end
 
+  describe "fail-safe phase, pending adds, owner scope, insert deadline" do
+    @handler "druzhok-reminders-send-start"
+
+    defp attached?,
+      do: :telemetry.list_handlers([:finch, :send, :start]) |> Enum.any?(&(&1.id == @handler))
+
+    test "the handler detached before a send is attached again; the send goes out", %{
+      inst: inst,
+      tg: tg
+    } do
+      :telemetry.detach(@handler)
+      on_exit(fn -> Reminders.attach_telemetry() end)
+      r = row(%{instance_id: inst.id})
+      Reminders.send_due()
+      assert length(sends(tg)) == 1
+      assert reload(r).state == "done"
+      assert attached?()
+    end
+
+    test "telemetry's handler table restarted: attached again before the send", %{
+      inst: inst,
+      tg: tg
+    } do
+      before = :telemetry.list_handlers([])
+      old = Process.whereis(:telemetry_handler_table)
+      Process.exit(old, :kill)
+
+      wait = fn wait ->
+        case Process.whereis(:telemetry_handler_table) do
+          pid when is_pid(pid) and pid != old -> :ok
+          _ -> Process.sleep(10) && wait.(wait)
+        end
+      end
+
+      wait.(wait)
+
+      # Everyone else's handlers back as they were.
+      on_exit(fn ->
+        for h <- before,
+            h.id != @handler,
+            do: :telemetry.attach(h.id, h.event_name, h.function, h.config)
+
+        Reminders.attach_telemetry()
+      end)
+
+      refute attached?()
+      r = row(%{instance_id: inst.id})
+      Reminders.send_due()
+      assert length(sends(tg)) == 1
+      assert reload(r).state == "done"
+      assert attached?()
+    end
+
+    test "the handler lost during the request: an error after the write is maybe delivered, one POST",
+         %{inst: inst, tg: tg} do
+      restore = silent_telegram()
+
+      on_exit(fn ->
+        Application.delete_env(:druzhok, :reminders_send)
+        Reminders.attach_telemetry()
+      end)
+
+      Application.put_env(:druzhok, :reminders_send, fn t, c, x, p, o ->
+        :telemetry.detach(@handler)
+        Druzhok.Telegram.API.send_message_status(t, c, x, p, o)
+      end)
+
+      r = row(%{instance_id: inst.id})
+      task = Task.async(fn -> capture_log(fn -> Reminders.send_due() end) end)
+      assert_receive {:tg_conn, holder}, 2_000
+      send(holder, :close)
+      Task.await(task)
+      restore.()
+      Application.delete_env(:druzhok, :reminders_send)
+
+      r1 = reload(r)
+      assert {r1.state, r1.sent_count} == {"done", 1}
+      assert r1.last_error == "не знаем, дошло ли"
+      Reminders.send_due(DateTime.add(DateTime.utc_now(), 600, :second))
+      refute_received {:tg_conn, _}
+      assert sends(tg) == []
+    end
+
+    test "a list waits for every add that started before it", %{inst: inst} do
+      slow = fn _, _ ->
+        Process.sleep(300)
+        @fixed
+      end
+
+      pending = fn -> Registry.lookup(Druzhok.Reminders.Pending, inst.id) |> length() end
+
+      wait = fn n, wait ->
+        if pending.() < n, do: Process.sleep(5) && wait.(n, wait), else: :ok
+      end
+
+      a =
+        Task.async(fn ->
+          add(inst, args(%{"text" => "Первое"}), classify: slow)
+        end)
+
+      wait.(1, wait)
+
+      b =
+        Task.async(fn ->
+          add(inst, args(%{"text" => "Второе"}), classify: slow)
+        end)
+
+      wait.(2, wait)
+      assert {:ok, text, %{active: active}} = Reminders.list_tool(inst)
+      assert text =~ "Первое" and text =~ "Второе"
+      assert length(active) == 2
+      assert {:ok, _, _} = Task.await(a)
+      assert {:ok, _, _} = Task.await(b)
+      assert pending.() == 0
+    end
+
+    test "after an owner change the new owner sees and cancels only their own", %{inst: inst} do
+      old_active = row(%{instance_id: inst.id, text: "старый активный"})
+
+      old_sent =
+        row(%{
+          instance_id: inst.id,
+          text: "старый отправленный",
+          state: "done",
+          last_sent_at: DateTime.utc_now()
+        })
+
+      old_canceled =
+        row(%{
+          instance_id: inst.id,
+          text: "старый отменённый",
+          kind: "every",
+          schedule: "daily 09:00",
+          state: "canceled",
+          last_sent_at: DateTime.utc_now()
+        })
+
+      old_failed =
+        row(%{instance_id: inst.id, text: "старый не отправленный", state: "failed"})
+
+      {:ok, _} =
+        Repo.get!(Instance, inst.id)
+        |> Instance.changeset(%{owner_telegram_id: 999})
+        |> Reminders.update_instance()
+
+      new = row(%{instance_id: inst.id, chat_id: 999, text: "новый"})
+      inst = Repo.get!(Instance, inst.id)
+
+      {:ok, text, map} = Reminders.list_tool(inst)
+      assert text =~ "новый"
+      refute text =~ "старый"
+      assert Enum.map(map.active ++ map.failed ++ map.sent, & &1.id) == [new.id]
+
+      assert Enum.map(Reminders.panel_jobs(inst), & &1.id) == ["reminder-#{new.id}"]
+
+      for old <- [old_active, old_sent, old_canceled, old_failed] do
+        assert {:error, _} = Reminders.cancel_tool(inst, old.id)
+      end
+
+      Repo.update_all(from(x in Reminder, where: x.id == ^old_active.id), set: [state: "active"])
+      assert {:error, _} = Reminders.cancel_tool(inst, old_active.id)
+      assert reload(old_active).state == "active"
+      assert {:ok, _, _} = Reminders.cancel_tool(inst, new.id)
+    end
+
+    test "the deadline is checked inside the insert's transaction", %{inst: inst} do
+      Application.put_env(:druzhok, :reminder_deadline_ms, 300)
+      Application.put_env(:druzhok, :reminders_before_insert, fn -> Process.sleep(400) end)
+      on_exit(fn -> Application.delete_env(:druzhok, :reminders_before_insert) end)
+
+      assert {:error, text} = capture_log_result(fn -> add(inst) end)
+      assert text =~ "не успел" and text =~ @fallback
+      assert count(inst) == 0
+    end
+
+    test "the database held by another writer: refused at once, nothing stored", %{inst: inst} do
+      me = self()
+
+      holder =
+        spawn(fn ->
+          Repo.transaction(
+            fn ->
+              Repo.query!("UPDATE instances SET updated_at = updated_at WHERE id = ?", [inst.id])
+              send(me, :held)
+
+              receive do
+                :release -> :ok
+              after
+                5_000 -> :ok
+              end
+            end,
+            timeout: 10_000
+          )
+
+          send(me, :released)
+        end)
+
+      assert_receive :held, 2_000
+      started = System.monotonic_time(:millisecond)
+      result = capture_log_result(fn -> add(inst) end)
+      took = System.monotonic_time(:millisecond) - started
+      send(holder, :release)
+      assert_receive :released, 2_000
+
+      assert {:error, text} = result
+      assert text =~ "не сохранилось" and text =~ @fallback
+      assert took < 1_500, "took #{took} ms"
+      assert count(inst) == 0
+    end
+  end
+
   test "panel_jobs: active and failed ones in the job shape, marked", %{inst: inst} do
     a =
       row(%{
