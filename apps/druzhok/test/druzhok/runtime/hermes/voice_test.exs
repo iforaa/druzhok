@@ -767,6 +767,24 @@ defmodule Druzhok.Runtime.Hermes.VoiceTest do
       assert Voice.app_rules(inst) == Voice.app_rules(%{inst | id: nil})
     end
 
+    # The prompt before plain reminders existed (written by the pre-reminders
+    # Voice, test/fixtures/voice). A bot with the switch off and no reminders
+    # must get exactly that. If the prompt changes on purpose, rewrite these
+    # files from the new output for a reminders-off bot.
+    test "a reminders-off bot's prompt equals the pinned pre-reminders text" do
+      dir = Path.expand("../../../fixtures/voice", __DIR__)
+
+      for {name, bot} <- [
+            {"plain", %{name: "b"}},
+            {"rich",
+             %{name: "b", image_gen_enabled: true, website_hosting_enabled: true, root_image: "20261207",
+               memory_provider: "mnemosyne", language: "en", reminders_enabled: false}},
+            {"instance", %Druzhok.Instance{name: "b"}}
+          ] do
+        assert Voice.product_rules(bot) == File.read!(Path.join(dir, "product_rules_#{name}.txt")), name
+      end
+    end
+
     test "switch on: the capability line and the rule", %{inst: inst} do
       rules = Voice.product_rules(%{inst | reminders_enabled: true})
       assert rules =~ "напоминания: простой текст в нужное время — cleohub_reminder_add; всё, что нужно проверить, найти, собрать или посчитать в момент отправки, — инструмент cronjob;"
