@@ -248,6 +248,23 @@ then `POST /v1/audio/references` (free). A failure there fails the row «не у
 At most 2 conversions at a time (`Convert.Slots`, 60 s wait, `MemAvailable` ≥ 400 MB, else «занята»). **Deploy after the gateway's
 catalogue has `reference: true`** on the Murekas: before that bots see no music model at all.
 
+Plain reminders (`Druzhok.Reminders`, spec `~/Documents/cleo/scale-bots/step3-reminders.md`): a fixed text druzhok sends to the owner's
+private chat with the bot's token, no wake, no relay, not in `Inflight` or the queue's line (which still counts only Hermes cron jobs). Per bot
+`instances.reminders_enabled` (default off; `ops/druzhok set <bot> reminders_enabled=true`, a `BotSettings` restart field that always goes the
+quiet path, `settings_seq`, even from the CLI, and must be set alone). CleoHub `tools/list` is per bot (`Cleohub.tools/1`; `tool?/1` stays global):
+`cleohub_reminder_add` with the switch on, `cleohub_reminder_list`/`_cancel` while it is on or any reminder is active; `Voice` adds its capability
+line (switch on) and the "look in both lists" rule (exposed), else the prompt is unchanged. The fork's `cleohub` plugin adds `_origin`
+(`platform chat_id chat_type thread_id user_id`, strings) to every call and `_turn_text` to add; `Cleohub.call/4` drops both for every other tool.
+Add accepts only `telegram`, chat type `dm` (hermes's name for a private chat), chat id = the owner; then `Reminders.Gate`: code-point caps, stem and
+URL pre-checks (refuse only), then ruoc-gateway `POST /partner/classify/reminder` (partner token, 5 s), stored only on `200 {"verdict":"fixed"}`.
+Every refusal, and a crash, is `isError` ending «используй инструмент cronjob для этого напоминания». Add and list share the `:global` lock
+`{Druzhok.Reminders, id}`; add stores nothing 20 s after the request came in; a duplicate within 10 min returns the same row; 50 active per bot.
+`Druzhok.Reminders.Poller` (druzhok.service only, 15 s) claims each due row of an active, not-deleting bot (2-min lease) and sends `⏰ <text>`:
+429 and a connection never opened retry (5 tries), another 4xx fails a one-shot (a recurring one at 3 in a row), a 5xx, timeout or expired lease
+counts as sent with «не знаем, дошло ли» (never resent); a one-shot 24 h late fails «пропущено», a recurring one catches up once under 1 h.
+The panel's «Задачи» lists them read only (`Panel.jobs/1`, existing job fields, no app rebuild). Operator: `ops/druzhok reminders list [<bot>]`
+(no text), `reminders cancel <bot>|--all`, `reminders classify '<user words>' '<text>'`. Texts, `user_request` and turn text are never logged.
+
 Sites (`Druzhok.Sites`, CleoHub release spec PR G): ruoc-gateway stores and serves `<slug>.oldey.dev`; hermes's `site_publish` and `site_delete` call
 `/v2/sites/:site` and are on only with env `HERMES_SITES_ENABLED=1`, written when `website_hosting_enabled` is on. Clients use the `url` the API returns and never
 build one. Turning hosting off (`BotSettings.update`, so the panel and `ops/druzhok set`) takes every published site down, then writes the row, then sweeps once more; if
@@ -513,7 +530,7 @@ locale text, the full-state rule and `cleohub_storage`'s `where_to_free`.
 Operator CLI (replaces the dashboard, spec `docs/superpowers/specs/2026-10-21-dashboard-removal-design.md`):
 `sudo ops/druzhok help` — `list`, `show <bot>`, `set <bot> key=value…` (restarts a running bot when the field
 needs it, `Druzhok.BotSettings`; `value=-` reads stdin for secrets), `start|stop|restart <bot>` (waits),
-`users|allow|disallow|approve`, `ruoc-check`, `settings [set key=value…]`. Dev: `mix druzhok …`.
+`users|allow|disallow|approve`, `ruoc-check`, `reminders list|cancel|classify`, `settings [set key=value…]`. Dev: `mix druzhok …`.
 Units: `sudo druzhok-ctl status|logs <name>`; `journalctl -u hermes@<name> -f`.
 All bots share `system-hermes.slice` (`ops/system-hermes.slice`: MemoryHigh 4.5G, MemoryMax 5G; per-bot 800M/1G in `hermes@.service`). Changing it applies live on `daemon-reload`. A smaller host sets its own ceiling in a drop-in, `/etc/systemd/system/system-hermes.slice.d/size.conf` (`[Slice]`, `MemoryHigh=`, `MemoryMax=`), which reinstalling the slice file does not touch.
 Inbound firewall: `ops/nftables-host-input.nft` (own table `inet host_input`: loopback, established, 22, 80, 443, DHCP, neighbour discovery, `vb*` to 10.77.0.1 4000 and 53), loaded only through `sudo ops/host-input-firewall.sh apply` (a wrapper of `ops/nft-apply-confirm.sh`), which rolls back after 5 minutes unless `confirm`ed; rules are saved to `/etc/nftables.d` on confirm. `/etc/nftables.conf` starts with `flush ruleset`; the bot sets survive a reload because `druzhok-ctl` saves their members to `/etc/nftables.d/druzhok.zz-members.nft` (on create, start, destroy, and `druzhok-ctl sync-nft`), which the include loads after `druzhok.nft` in the same transaction. A reload still drops fail2ban's table until its next ban. `ops/audit.sh` on a dev machine: known CVEs in mix, hermes's `uv.lock` (`HERMES_DIR`), the fetch worker and the panel; `ops/audit.sh apt` on the host: pending security updates.
