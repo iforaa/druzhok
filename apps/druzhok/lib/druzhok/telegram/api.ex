@@ -19,19 +19,26 @@ defmodule Druzhok.Telegram.API do
   `send_message/4` keeping the HTTP status of a refusal: `{:ok, result}`,
   `{:error, {:http, status, body}}` for a non-200 answer (body as sent),
   `{:error, map}` for a 200 with `ok: false`, `{:error, transport}` when no
-  answer came. `receive_timeout` bounds each read, not the whole call.
+  answer came, `{:error, :pool_timeout}` / `{:error, :no_pool}` when no
+  connection was had (nothing sent). Options: `:finch` (default
+  `Druzhok.Finch`), `:receive_timeout` (35 s, each read), `:pool_timeout` (5 s).
   Plain reminders (`Druzhok.Reminders`) classify by the status first.
   """
-  def send_message_status(token, chat_id, text, opts \\ %{}, timeout \\ 35_000)
+  def send_message_status(token, chat_id, text, params \\ %{}, opts \\ [])
   def send_message_status(nil, _, _, _, _), do: {:error, :no_token}
 
-  def send_message_status(token, chat_id, text, opts, timeout) do
-    body = Jason.encode!(Map.merge(%{chat_id: chat_id, text: text}, opts))
-
+  def send_message_status(token, chat_id, text, params, opts) do
+    body = Jason.encode!(Map.merge(%{chat_id: chat_id, text: text}, params))
     headers = [{"content-type", "application/json"}]
+    finch = Keyword.get(opts, :finch, Druzhok.Finch)
+
+    request_opts = [
+      receive_timeout: Keyword.get(opts, :receive_timeout, 35_000),
+      pool_timeout: Keyword.get(opts, :pool_timeout, 5_000)
+    ]
 
     case Finch.build(:post, bot_url(token, "sendMessage"), headers, body)
-         |> Finch.request(Druzhok.Finch, receive_timeout: timeout) do
+         |> Finch.request(finch, request_opts) do
       {:ok, %{status: 200, body: resp}} ->
         case Jason.decode(resp) do
           {:ok, %{"ok" => true, "result" => result}} -> {:ok, result}
@@ -45,6 +52,15 @@ defmodule Druzhok.Telegram.API do
       {:error, reason} ->
         {:error, reason}
     end
+  rescue
+    # Finch's pool checkout timeout: no connection, so nothing went out.
+    e in RuntimeError ->
+      if String.starts_with?(Exception.message(e), "Finch was unable to provide a connection"),
+        do: {:error, :pool_timeout},
+        else: reraise(e, __STACKTRACE__)
+  catch
+    # The pool not running (`:noproc`): nothing went out either.
+    :exit, {:noproc, _} -> {:error, :no_pool}
   end
 
   def delete_message(token, chat_id, message_id) do

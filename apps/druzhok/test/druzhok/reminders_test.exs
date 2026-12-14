@@ -1249,6 +1249,161 @@ defmodule Druzhok.RemindersTest do
     end
   end
 
+  describe "send path: expired claims, own pool, released rows" do
+    # The bot stops right after a claim, before the pass reads it again.
+    defp stop_bot_on_claim do
+      Repo.query!("""
+      CREATE TRIGGER reminders_test_stop_on_claim AFTER UPDATE OF claim_token ON reminders
+      WHEN NEW.claim_token IS NOT NULL BEGIN
+        UPDATE instances SET active = 0 WHERE id = NEW.instance_id;
+      END
+      """)
+
+      on_exit(fn -> Repo.query!("DROP TRIGGER IF EXISTS reminders_test_stop_on_claim") end)
+    end
+
+    test "an expired claim is counted even when the bot stopped meanwhile; never resent", %{
+      inst: inst,
+      tg: tg
+    } do
+      now = DateTime.utc_now() |> Map.put(:microsecond, {0, 6})
+
+      r =
+        row(%{
+          instance_id: inst.id,
+          claimed_at: DateTime.add(now, -121, :second),
+          claim_token: "old",
+          due_at: DateTime.add(now, -150, :second)
+        })
+
+      stop_bot_on_claim()
+      capture_log(fn -> Reminders.send_due(now) end)
+      r1 = reload(r)
+      assert {r1.state, r1.last_error, r1.claimed_at} == {"done", "не знаем, дошло ли", nil}
+
+      Repo.update_all(from(i in Instance, where: i.id == ^inst.id), set: [active: true])
+      Reminders.send_due(DateTime.add(now, 300, :second))
+      assert sends(tg) == []
+    end
+
+    test "a fresh claim released on a stopped bot keeps the row as it was", %{
+      inst: inst,
+      tg: tg
+    } do
+      due = ~U[2026-12-14 03:00:00.000000Z]
+
+      r =
+        row(%{
+          instance_id: inst.id,
+          kind: "every",
+          schedule: "every 1 hours",
+          tries: 2,
+          due_at: due,
+          next_at: ~U[2026-12-14 03:10:00.000000Z]
+        })
+
+      stop_bot_on_claim()
+      Reminders.send_due(~U[2026-12-14 05:20:00.000000Z])
+      r1 = reload(r)
+
+      assert {r1.state, r1.claimed_at, r1.claim_token, r1.due_at, r1.tries, r1.next_at} ==
+               {"active", nil, nil, due, 2, ~U[2026-12-14 03:10:00.000000Z]}
+
+      assert sends(tg) == []
+    end
+
+    test "an overdue recurring retry gives way to the latest occurrence, with fresh tries", %{
+      inst: inst,
+      tg: tg
+    } do
+      r =
+        row(%{
+          instance_id: inst.id,
+          kind: "every",
+          schedule: "every 1 hours",
+          tries: 3,
+          due_at: ~U[2026-12-14 03:00:00.000000Z],
+          next_at: ~U[2026-12-14 05:19:00.000000Z]
+        })
+
+      # 05:00 is 20 min old: sent once.
+      Reminders.send_due(~U[2026-12-14 05:20:00.000000Z])
+      assert length(sends(tg)) == 1
+      r1 = reload(r)
+
+      assert {r1.sent_count, r1.tries, r1.next_at} ==
+               {1, 0, ~U[2026-12-14 06:00:00.000000Z]}
+
+      # Same, but its first try now hits a 429: retried within its own budget.
+      two =
+        row(%{
+          instance_id: inst.id,
+          kind: "every",
+          schedule: "every 1 hours",
+          tries: 4,
+          due_at: ~U[2026-12-14 03:00:00.000000Z],
+          next_at: ~U[2026-12-14 05:19:00.000000Z]
+        })
+
+      reply_next(tg, 429, "Too Many Requests")
+      capture_log(fn -> Reminders.send_due(~U[2026-12-14 05:20:00.000000Z]) end)
+      t = reload(two)
+      assert {t.state, t.tries, t.due_at} == {"active", 1, ~U[2026-12-14 05:00:00.000000Z]}
+    end
+
+    test "reminder sends go through their own Finch pool", %{inst: inst, tg: tg} do
+      me = self()
+      id = "reminders-finch-#{inspect(me)}"
+
+      :telemetry.attach(
+        id,
+        [:finch, :queue, :start],
+        fn _, _, meta, _ -> send(me, {:pool, meta.name}) end,
+        nil
+      )
+
+      on_exit(fn -> :telemetry.detach(id) end)
+
+      row(%{instance_id: inst.id})
+      Reminders.send_due()
+      assert length(sends(tg)) == 1
+      assert_received {:pool, Druzhok.Reminders.Finch}
+    end
+
+    test "no connection from the pool is not sent: retried in 60 s", %{inst: inst, tg: tg} do
+      name = :"reminders_test_finch_#{System.unique_integer([:positive])}"
+      start_supervised!({Finch, name: name, pools: %{default: [size: 1, count: 1]}})
+      Application.put_env(:druzhok, :reminders_finch, name)
+      Application.put_env(:druzhok, :reminders_pool_timeout_ms, 100)
+
+      on_exit(fn ->
+        Application.delete_env(:druzhok, :reminders_finch)
+        Application.delete_env(:druzhok, :reminders_pool_timeout_ms)
+      end)
+
+      restore = silent_telegram()
+      base = Application.get_env(:druzhok, :telegram_api_base)
+
+      # The only connection hangs on an unrelated call.
+      holder = spawn(fn -> Finch.build(:get, base <> "/x") |> Finch.request(name) end)
+      assert_receive {:tg_conn, conn}, 2_000
+
+      r = row(%{instance_id: inst.id})
+      now = DateTime.utc_now()
+      capture_log(fn -> Reminders.send_due(now) end)
+      r1 = reload(r)
+
+      assert {r1.state, r1.tries, r1.sent_count, r1.claim_token} == {"active", 1, 0, nil}
+      assert DateTime.diff(r1.next_at, now) in 60..62
+      assert {:retry, 60, "pool busy"} = Reminders.outcome({:error, :pool_timeout})
+
+      send(conn, :close)
+      Process.exit(holder, :kill)
+      restore.()
+      assert sends(tg) == []
+    end
+  end
+
   test "panel_jobs: active and failed ones in the job shape, marked", %{inst: inst} do
     a =
       row(%{

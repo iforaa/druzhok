@@ -22,6 +22,9 @@ defmodule Druzhok.Application do
         [
           {Finch, name: Druzhok.Finch},
           {Finch, name: Druzhok.LocalFinch},
+          # Plain reminder sends only (`Druzhok.Reminders`): above its 8 workers,
+          # so a send never queues behind other Telegram calls.
+          {Finch, name: Druzhok.Reminders.Finch, pools: %{default: [size: 16, count: 1]}},
           # Site uploads (Ruoc.Client.put_stream), each holding one for minutes.
           {Finch, name: Druzhok.UploadFinch, pools: %{default: [size: 8, count: 1]}},
           Druzhok.Fetch.Worker,
