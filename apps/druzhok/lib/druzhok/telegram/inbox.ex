@@ -6,9 +6,11 @@ defmodule Druzhok.Telegram.Inbox do
   A row is pending while `acked_at` is nil. The bot's 2xx sets it; a row that
   is dropped instead gets it too, with `dropped_reason`: `"rejected"` (the bot
   answered it with a 4xx other than 403/404/429), `"expired"` (waited past
-  Telegram's own 24 h retention), `"mode_switch"` (dropped by a forced switch
-  back to polling) or `"group_refused"` (its group was blocked or removed,
-  `Druzhok.GroupChats`).
+  Telegram's own 24 h retention; group chatter, `wakes: false`, waits 7 days),
+  `"mode_switch"` (dropped by a forced switch back to polling, or chatter when
+  group reading went off, `Druzhok.GroupReading`), `"group_refused"` (its group was
+  blocked or removed, `Druzhok.GroupChats`) or `"chatter_cap"` (chatter past the
+  newest 500 of its chat).
   """
 
   use Ecto.Schema
@@ -28,6 +30,11 @@ defmodule Druzhok.Telegram.Inbox do
   end
 
   @expire_after_s 24 * 60 * 60
+  # Chatter (`wakes: false`) waits for the bot's next real wake, which can be days
+  # away for a group that only talks among itself: with group reading on, the bot
+  # reads it then as context. Bounded per chat instead.
+  @chatter_expire_after_s 7 * 24 * 60 * 60
+  @chatter_cap 500
   @prune_after_s 3 * 24 * 60 * 60
 
   @doc """
@@ -64,9 +71,55 @@ defmodule Druzhok.Telegram.Inbox do
            on_conflict: :nothing,
            conflict_target: [:instance_id, :update_id]
          ) do
-      {1, _} -> :ok
+      {1, _} ->
+        unless wakes, do: cap_chatter(instance_id, payload)
+        :ok
+
       {0, _} -> if stored?(instance_id, update_id), do: :ok, else: {:error, :not_webhook}
     end
+  end
+
+  # Keeps the newest @chatter_cap pending chatter rows of the new row's chat; older
+  # ones are dropped. Counted for the bot first, through the index, so a quiet
+  # queue costs one count.
+  defp cap_chatter(instance_id, payload) do
+    with true <- chatter_count(instance_id) > @chatter_cap,
+         {:ok, update} <- Jason.decode(payload),
+         chat_id when is_integer(chat_id) <- chatter_chat(update) do
+      ids =
+        from(u in __MODULE__,
+          where:
+            u.instance_id == ^instance_id and is_nil(u.acked_at) and not u.wakes and
+              fragment(
+                "coalesce(json_extract(?, '$.message.chat.id'), json_extract(?, '$.edited_message.chat.id'))",
+                u.payload,
+                u.payload
+              ) == ^chat_id,
+          order_by: [desc: u.update_id],
+          limit: 1_000_000,
+          offset: @chatter_cap,
+          select: u.id
+        )
+        |> Repo.all()
+
+      from(u in __MODULE__, where: u.id in ^ids and is_nil(u.acked_at))
+      |> Repo.update_all(set: [acked_at: DateTime.utc_now(), dropped_reason: "chatter_cap"])
+    end
+
+    :ok
+  end
+
+  defp chatter_count(instance_id) do
+    from(u in __MODULE__,
+      where: u.instance_id == ^instance_id and is_nil(u.acked_at) and not u.wakes,
+      select: count()
+    )
+    |> Repo.one()
+  end
+
+  # Only a group message is ever stored as chatter (`Telegram.Addressed`).
+  defp chatter_chat(update) do
+    get_in(update, ["message", "chat", "id"]) || get_in(update, ["edited_message", "chat", "id"])
   end
 
   defp stored?(instance_id, update_id) do
@@ -88,7 +141,7 @@ defmodule Druzhok.Telegram.Inbox do
   The oldest pending row that may wake a sleeping bot, or nil: one marked
   `wakes`. A row that does not wake (group chatter a mention-only bot skips,
   which privacy mode off makes common) waits for the next real wake and is
-  delivered then, in order, or expires unread at 24 h; it never wakes the bot
+  delivered then, in order, or expires unread at 7 days; it never wakes the bot
   or puts it in the queue's line on its own.
   """
   def next_waking(instance_id) do
@@ -170,6 +223,17 @@ defmodule Druzhok.Telegram.Inbox do
     |> Repo.update_all(set: [acked_at: DateTime.utc_now(), dropped_reason: reason])
   end
 
+  @doc "Drops the bot's pending chatter (`wakes: false`) rows. Returns how many."
+  def drop_chatter(instance_id, reason) do
+    {dropped, _} =
+      from(u in __MODULE__,
+        where: u.instance_id == ^instance_id and is_nil(u.acked_at) and not u.wakes
+      )
+      |> Repo.update_all(set: [acked_at: DateTime.utc_now(), dropped_reason: reason])
+
+    dropped
+  end
+
   @doc "Drops the pending rows whose decoded update satisfies `fun`. Returns how many."
   def drop_pending_where(instance_id, fun, reason) do
     ids =
@@ -199,17 +263,20 @@ defmodule Druzhok.Telegram.Inbox do
   end
 
   @doc """
-  Expire pending rows older than 24 h and delete handled rows older than 3 days.
-  Returns `{expired, pruned}`.
+  Expire pending rows older than 24 h (chatter, `wakes: false`: 7 days) and
+  delete handled rows older than 3 days. Returns `{expired, pruned}`.
   """
   def housekeep(instance_id, now \\ DateTime.utc_now()) do
     expire_before = DateTime.add(now, -@expire_after_s)
+    chatter_expire_before = DateTime.add(now, -@chatter_expire_after_s)
     prune_before = DateTime.add(now, -@prune_after_s)
 
     {expired, _} =
       from(u in __MODULE__,
         where:
-          u.instance_id == ^instance_id and is_nil(u.acked_at) and u.received_at < ^expire_before
+          u.instance_id == ^instance_id and is_nil(u.acked_at) and
+            ((u.wakes and u.received_at < ^expire_before) or
+               (not u.wakes and u.received_at < ^chatter_expire_before))
       )
       |> Repo.update_all(set: [acked_at: now, dropped_reason: "expired"])
 

@@ -108,7 +108,11 @@ defmodule Druzhok.Panel do
         website_hosting_enabled: inst.website_hosting_enabled,
         memory_provider: inst.memory_provider,
         # Telegram's, not a column (`Telegram.GroupPrivacy`); nil when getMe did not say.
-        read_all_group_messages: profile && Map.get(profile, :read_all)
+        read_all_group_messages: profile && Map.get(profile, :read_all),
+        # The operator's switch (`Druzhok.GroupReading`), not the owner's: the bot
+        # reads its groups whole and answers when called, «В группах» and
+        # «Картинки в группах» do not apply.
+        group_reading: Druzhok.GroupReading.on?(inst)
       },
       apply: apply(inst),
       # One line from the disk check's last reading, nil before one or without a limit.

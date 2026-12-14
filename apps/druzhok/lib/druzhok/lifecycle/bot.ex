@@ -463,6 +463,7 @@ defmodule Druzhok.Lifecycle.Bot do
 
   defp run_start(state, inst, {seq, settings}, started) do
     {env, data_root} = BotManager.prepare_start(inst)
+    starting_mode(inst, env)
     latest = Repo.get(Instance, inst.id)
 
     # A Stop made during the drain or the file writes wins before Host.start.
@@ -470,7 +471,7 @@ defmodule Druzhok.Lifecycle.Bot do
       case Host.start(inst.name, env, data_root) do
         :ok ->
           case Host.status(inst.name) do
-            :active -> started(state, inst, {seq, settings}, started)
+            :active -> started(state, inst, {seq, settings, env}, started)
             other -> failed(state, inst, seq, "unit #{other} after start")
           end
 
@@ -486,10 +487,23 @@ defmodule Druzhok.Lifecycle.Bot do
     :exit, reason -> failed(state, inst, seq, "exit: #{inspect(reason)}")
   end
 
+  # Group reading (`Druzhok.GroupReading`): wakes and rate limits follow the mode
+  # of the start in progress from here on, not the last one. A bot leaving the mode
+  # gets nothing it queued as chatter under it: the relay held those while it
+  # stopped, and an off-mode bot would answer every one outside the rate limits.
+  defp starting_mode(inst, env) do
+    on? = Druzhok.GroupReading.started?(env)
+
+    if on? != inst.started_group_reading do
+      set(inst, started_group_reading: on?)
+      unless on?, do: Inbox.drop_chatter(inst.id, "mode_switch")
+    end
+  end
+
   defp runnable?(%Instance{active: true, delete_requested: false}), do: true
   defp runnable?(_), do: false
 
-  defp started(state, inst, {seq, settings}, t0) do
+  defp started(state, inst, {seq, settings, env}, t0) do
     set(inst,
       applied_seq: seq,
       settings_applied_seq: settings,
@@ -497,6 +511,8 @@ defmodule Druzhok.Lifecycle.Bot do
       started_net_isolated: Druzhok.BotNet.isolate?(inst),
       started_root_image: Druzhok.BotRoot.image(inst),
       started_runtime: Druzhok.BotSandbox.runtime(inst),
+      # From the env itself: the setting may have changed since it was built.
+      started_group_reading: Druzhok.GroupReading.started?(env),
       start_error: nil,
       start_failed_at: nil,
       start_failures: 0

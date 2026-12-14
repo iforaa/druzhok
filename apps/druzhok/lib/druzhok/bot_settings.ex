@@ -67,6 +67,7 @@ defmodule Druzhok.BotSettings do
         started_net_isolated: inst.started_net_isolated,
         started_root_image: inst.started_root_image,
         started_runtime: inst.started_runtime,
+        started_group_reading: inst.started_group_reading,
         start_error: inst.start_error
       ]
 

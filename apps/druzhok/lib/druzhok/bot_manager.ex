@@ -276,6 +276,8 @@ defmodule Druzhok.BotManager do
   # The start action's file work, run by the controller before Host.start:
   # workspace seed files and config.yaml. Returns `{env, data_root}`.
   def prepare_start(%Instance{} = instance) do
+    # One reading of the switch for the env and the config both.
+    instance = Druzhok.GroupReading.resolve(instance)
     env = Hermes.base_env(instance) |> Map.merge(Hermes.env_vars(instance))
     data_root = Hermes.data_root(instance)
 

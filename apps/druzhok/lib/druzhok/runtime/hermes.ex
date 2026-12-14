@@ -96,8 +96,8 @@ defmodule Druzhok.Runtime.Hermes do
       # Hermes native i18n (since 2026-05, commit c39168453). Catalogs
       # at locales/<lang>.yaml. Russian is supported.
       "HERMES_LANGUAGE" => Map.get(instance, :language, "ru") || "ru",
-      # Always off, whatever `group_shared_memory` says (CleoHub release): the
-      # observer feeds unmentioned chatter to the model. The env var outranks
+      # Off unless group reading is on (group_reading_env/1), whatever
+      # `group_shared_memory` says. The env var outranks
       # platforms.telegram.observe_unmentioned_group_messages in config.yaml.
       "TELEGRAM_OBSERVE_UNMENTIONED_GROUP_MESSAGES" => "false",
       # The groups this bot may answer in; hermes refuses any other, owner included.
@@ -133,6 +133,29 @@ defmodule Druzhok.Runtime.Hermes do
     |> Map.merge(net_env(instance))
     |> Map.merge(Druzhok.BotRoot.env(instance))
     |> Map.merge(Druzhok.BotSandbox.env(instance))
+    |> Map.merge(group_reading_env(instance))
+  end
+
+  # Group reading (`Druzhok.GroupReading`): the bot keeps every message of its
+  # approved groups as context (hermes's observe mode, one shared session per
+  # group), answers only when addressed (no «на всё», no free-response chats in
+  # groups), and `HERMES_GROUP_LIMITS=off` gives a group turn everything a private
+  # one has. Off: nothing here, the values above stand. TELEGRAM_ALLOWED_CHATS
+  # stays unset: the approved-groups gate is the fork's HERMES_GROUP_CHATS.
+  defp group_reading_env(instance) do
+    if Druzhok.GroupReading.on?(instance) do
+      %{
+        "HERMES_GROUP_LIMITS" => "off",
+        "TELEGRAM_OBSERVE_UNMENTIONED_GROUP_MESSAGES" => "true",
+        # Observe finds no chat when empty, as hermes refuses every group then.
+        "TELEGRAM_GROUP_ALLOWED_CHATS" => Druzhok.GroupChats.env_value(instance),
+        "TELEGRAM_REQUIRE_MENTION" => "true",
+        # A free-response chat would skip observe and answer every message.
+        "TELEGRAM_FREE_RESPONSE_CHATS" => ""
+      }
+    else
+      %{}
+    end
   end
 
   defp sites_enabled(instance),
@@ -718,8 +741,12 @@ defmodule Druzhok.Runtime.Hermes do
   # hermes checks the typed name against the policy, so it must be listed.
   # /compress (alias /compact) is DM-only: in a group any member could spend the
   # owner's money on summaries.
+  # With group reading on, a group is one shared chat with all the bot's tools:
+  # a member's /new or /stop would wipe or stop it for everyone, while /compress
+  # is no more than a private turn costs there.
   @user_commands ~w(start new stop voice compress)
   @group_user_commands @user_commands -- ~w(compress)
+  @reading_group_user_commands @user_commands -- ~w(new stop)
   @menu_commands ~w(new stop)
   @telegram_extra_keys ~w(allow_admin_from user_allowed_commands group_allow_admin_from group_user_allowed_commands group_toolsets group_media command_menu drop_pending_on_cold_boot gateway_restart_notification)
 
@@ -734,6 +761,12 @@ defmodule Druzhok.Runtime.Hermes do
   defp group_media(true), do: [{"group_media", ["image"]}]
   defp group_media(false), do: []
 
+  defp group_user_commands(instance) do
+    if Druzhok.GroupReading.on?(instance),
+      do: @reading_group_user_commands,
+      else: @group_user_commands
+  end
+
   defp sync_telegram_extra(content, instance) do
     admin = operator_telegram_id(instance)
     group_images = Voice.group_images?(instance)
@@ -742,11 +775,13 @@ defmodule Druzhok.Runtime.Hermes do
       {"allow_admin_from", [~s("#{admin}")]},
       {"user_allowed_commands", @user_commands},
       {"group_allow_admin_from", [~s("#{admin}")]},
-      {"group_user_allowed_commands", @group_user_commands},
+      {"group_user_allowed_commands", group_user_commands(instance)},
       # Anyone in an approved group can talk to the bot, so web only: no terminal,
       # files, cron, memory, sites or vision (it opens any path). «Картинки в группах»
       # with pictures on adds image_gen: new pictures or redraws from current-run
       # photo labels; group_media lets this turn's own pictures out and photos in.
+      # Written with group reading on too: HERMES_GROUP_LIMITS=off has hermes ignore
+      # both, and a switch back needs them in place.
       {"group_toolsets", group_toolsets(group_images)},
       {"command_menu",
        [
@@ -1250,8 +1285,9 @@ defmodule Druzhok.Runtime.Hermes do
     ])
   end
 
-  # Always per user, whatever `group_shared_memory` says (CleoHub release): a
-  # shared session goes with the observer, which feeds chatter to the model.
+  # Always per user, whatever `group_shared_memory` says. It matters only in a
+  # group hermes does not observe: with group reading on, hermes keeps an observed
+  # group (TELEGRAM_GROUP_ALLOWED_CHATS) in one shared session whatever this says.
   defp sync_group_sessions_per_user(content) do
     upsert_yaml_line(content, "group_sessions_per_user", true)
   end

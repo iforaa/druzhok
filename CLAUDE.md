@@ -140,7 +140,19 @@ Always use `/my-commit` for committing changes.
   holds the value, no column: `getMe` reads it, the panel switches it (`POST /app/api/group-privacy {"on": bool}`, init data under 10 min).
   A change applies at once, in groups the bot is already in too. With it off, an approved group's unaddressed chatter is stored with
   `wakes: false`: it never wakes the bot or puts it in the queue's line (`Inbox.next_waking`/`oldest_waking` read only `wakes` rows; it is
-  delivered on the next real wake or expires at 24 h), and `Lifecycle.Idle` counts only `wakes` rows, so it never keeps a bot awake or puts off a quiet restart.
+  delivered on the next real wake or expires at 7 days, the newest 500 pending per chat kept, older ones `chatter_cap`), and `Lifecycle.Idle` counts only `wakes` rows, so it never keeps a bot awake or puts off a quiet restart.
+  **Group reading** (`Druzhok.GroupReading`, Settings `group_reading`: `on`, or a comma list of bot names, anything else off; off is all of the above
+  exactly). On: the bot sees a whole approved group as context and answers only when called, like standard Hermes: env `HERMES_GROUP_LIMITS=off`
+  (the fork then ignores `group_toolsets`/`group_media`, still written for a switch back: every tool, memory, file and session search in groups),
+  `TELEGRAM_OBSERVE_UNMENTIONED_GROUP_MESSAGES=true`, `TELEGRAM_GROUP_ALLOWED_CHATS` = `HERMES_GROUP_CHATS`, `TELEGRAM_REQUIRE_MENTION=true` and
+  `TELEGRAM_FREE_RESPONSE_CHATS=""` («на всё» and free-response chats no longer apply to groups); `group_user_allowed_commands` lose `new`/`stop`;
+  `Addressed.wakes?` wakes on a group message only when addressed (an addressed command too, which then counts in the rate limits); the prompt's
+  group rule, the help (`group-reading` markers) and the panel (no «В группах»/«Картинки в группах», `bot.settings.group_reading`) follow.
+  Hermes reads env at start, so wakes and rate limits judge an awake bot by `instances.started_group_reading` (written from the env it started
+  with) and an asleep or stopped one by the live setting. `ops/druzhok settings set group_reading=…` applies a change at once
+  (`GroupReading.apply_change/2`): `settings_seq` bumped for every bot whose mode differs from its started one (quiet restart), and a bot going
+  on → off has its pending `wakes: false` rows dropped (`mode_switch`), which an off-mode bot answering everything would otherwise answer.
+  Rollback: `group_reading=` (empty). Older bots that still have privacy mode on: `sudo ops/druzhok group-privacy-off` (dry run), then `--apply`.
 - `hermes-agent/` is a separate, gitignored git repo (the hermes fork clone) — never `git add` it into druzhok.
 
 ## Layout
