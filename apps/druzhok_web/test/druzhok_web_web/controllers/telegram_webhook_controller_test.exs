@@ -395,4 +395,76 @@ defmodule DruzhokWebWeb.TelegramWebhookControllerTest do
       assert GroupChats.prune_rate_events(now + 3601) == 1
     end
   end
+
+  describe "a new bot's welcome (Druzhok.Greeting)" do
+    setup %{bot: bot} do
+      tg = Bypass.open()
+      Application.put_env(:druzhok, :telegram_api_base, "http://localhost:#{tg.port}")
+      on_exit(fn -> Application.delete_env(:druzhok, :telegram_api_base) end)
+      {:ok, sent} = Agent.start(fn -> [] end)
+
+      Bypass.stub(tg, "POST", "/:bot/:method", fn conn ->
+        {:ok, body, conn} = Plug.Conn.read_body(conn)
+        Agent.update(sent, &[{List.last(conn.path_info), Jason.decode!(body)} | &1])
+        Plug.Conn.resp(conn, 200, ~s({"ok":true,"result":{"message_id":1}}))
+      end)
+
+      bot =
+        bot
+        |> Ecto.Changeset.change(%{
+          owner_telegram_id: 7,
+          telegram_token: "1:t",
+          display_name: "Кузя",
+          active: true,
+          greeting_state: "new"
+        })
+        |> Repo.update!()
+
+      %{bot: bot, sent: sent}
+    end
+
+    defp owner(id, text),
+      do: %{
+        "update_id" => id,
+        "message" => %{"message_id" => id, "from" => %{"id" => 7}, "text" => text, "chat" => %{"id" => 7, "type" => "private"}}
+      }
+
+    defp messages(sent),
+      do: sent |> Agent.get(& &1) |> Enum.filter(&(elem(&1, 0) == "sendMessage")) |> Enum.map(&elem(&1, 1))
+
+    test "the owner's first /start gets the welcome and is not queued; the reply carries the note",
+         %{conn: conn, bot: bot, sent: sent} do
+      assert response(push(conn, bot.name, owner(701, "/start"), "sekret"), 200) == ""
+      assert Inbox.pending_count(bot.id) == 0
+      assert [%{"chat_id" => 7, "text" => "Привет! Я Кузя." <> _}] = messages(sent)
+
+      assert response(push(build_conn(), bot.name, owner(702, "разобрать почту"), "sekret"), 200)
+      text = Jason.decode!(Inbox.next_pending(bot.id).payload)["message"]["text"]
+      assert text =~ ~r/^\[Сервис, не владелец: ты уже поприветствовал владельца/
+      assert String.ends_with?(text, "\n\nразобрать почту")
+      refute Repo.get(Instance, bot.id).greeting_reply_pending
+
+      assert response(push(build_conn(), bot.name, owner(703, "ещё"), "sekret"), 200)
+      assert Inbox.pending_count(bot.id) == 2
+      assert Repo.all(Inbox) |> Enum.filter(&(&1.instance_id == bot.id)) |> Enum.any?(&(Jason.decode!(&1.payload)["message"]["text"] == "ещё"))
+    end
+
+    test "a first plain message is queued as it is, and no welcome follows",
+         %{conn: conn, bot: bot, sent: sent} do
+      assert response(push(conn, bot.name, owner(711, "привет"), "sekret"), 200)
+      assert Jason.decode!(Inbox.next_pending(bot.id).payload) == owner(711, "привет")
+      assert Repo.get(Instance, bot.id).greeting_state == "skipped"
+
+      assert response(push(build_conn(), bot.name, owner(712, "/start"), "sekret"), 200)
+      assert Inbox.pending_count(bot.id) == 2
+      assert messages(sent) == []
+    end
+
+    test "an old bot's /start is queued as before", %{conn: conn, bot: bot, sent: sent} do
+      Repo.update!(Ecto.Changeset.change(bot, %{greeting_state: "skipped"}))
+      assert response(push(conn, bot.name, owner(721, "/start"), "sekret"), 200)
+      assert Inbox.pending_count(bot.id) == 1
+      assert messages(sent) == []
+    end
+  end
 end

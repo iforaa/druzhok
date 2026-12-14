@@ -338,10 +338,21 @@ owner sees its account and pays for Cleo's plans.
 `Druzhok.Cabinet` (one GenServer, casts only) binds each bot at ruoc (`PUT /partner/accounts/{id}/telegram`)
 and sets the owner's «Кабинет» menu button on every start/wake when something changed
 (`instances.cabinet_binding/cabinet_url/cabinet_menu_set`); the button is retried on the owner's first private
-message, since Telegram refuses it before the owner opened the bot. A chat 402, or a 429 `usage_limit_reached` on chat, search, fetch, images or transcription, also sends the owner an
+message and once a minute by the greeting poller while a new bot waits for its owner, since Telegram refuses it
+before the owner opened the bot («chat/user not found»). A chat 402, or a 429 `usage_limit_reached` on chat, search, fetch, images or transcription, also sends the owner an
 «Открыть кабинет» button, at most every 6 h, whose text offers a top-up or a plan change (`Cabinet @notice`; the chatters' `BalanceNotice` keeps its plan-only text). `sudo ops/druzhok bind-cabinet [<bot>]` binds now; `--off`
 restores the default button and sets `cabinet_off`, which nothing undoes but a plain `bind-cabinet`. An owner
-or language change rebinds and resets the old owner's button. The model catalog is ruoc's
+or language change rebinds and resets the old owner's button.
+A new bot's first message (`Druzhok.Greeting`, spec `docs/superpowers/specs/2026-12-14-bot-first-message-design.md`):
+a /start tapped right after «Создать» can be lost on Telegram's side, and a bot cannot write first. So druzhok sends one
+fixed welcome with the bot's token (no hermes turn): on the owner's first private /start, which the webhook then stores
+nowhere, or, when that /start never came, from `Greeting.Poller` (druzhok.service only, 10 s) once Telegram accepted
+the owner's menu button (proof Start was pressed), 45 s to 24 h after creation. Only rows `BotManager.insert/3` makes
+(`greeting_state` `new`; the column default `skipped` covers every other row), webhook bots only, never after the owner
+wrote anything else, never twice (a send that may have gone out is never repeated). The owner's next message reaches
+hermes with a `[Сервис, не владелец: …]` note in front quoting the welcome (`greeting_reply_pending`, 24 h; a command
+clears it). A code-only rollback runs `UPDATE instances SET greeting_state='skipped' WHERE greeting_state IN ('new','sending')`.
+The model catalog is ruoc's
 `GET /v1/models` (`Druzhok.Ruoc.models/0`, default `ruoc-deepseek-flash` for new bots since 2026-11-08; `ruoc-flash` is GLM).
 
 Bot panel (spec `docs/superpowers/specs/2026-10-24-bot-panel-design.md`): with `PHX_HOST` set, «Кабинет» opens

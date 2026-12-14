@@ -352,7 +352,6 @@ defmodule Druzhok.Telegram.Relay.Worker do
   defp handle_response(state, instance, row, {:ok, %Finch.Response{status: status}})
        when status in 200..299 do
     Inbox.ack(row)
-    Druzhok.Cabinet.delivered(instance.id, row.payload)
     state = clear_notice_if_drained(state, Druzhok.Lifecycle.Typing.chat_id(row.payload))
     if state.failing, do: Logger.info("[relay] #{instance.name}: delivering again")
     schedule(%{state | failing: false, backoff: opt(:backoff_min_ms)}, 0)

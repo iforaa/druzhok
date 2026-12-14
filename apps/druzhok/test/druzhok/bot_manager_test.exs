@@ -29,6 +29,8 @@ defmodule Druzhok.BotManagerTest do
       assert row.display_name == expected_display
       assert row.trigger_name == expected
       refute row.active
+      # Only a bot created here waits for its welcome (Druzhok.Greeting).
+      assert row.greeting_state == "new"
     end
   end
 

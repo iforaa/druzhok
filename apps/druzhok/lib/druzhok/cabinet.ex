@@ -21,7 +21,9 @@ defmodule Druzhok.Cabinet do
   so a wake from sleep makes no call. The button usually fails at first: a new
   bot is started before its owner has pressed Start, and Telegram answers 400.
   It is tried again on every start, on the owner's first private message
-  (the webhook controller calls `sync/1`) and with every out-of-money notice.
+  (the webhook controller calls `sync/1`), with every out-of-money notice, and
+  once a minute by the greeting poller while a new bot waits for its owner
+  (`Druzhok.Greeting.Poller`).
 
   With a public host the button opens druzhok's bot panel (`Druzhok.Panel.url/2`,
   spec `docs/superpowers/specs/2026-10-24-bot-panel-design.md`) instead of
@@ -91,13 +93,6 @@ defmodule Druzhok.Cabinet do
 
   @doc "The bot's plan refused a request (402 or 429 `usage_limit_reached`): tell the owner, at most every 6 h. A cast."
   def out_of_money(instance_id), do: GenServer.cast(__MODULE__, {:out_of_money, instance_id})
-
-  @doc """
-  The relay accepted an update. On the owner's private /start: offer the
-  cabinet (when there is one). A cast.
-  """
-  def delivered(instance_id, payload),
-    do: GenServer.cast(__MODULE__, {:delivered, instance_id, payload})
 
   @doc "A group waits for the owner's decision: tell them once. A cast."
   def group_seen(instance_id, chat_id),
@@ -182,18 +177,6 @@ defmodule Druzhok.Cabinet do
     end
   end
 
-  def handle_cast({:delivered, id, payload}, state) do
-    case guarded(id, fn -> owner_start(id, payload) end) do
-      %Instance{} = inst ->
-        guarded(id, fn -> start_notice(inst) end)
-
-      _ ->
-        :ok
-    end
-
-    {:noreply, state}
-  end
-
   def handle_cast({:group_seen, id, chat_id}, state) do
     guarded(id, fn -> tell_group_seen(id, chat_id) end)
     {:noreply, state}
@@ -203,54 +186,6 @@ defmodule Druzhok.Cabinet do
     guarded(id, fn -> tell_group_limit(id, chat_id) end)
     {:noreply, state}
   end
-
-  # The bot's row when `payload` is its owner's /start in the private chat;
-  # anything else is nil. The update is decoded before the row is read, so
-  # ordinary traffic costs no database read.
-  defp owner_start(id, payload) do
-    with {:ok,
-          %{
-            "message" => %{
-              "from" => %{"id" => from},
-              "chat" => %{"id" => from, "type" => "private"},
-              "text" => command
-            }
-          }} <- Jason.decode(payload),
-         ["/start" | _] <- String.split(command),
-         %Instance{owner_telegram_id: ^from} = inst <- Repo.get(Instance, id) do
-      inst
-    else
-      _ -> nil
-    end
-  end
-
-  defp start_notice(%Instance{telegram_token: nil}), do: :ok
-
-  defp start_notice(
-         %Instance{cabinet_off: false, cabinet_url: url, owner_telegram_id: owner} = inst
-       )
-       when is_binary(url) and url != "" do
-    {line, label} =
-      text(
-        %{
-          "ru" => {"Настройки, тариф и память бота — в Кабинете.", "Открыть кабинет"},
-          "en" => {"Settings, plan and memory — in the Cabinet.", "Open Cabinet"}
-        },
-        inst
-      )
-
-    case API.send_message(inst.telegram_token, owner, line, %{
-           reply_markup: %{inline_keyboard: [[%{text: label, web_app: %{url: url}}]]}
-         }) do
-      {:ok, _} ->
-        :ok
-
-      {:error, reason} ->
-        Logger.warning("[cabinet] #{inst.name}: start notice not sent (#{short(reason)})")
-    end
-  end
-
-  defp start_notice(_inst), do: :ok
 
   # Nothing here may take the process down with it: a raise or an exit from
   # ruoc, Telegram or the database is logged and the next trigger tries again.
@@ -309,7 +244,7 @@ defmodule Druzhok.Cabinet do
   defp button_url(inst, fallback), do: Druzhok.Panel.url(inst) || fallback
 
   # A button still on another address than the panel's: moved on the next
-  # start, wake, owner message or bind-cabinet.
+  # start, wake, owner message, greeting poll or bind-cabinet.
   defp stale_url?(inst) do
     case Druzhok.Panel.url(inst) do
       nil -> false
@@ -391,8 +326,9 @@ defmodule Druzhok.Cabinet do
   end
 
   # Telegram's answer for a chat the bot has never had: the owner has not
-  # pressed Start yet.
-  defp not_opened?(reason), do: short(reason) =~ ~r/chat not found/i
+  # pressed Start yet ("user not found" for the menu button, "chat not found"
+  # for a message).
+  defp not_opened?(reason), do: short(reason) =~ ~r/(chat|user) not found/i
 
   @doc """
   Turns the cabinet off for one bot: the owner's menu button back to

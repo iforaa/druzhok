@@ -8,7 +8,9 @@ defmodule DruzhokWebWeb.TelegramWebhookController do
   after the row is committed, so an update is either queued here or still
   held (and retried) by Telegram. The exception is what `Druzhok.GroupChats`
   refuses: an unapproved group or one past its rate limits gets the 200 with
-  nothing stored. An owner's private voice or audio that was queued is also
+  nothing stored, and the owner's first /start of a new bot, which
+  `Druzhok.Greeting` answers with the welcome instead. The owner's reply to
+  that welcome is stored with a note about it in front. An owner's private voice or audio that was queued is also
   kept for a song «по записи» (`Druzhok.Music.Recordings`).
   """
 
@@ -50,7 +52,7 @@ defmodule DruzhokWebWeb.TelegramWebhookController do
     case conn.body_params do
       %{"update_id" => update_id} = update when is_integer(update_id) ->
         case GroupChats.gate(instance, update_id, update) do
-          :pass -> enqueue(conn, instance, update_id, update)
+          :pass -> greet(conn, instance, update_id, update)
           :drop -> send_resp(conn, 200, "")
         end
 
@@ -66,11 +68,28 @@ defmodule DruzhokWebWeb.TelegramWebhookController do
       send_resp(conn, 500, "")
   end
 
-  defp enqueue(conn, instance, update_id, update) do
+  # A new bot's first message (Druzhok.Greeting): the owner's first /start is
+  # answered by the welcome and stored nowhere; their reply to it carries a note.
+  defp greet(conn, instance, update_id, update) do
+    case Druzhok.Greeting.on_owner_update(instance, update) do
+      :drop ->
+        retry_cabinet_button(instance, update)
+        send_resp(conn, 200, "")
+
+      {:store, update} ->
+        enqueue(conn, instance, update_id, update, fn -> :ok end)
+
+      {:store, noted, :reply_noted} ->
+        enqueue(conn, instance, update_id, noted, fn -> Druzhok.Greeting.reply_stored(instance) end)
+    end
+  end
+
+  defp enqueue(conn, instance, update_id, update, stored) do
     wakes = Addressed.wakes?(instance, update)
 
     case Inbox.enqueue(instance.id, update_id, Jason.encode!(update), wakes: wakes) do
       :ok ->
+        stored.()
         Relay.notify(instance.id)
         retry_cabinet_button(instance, update)
         Druzhok.Music.Recordings.note(instance, update)
