@@ -283,14 +283,18 @@ defmodule Druzhok.PanelTest do
       state: "active"
     })
 
-    assert %{jobs: [own, reminder]} = Panel.jobs(inst)
+    assert %{jobs: [own, reminder]} = Panel.jobs(inst, owner: 456)
     assert own.name == "Сводка"
     assert reminder.schedule == "напоминание · каждый день в 09:00"
     assert {reminder.state, reminder.prompt} == {"scheduled", "Выпить таблетку"}
 
     # No cron file: the reminders alone.
     File.rm!(Path.join(dir, "cron/jobs.json"))
-    assert %{jobs: [%{kind: "reminder"}]} = Panel.jobs(inst)
+    assert %{jobs: [%{kind: "reminder"}]} = Panel.jobs(inst, owner: 456)
+
+    # Without the authenticated owner, or for another user: no reminders.
+    assert %{jobs: []} = Panel.jobs(inst)
+    assert %{jobs: []} = Panel.jobs(inst, owner: 999)
   end
 
   test "job state follows effective_job_state" do

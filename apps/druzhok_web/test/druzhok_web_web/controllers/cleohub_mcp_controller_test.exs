@@ -364,9 +364,14 @@ defmodule DruzhokWebWeb.CleohubMcpControllerTest do
       assert %{"id" => id} = result["structuredContent"]
       assert %Druzhok.Reminders.Reminder{chat_id: @owner, state: "active"} = Repo.get!(Druzhok.Reminders.Reminder, id)
 
-      listed = call_tool(conn, "cleohub_reminder_list")
+      # Without the owner's chat: refused.
+      assert text(call_tool(conn, "cleohub_reminder_list")) =~ "только в личном чате владельца"
+
+      listed = call_tool(conn, "cleohub_reminder_list", %{"_origin" => origin()})
       assert text(listed) =~ "##{id}"
-      assert text(call_tool(conn, "cleohub_reminder_cancel", %{"id" => id})) =~ "отменено"
+
+      assert text(call_tool(conn, "cleohub_reminder_cancel", %{"id" => id, "_origin" => origin()})) =~
+               "отменено"
     end
 
     test "add while the switch is off reaches the tool and is the fallback refusal, not -32602", %{conn: conn} do

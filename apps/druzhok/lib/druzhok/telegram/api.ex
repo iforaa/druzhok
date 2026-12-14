@@ -64,10 +64,35 @@ defmodule Druzhok.Telegram.API do
       if String.starts_with?(Exception.message(e), "Finch was unable to provide a connection"),
         do: {:error, {:not_sent, :pool_timeout}},
         else: reraise(e, __STACKTRACE__)
+
+    # This Finch instance not running: its own registry is unknown.
+    e in ArgumentError ->
+      finch = Keyword.get(opts, :finch, Druzhok.Finch)
+
+      if e.message == "unknown registry: " <> inspect(finch),
+        do: {:error, {:not_sent, :no_finch}},
+        else: reraise(e, __STACKTRACE__)
+
+    # Starting the host's pool found Finch's supervisor registry gone.
+    e in CaseClauseError ->
+      finch = Keyword.get(opts, :finch, Druzhok.Finch)
+      registry = "unknown registry: " <> inspect(:"#{finch}.SupervisorRegistry")
+
+      case e.term do
+        {:error, {%ArgumentError{message: ^registry}, _}} -> {:error, {:not_sent, :no_finch}}
+        _ -> reraise(e, __STACKTRACE__)
+      end
   catch
     # NimblePool's checkout call failed (pool dead or gone): no connection yet.
     # Anything after the checkout stays a plain error (maybe delivered).
-    :exit, {_, {NimblePool, :checkout, _}} -> {:error, {:not_sent, :checkout}}
+    :exit, {_, {NimblePool, :checkout, _}} ->
+      {:error, {:not_sent, :checkout}}
+
+    # Starting the host's pool found Finch's pool supervisor gone.
+    :exit, {:noproc, {GenServer, :call, [sup | _]}} = reason ->
+      if sup == :"#{Keyword.get(opts, :finch, Druzhok.Finch)}.PoolSupervisor",
+        do: {:error, {:not_sent, :no_finch}},
+        else: exit(reason)
   end
 
   def delete_message(token, chat_id, message_id) do

@@ -9,6 +9,7 @@ defmodule Druzhok.RemindersTest do
   import Ecto.Query
   alias Druzhok.{Cleohub, Instance, Reminders, Repo}
   alias Druzhok.Reminders.Reminder
+  alias Druzhok.RemindersTest.SlowArgs
 
   @token "123:abc"
   @owner 456
@@ -413,7 +414,7 @@ defmodule Druzhok.RemindersTest do
 
       adding = Task.async(fn -> add(inst, args(), classify: slow) end)
       assert_receive :in_gate
-      assert {:ok, text, %{active: [item]}} = Reminders.list_tool(inst)
+      assert {:ok, text, %{active: [item]}} = Reminders.list_tool(inst, origin())
       assert text =~ "Позвонить маме"
       assert {:ok, _, %{id: id}} = Task.await(adding)
       assert item.id == id
@@ -482,7 +483,7 @@ defmodule Druzhok.RemindersTest do
 
       _c = row(%{instance_id: inst.id, state: "canceled", text: "Отменённое"})
 
-      assert {:ok, text, structured} = Reminders.list_tool(inst)
+      assert {:ok, text, structured} = Reminders.list_tool(inst, origin())
       assert text =~ "##{a.id}"
       assert text =~ "10 января 2027, 09:00 (МСК)"
       assert text =~ "Telegram отказал (403)"
@@ -499,17 +500,17 @@ defmodule Druzhok.RemindersTest do
 
     test "empty list", %{inst: inst} do
       assert {:ok, "Активных простых напоминаний нет." <> _, %{active: []}} =
-               Reminders.list_tool(inst)
+               Reminders.list_tool(inst, origin())
     end
 
     test "cancel by id, as an integer or «#N»; not another bot's", %{inst: inst} do
       r = row(%{instance_id: inst.id})
       r2 = row(%{instance_id: inst.id})
-      assert {:ok, _, %{canceled: true}} = Reminders.cancel_tool(inst, r.id)
+      assert {:ok, _, %{canceled: true}} = Reminders.cancel_tool(inst, r.id, origin())
       assert reload(r).state == "canceled"
-      assert {:error, _} = Reminders.cancel_tool(inst, r.id)
-      assert {:ok, _, _} = Reminders.cancel_tool(inst, "##{r2.id}")
-      assert {:error, "Нужен номер" <> _} = Reminders.cancel_tool(inst, nil)
+      assert {:error, _} = Reminders.cancel_tool(inst, r.id, origin())
+      assert {:ok, _, _} = Reminders.cancel_tool(inst, "##{r2.id}", origin())
+      assert {:error, "Нужен номер" <> _} = Reminders.cancel_tool(inst, nil, origin())
 
       other =
         Repo.insert!(%Instance{
@@ -520,7 +521,7 @@ defmodule Druzhok.RemindersTest do
 
       on_exit(fn -> Repo.delete_all(from(i in Instance, where: i.id == ^other.id)) end)
       theirs = row(%{instance_id: other.id})
-      assert {:error, _} = Reminders.cancel_tool(inst, theirs.id)
+      assert {:error, _} = Reminders.cancel_tool(inst, theirs.id, origin())
       assert reload(theirs).state == "active"
     end
 
@@ -1568,10 +1569,8 @@ defmodule Druzhok.RemindersTest do
     } do
       name = finch_without("PoolSupervisor")
 
-      assert catch_exit(
+      assert {:error, {:not_sent, :no_finch}} =
                Druzhok.Telegram.API.send_message_status(@token, 1, "x", %{}, finch: name)
-             )
-             |> elem(0) == :noproc
 
       r = row(%{instance_id: inst.id})
       now = DateTime.utc_now()
@@ -1582,9 +1581,8 @@ defmodule Druzhok.RemindersTest do
     test "Finch's supervisor registry gone: not sent", %{inst: inst, tg: tg} do
       name = finch_without("SupervisorRegistry")
 
-      assert_raise CaseClauseError, fn ->
-        Druzhok.Telegram.API.send_message_status(@token, 1, "x", %{}, finch: name)
-      end
+      assert {:error, {:not_sent, :no_finch}} =
+               Druzhok.Telegram.API.send_message_status(@token, 1, "x", %{}, finch: name)
 
       r = row(%{instance_id: inst.id})
       now = DateTime.utc_now()
@@ -1592,21 +1590,21 @@ defmodule Druzhok.RemindersTest do
       assert_not_sent(r, now, tg, "supervisor registry")
     end
 
-    test "by phase: a failure before the request went out retries, after it counts as sent", %{
+    test "only the certain cases retry: any other raise or exit is maybe delivered", %{
       inst: inst,
       tg: tg
     } do
       on_exit(fn -> Application.delete_env(:druzhok, :reminders_send) end)
 
+      # Even with nothing sent: no proof of that, so never sent again.
       Application.put_env(:druzhok, :reminders_send, fn _, _, _, _, _ ->
         raise ArgumentError, "before"
       end)
 
       a = row(%{instance_id: inst.id})
-      now = DateTime.utc_now()
-      capture_log(fn -> Reminders.send_due(now) end)
-      assert_not_sent(a, now, tg, "raised before the send")
-      Repo.delete_all(from(x in Reminder, where: x.id == ^a.id))
+      capture_log(fn -> Reminders.send_due() end)
+      assert {reload(a).state, reload(a).last_error} == {"done", "не знаем, дошло ли"}
+      assert sends(tg) == []
 
       # The real send goes out, then something raises.
       Application.put_env(:druzhok, :reminders_send, fn t, c, x, p, o ->
@@ -1664,87 +1662,91 @@ defmodule Druzhok.RemindersTest do
     end
   end
 
-  describe "fail-safe phase, pending adds, owner scope, insert deadline" do
-    @handler "druzhok-reminders-send-start"
-
-    defp attached?,
-      do: :telemetry.list_handlers([:finch, :send, :start]) |> Enum.any?(&(&1.id == @handler))
-
-    test "the handler detached before a send is attached again; the send goes out", %{
-      inst: inst,
-      tg: tg
-    } do
-      :telemetry.detach(@handler)
-      on_exit(fn -> Reminders.attach_telemetry() end)
+  describe "pending adds, owner scope, insert deadline" do
+    test "list and cancel only from the owner's private chat", %{inst: inst} do
       r = row(%{instance_id: inst.id})
-      Reminders.send_due()
-      assert length(sends(tg)) == 1
-      assert reload(r).state == "done"
-      assert attached?()
-    end
 
-    test "telemetry's handler table restarted: attached again before the send", %{
-      inst: inst,
-      tg: tg
-    } do
-      before = :telemetry.list_handlers([])
-      old = Process.whereis(:telemetry_handler_table)
-      Process.exit(old, :kill)
+      for o <- [
+            nil,
+            origin(%{"chat_type" => "group"}),
+            origin(%{"platform" => "app"}),
+            origin(%{"chat_id" => "777", "user_id" => "777"})
+          ] do
+        assert {:error, "Список напоминаний — только в личном чате владельца."} =
+                 Reminders.list_tool(inst, o)
 
-      wait = fn wait ->
-        case Process.whereis(:telemetry_handler_table) do
-          pid when is_pid(pid) and pid != old -> :ok
-          _ -> Process.sleep(10) && wait.(wait)
-        end
+        assert {:error, "Отменять напоминания можно только в личном чате владельца."} =
+                 Reminders.cancel_tool(inst, r.id, o)
       end
 
-      wait.(wait)
+      assert reload(r).state == "active"
+      assert {:ok, _, %{active: [_]}} = Reminders.list_tool(inst, origin())
 
-      # Everyone else's handlers back as they were.
-      on_exit(fn ->
-        for h <- before,
-            h.id != @handler,
-            do: :telemetry.attach(h.id, h.event_name, h.function, h.config)
+      # Through call/4, as the plugin sends it.
+      assert {:error, _} = Reminders.call(inst, "cleohub_reminder_cancel", %{"id" => r.id}, [])
 
-        Reminders.attach_telemetry()
-      end)
-
-      refute attached?()
-      r = row(%{instance_id: inst.id})
-      Reminders.send_due()
-      assert length(sends(tg)) == 1
-      assert reload(r).state == "done"
-      assert attached?()
+      assert {:ok, _, _} =
+               Reminders.call(
+                 inst,
+                 "cleohub_reminder_cancel",
+                 %{"id" => r.id, "_origin" => origin()},
+                 []
+               )
     end
 
-    test "the handler lost during the request: an error after the write is maybe delivered, one POST",
-         %{inst: inst, tg: tg} do
-      restore = silent_telegram()
+    # The pending table's process restarted (its table recreated empty).
+    defp restart_pending do
+      :ok = Supervisor.terminate_child(Druzhok.Supervisor, Druzhok.Reminders.Pending)
+      {:ok, _} = Supervisor.restart_child(Druzhok.Supervisor, Druzhok.Reminders.Pending)
+    end
 
-      on_exit(fn ->
-        Application.delete_env(:druzhok, :reminders_send)
-        Reminders.attach_telemetry()
-      end)
+    test "a failure after the row is stored still answers the stored row", %{inst: inst} do
+      on_exit(fn -> Application.delete_env(:druzhok, :reminders_after_insert) end)
+      Application.put_env(:druzhok, :reminders_after_insert, fn -> raise "after" end)
 
-      Application.put_env(:druzhok, :reminders_send, fn t, c, x, p, o ->
-        :telemetry.detach(@handler)
-        Druzhok.Telegram.API.send_message_status(t, c, x, p, o)
-      end)
+      assert {:ok, text, %{id: id}} = capture_log_result(fn -> add(inst) end)
+      assert text =~ "поставлено"
+      assert Repo.get!(Reminder, id).state == "active"
 
-      r = row(%{instance_id: inst.id})
-      task = Task.async(fn -> capture_log(fn -> Reminders.send_due() end) end)
-      assert_receive {:tg_conn, holder}, 2_000
-      send(holder, :close)
-      Task.await(task)
-      restore.()
-      Application.delete_env(:druzhok, :reminders_send)
+      # The pending registry gone after the commit: the cleanup fails quietly.
+      Application.put_env(:druzhok, :reminders_after_insert, fn -> restart_pending() end)
 
-      r1 = reload(r)
-      assert {r1.state, r1.sent_count} == {"done", 1}
-      assert r1.last_error == "не знаем, дошло ли"
-      Reminders.send_due(DateTime.add(DateTime.utc_now(), 600, :second))
-      refute_received {:tg_conn, _}
-      assert sends(tg) == []
+      assert {:ok, text, %{id: id2}} =
+               capture_log_result(fn -> add(inst, args(%{"text" => "Второе"})) end)
+
+      assert text =~ "поставлено"
+      assert Repo.get!(Reminder, id2).state == "active"
+      assert count(inst) == 2
+    end
+
+    test "an add whose pending mark was lost (registry restarted) is refused, nothing stored", %{
+      inst: inst
+    } do
+      classify = fn _, _ ->
+        restart_pending()
+        @fixed
+      end
+
+      assert {:error, text} = capture_log_result(fn -> add(inst, args(), classify: classify) end)
+      assert text =~ @fallback
+      assert count(inst) == 0
+    end
+
+    test "an add is pending from its very start: a list waits even while it checks its arguments",
+         %{inst: inst} do
+      a = SlowArgs.new(args(), self())
+      task = Task.async(fn -> add(inst, a) end)
+      assert_receive {:reading_origin, reader}, 2_000
+
+      # Still in its own checks, already pending.
+      assert [_] = Druzhok.Reminders.Pending.seqs(inst.id)
+      list = Task.async(fn -> Reminders.list_tool(inst, origin()) end)
+      refute Task.yield(list, 200)
+
+      send(reader, :go)
+      assert {:ok, _, %{id: id}} = Task.await(task)
+      assert {:ok, text, _} = Task.await(list)
+      assert text =~ "##{id}"
     end
 
     test "a list waits for every add that started before it", %{inst: inst} do
@@ -1753,7 +1755,7 @@ defmodule Druzhok.RemindersTest do
         @fixed
       end
 
-      pending = fn -> Registry.lookup(Druzhok.Reminders.Pending, inst.id) |> length() end
+      pending = fn -> Druzhok.Reminders.Pending.seqs(inst.id) |> length() end
 
       wait = fn n, wait ->
         if pending.() < n, do: Process.sleep(5) && wait.(n, wait), else: :ok
@@ -1772,7 +1774,7 @@ defmodule Druzhok.RemindersTest do
         end)
 
       wait.(2, wait)
-      assert {:ok, text, %{active: active}} = Reminders.list_tool(inst)
+      assert {:ok, text, %{active: active}} = Reminders.list_tool(inst, origin())
       assert text =~ "Первое" and text =~ "Второе"
       assert length(active) == 2
       assert {:ok, _, _} = Task.await(a)
@@ -1811,22 +1813,31 @@ defmodule Druzhok.RemindersTest do
 
       new = row(%{instance_id: inst.id, chat_id: 999, text: "новый"})
       inst = Repo.get!(Instance, inst.id)
+      theirs = origin(%{"chat_id" => "999", "user_id" => "999"})
 
-      {:ok, text, map} = Reminders.list_tool(inst)
+      {:ok, text, map} = Reminders.list_tool(inst, theirs)
       assert text =~ "новый"
       refute text =~ "старый"
       assert Enum.map(map.active ++ map.failed ++ map.sent, & &1.id) == [new.id]
 
-      assert Enum.map(Reminders.panel_jobs(inst), & &1.id) == ["reminder-#{new.id}"]
+      assert Enum.map(Reminders.panel_jobs(inst, 999), & &1.id) == ["reminder-#{new.id}"]
 
       for old <- [old_active, old_sent, old_canceled, old_failed] do
-        assert {:error, _} = Reminders.cancel_tool(inst, old.id)
+        assert {:error, _} = Reminders.cancel_tool(inst, old.id, theirs)
       end
 
       Repo.update_all(from(x in Reminder, where: x.id == ^old_active.id), set: [state: "active"])
-      assert {:error, _} = Reminders.cancel_tool(inst, old_active.id)
+      assert {:error, _} = Reminders.cancel_tool(inst, old_active.id, theirs)
       assert reload(old_active).state == "active"
-      assert {:ok, _, _} = Reminders.cancel_tool(inst, new.id)
+
+      # The former owner's chat can neither read nor cancel any more.
+      assert {:error, "Список напоминаний — только в личном чате владельца."} =
+               Reminders.list_tool(inst, origin())
+
+      assert {:error, "Отменять" <> _} = Reminders.cancel_tool(inst, new.id, origin())
+      assert Reminders.panel_jobs(inst, @owner) == []
+
+      assert {:ok, _, _} = Reminders.cancel_tool(inst, new.id, theirs)
     end
 
     test "the deadline is checked inside the insert's transaction", %{inst: inst} do
@@ -1888,7 +1899,7 @@ defmodule Druzhok.RemindersTest do
     f = row(%{instance_id: inst.id, state: "failed", last_error: "пропущено"})
     row(%{instance_id: inst.id, state: "done"})
 
-    assert [ja, jf] = Reminders.panel_jobs(inst)
+    assert [ja, jf] = Reminders.panel_jobs(inst, @owner)
     assert ja.id == "reminder-#{a.id}"
     assert ja.schedule == "напоминание · по будням в 08:00"
 
@@ -2038,5 +2049,42 @@ defmodule Druzhok.RemindersTest do
 
       assert out =~ "pre-check: refuse (stem_in_user_request)"
     end
+  end
+end
+
+defmodule Druzhok.RemindersTest.SlowArgs do
+  @moduledoc false
+  # Tool arguments whose `_origin` read waits for the test's go-ahead (once).
+  @behaviour Access
+  defstruct [:map, :test]
+
+  def new(map, test), do: %__MODULE__{map: map, test: test}
+
+  @impl true
+  def fetch(%__MODULE__{map: map, test: test}, "_origin" = key) do
+    unless Process.get(:slow_args_went) do
+      Process.put(:slow_args_went, true)
+      send(test, {:reading_origin, self()})
+
+      receive do
+        :go -> :ok
+      end
+    end
+
+    Map.fetch(map, key)
+  end
+
+  def fetch(%__MODULE__{map: map}, key), do: Map.fetch(map, key)
+
+  @impl true
+  def get_and_update(%__MODULE__{map: map} = a, key, fun) do
+    {v, m} = Map.get_and_update(map, key, fun)
+    {v, %{a | map: m}}
+  end
+
+  @impl true
+  def pop(%__MODULE__{map: map} = a, key) do
+    {v, m} = Map.pop(map, key)
+    {v, %{a | map: m}}
   end
 end

@@ -29,7 +29,7 @@ defmodule Druzhok.Reminders do
   import Ecto.Query
 
   alias Druzhok.{Cleohub, Instance, Repo}
-  alias Druzhok.Reminders.{Gate, Reminder, Schedule}
+  alias Druzhok.Reminders.{Gate, Pending, Reminder, Schedule}
   alias Druzhok.Telegram.API
 
   @fallback "используй инструмент cronjob для этого напоминания"
@@ -43,11 +43,8 @@ defmodule Druzhok.Reminders do
   @max_tries 5
   @max_fail_streak 3
   @default_retry_s 60
-  # Process keys of a send in progress (`attach_telemetry/0`).
-  @send_finch :druzhok_reminder_send_finch
-  @send_started :druzhok_reminder_send_started
-  @handler_id "druzhok-reminders-send-start"
-  @pending Druzhok.Reminders.Pending
+  # The answer of an add whose row is stored (`add/3`).
+  @committed :druzhok_reminder_add_committed
   @batch 200
   @row_timeout_ms 30_000
   @default_tz "Europe/Moscow"
@@ -163,45 +160,71 @@ defmodule Druzhok.Reminders do
   when the request came in (the add's deadline counts from it).
   """
   def call(inst, "cleohub_reminder_add", args, opts), do: add(inst, args, opts)
-  def call(inst, "cleohub_reminder_list", _args, _opts), do: list_tool(inst)
-  def call(inst, "cleohub_reminder_cancel", args, _opts), do: cancel_tool(inst, args["id"])
+  def call(inst, "cleohub_reminder_list", args, _opts), do: list_tool(inst, args["_origin"])
+
+  def call(inst, "cleohub_reminder_cancel", args, _opts),
+    do: cancel_tool(inst, args["id"], args["_origin"])
 
   # --- add -------------------------------------------------------------------
 
   @doc false
   def add(%Instance{} = inst, args, opts \\ []) do
+    Process.delete(@committed)
+
     try do
       started = Keyword.get(opts, :started_ms) || System.monotonic_time(:millisecond)
       deadline = started + Application.get_env(:druzhok, :reminder_deadline_ms, @deadline_ms)
 
-      with :ok <- check_enabled(inst),
-           {:ok, origin} <- origin(inst, args["_origin"]),
-           {:ok, fields} <- fields(args),
-           zone = zone(inst),
-           # The time window is checked under the lock, after the duplicate lookup.
-           {:ok, sched} <- Schedule.parse_lenient(args, zone, DateTime.utc_now()) do
-        pending(inst.id, fn ->
+      # Pending from the very start, so a list that comes after waits for it.
+      pending(inst.id, fn seq ->
+        with :ok <- check_enabled(inst),
+             {:ok, origin} <- origin(inst, args["_origin"]),
+             {:ok, fields} <- fields(args),
+             zone = zone(inst),
+             # The time window is checked under the lock, after the duplicate lookup.
+             {:ok, sched} <- Schedule.parse_lenient(args, zone, DateTime.utc_now()) do
           locked(inst.id, deadline, fn ->
-            add_locked(inst, origin, fields, zone, sched, deadline, opts)
+            add_locked(inst, origin, fields, zone, sched, deadline, seq, opts)
           end)
-        end)
-        |> case do
-          {:error, :busy} -> refuse(inst, :busy, "не успел")
-          other -> other
+          |> case do
+            {:error, :busy} -> refuse(inst, :busy, "не успел")
+            other -> other
+          end
+        else
+          {:refuse, why, text} -> refuse(inst, why, text)
+          {:error, text} when is_binary(text) -> refuse(inst, :schedule, text)
         end
-      else
-        {:refuse, why, text} -> refuse(inst, why, text)
-        {:error, text} when is_binary(text) -> refuse(inst, :schedule, text)
-      end
+      end)
     rescue
-      e ->
-        Logger.error("[reminders] #{inst.name} add crashed: #{crash_class(e)}")
-        {:error, "Не поставлено (внутренняя ошибка) — " <> @fallback <> "."}
+      e -> crashed(inst, crash_class(e))
     catch
-      kind, reason ->
-        Logger.error("[reminders] #{inst.name} add crashed: #{kind} #{crash_class(reason)}")
+      kind, reason -> crashed(inst, "#{kind} #{crash_class(reason)}")
+    after
+      Process.delete(@committed)
+    end
+  end
+
+  # A crash after the row was stored answers the stored row: never a refusal
+  # that would make the bot set the same reminder again through cronjob.
+  defp crashed(inst, class) do
+    case Process.get(@committed) do
+      {:ok, _, _} = stored ->
+        Logger.error("[reminders] #{inst.name} add crashed after storing: #{class}")
+        stored
+
+      _ ->
+        Logger.error("[reminders] #{inst.name} add crashed: #{class}")
         {:error, "Не поставлено (внутренняя ошибка) — " <> @fallback <> "."}
     end
+  end
+
+  # Cleanup that must never turn an answer into a crash.
+  defp quietly(what, fun) do
+    fun.()
+  rescue
+    e -> Logger.error("[reminders] #{what} failed: #{crash_class(e)}")
+  catch
+    kind, reason -> Logger.error("[reminders] #{what} failed: #{kind} #{crash_class(reason)}")
   end
 
   # A crash message may quote the arguments (the owner's text): the log names
@@ -289,7 +312,7 @@ defmodule Druzhok.Reminders do
        else: @default_tz
   end
 
-  defp add_locked(inst, origin, fields, zone, sched, deadline, opts) do
+  defp add_locked(inst, origin, fields, zone, sched, deadline, seq, opts) do
     row = %{
       instance_id: inst.id,
       chat_id: origin.chat_id,
@@ -307,6 +330,7 @@ defmodule Druzhok.Reminders do
          :ok <- window(sched),
          :ok <- under_cap(inst),
          :ok <- gate(inst, fields, deadline, opts),
+         :ok <- still_pending(inst.id, seq),
          :ok <- before(deadline) do
       # Built before the insert: once the row is stored nothing can turn into a refusal.
       shape = struct(Reminder, row)
@@ -414,12 +438,28 @@ defmodule Druzhok.Reminders do
 
     case result do
       {:ok, stored} ->
-        log_stored(inst, stored)
-        {:ok, reply.(stored.id), structured(shape, stored.id)}
+        # Committed: from here on the answer is this success, whatever fails.
+        answer = committed_answer(reply, shape, stored.id)
+        Process.put(@committed, answer)
+        quietly("after insert", fn -> after_insert(inst, stored) end)
+        answer
 
       {:error, {:refuse, why, text}} ->
         refuse(inst, why, text)
     end
+  end
+
+  defp committed_answer(reply, shape, id) do
+    {:ok, reply.(id), structured(shape, id)}
+  rescue
+    _ -> {:ok, "Напоминание ##{id} поставлено.", %{id: id}}
+  end
+
+  defp after_insert(inst, stored) do
+    # `:reminders_after_insert` (tests): a failure after the commit.
+    hook = Application.get_env(:druzhok, :reminders_after_insert)
+    if hook, do: hook.()
+    log_stored(inst, stored)
   end
 
   defp log_stored(inst, stored) do
@@ -491,7 +531,7 @@ defmodule Druzhok.Reminders do
       try do
         fun.()
       after
-        :global.del_lock(id, [node()])
+        quietly("lock release", fn -> :global.del_lock(id, [node()]) end)
       end
     else
       {:error, :busy}
@@ -502,17 +542,31 @@ defmodule Druzhok.Reminders do
   # list can wait for every add that started before it (the lock is not FIFO).
   defp pending(instance_id, fun) do
     seq = :erlang.unique_integer([:monotonic])
-    {:ok, _} = Registry.register(@pending, instance_id, seq)
+    true = Pending.register(instance_id, seq)
 
     try do
-      fun.()
+      fun.(seq)
     after
-      Registry.unregister_match(@pending, instance_id, seq)
+      quietly("pending cleanup", fn -> Pending.unregister(instance_id, seq) end)
     end
   end
 
+  # The registry restarted since the add registered (it would no longer hold
+  # a later list back): refuse rather than store unseen.
+  defp still_pending(instance_id, seq) do
+    if Pending.registered?(instance_id, seq),
+      do: :ok,
+      else: {:refuse, :pending, "не успел"}
+  end
+
   defp wait_adds(instance_id, seq, until_ms) do
-    earlier? = Registry.lookup(@pending, instance_id) |> Enum.any?(fn {_, s} -> s < seq end)
+    earlier? =
+      try do
+        Pending.seqs(instance_id) |> Enum.any?(&(&1 < seq))
+      rescue
+        # The table restarting: wait for it like for an add.
+        ArgumentError -> true
+      end
 
     cond do
       not earlier? ->
@@ -544,17 +598,38 @@ defmodule Druzhok.Reminders do
   # --- list / cancel ---------------------------------------------------------
 
   @doc false
-  def list_tool(%Instance{} = inst) do
+  # Like add: the owner's private chat only, the owner as they are now.
+  def list_tool(%Instance{} = inst, origin) do
     seq = :erlang.unique_integer([:monotonic])
     until = System.monotonic_time(:millisecond) + @list_wait_ms
 
     result =
       with :ok <- wait_adds(inst.id, seq, until),
-           do: locked(inst.id, until, fn -> list_now(inst) end)
+           do: locked(inst.id, until, fn -> list_checked(inst, origin) end)
 
     case result do
       {:error, :busy} -> {:error, "Не удалось прочитать напоминания: попробуй ещё раз."}
       other -> other
+    end
+  end
+
+  defp list_checked(inst, origin) do
+    case owners_chat(inst, origin) do
+      :ok -> list_now(inst)
+      :refused -> {:error, "Список напоминаний — только в личном чате владельца."}
+    end
+  end
+
+  defp owners_chat(inst, origin) do
+    case Repo.get(Instance, inst.id) do
+      %Instance{} = fresh ->
+        case origin(fresh, origin) do
+          {:ok, _} -> :ok
+          _ -> :refused
+        end
+
+      nil ->
+        :refused
     end
   end
 
@@ -651,12 +726,15 @@ defmodule Druzhok.Reminders do
   end
 
   @doc false
-  def cancel_tool(%Instance{} = inst, id) do
-    case int(id) do
-      nil ->
+  def cancel_tool(%Instance{} = inst, id, origin) do
+    case {owners_chat(inst, origin), int(id)} do
+      {:refused, _} ->
+        {:error, "Отменять напоминания можно только в личном чате владельца."}
+
+      {:ok, nil} ->
         {:error, "Нужен номер напоминания (id) из cleohub_reminder_list."}
 
-      n ->
+      {:ok, n} ->
         case cancel(inst.id, current_owner(inst.id), n) do
           1 ->
             Logger.info("[reminders] #{inst.name} ##{n} canceled by the bot")
@@ -730,16 +808,21 @@ defmodule Druzhok.Reminders do
   # --- panel -----------------------------------------------------------------
 
   @doc """
-  The bot's reminders for the panel's «Задачи» (`Panel.jobs/1`), in its job
-  shape, read only: active and failed ones, marked «напоминание».
+  The bot's reminders for the panel's «Задачи» (`Panel.jobs/2`), in its job
+  shape, read only: active and failed ones, marked «напоминание». `owner` is
+  the Telegram user the panel authenticated; none unless the bot is still
+  theirs, and only their chat's.
   """
-  def panel_jobs(%Instance{id: id}) when is_integer(id) do
+  def panel_jobs(%Instance{id: id}, owner) when is_integer(id) and is_integer(owner) do
+    # The owner the panel authenticated, and the bot still theirs.
+    owner = if current_owner(id) == owner, do: owner
+
     from(r in Reminder,
       where: r.instance_id == ^id and r.state in ["active", "failed"],
       order_by: [asc: r.state, asc: r.next_at],
       limit: 70
     )
-    |> owned(current_owner(id))
+    |> owned(owner)
     |> Repo.all()
     |> Enum.map(fn r ->
       %{
@@ -759,7 +842,7 @@ defmodule Druzhok.Reminders do
     end)
   end
 
-  def panel_jobs(_), do: []
+  def panel_jobs(_, _), do: []
 
   # --- sending ---------------------------------------------------------------
 
@@ -934,31 +1017,21 @@ defmodule Druzhok.Reminders do
 
     finch = Application.get_env(:druzhok, :reminders_finch, Druzhok.Reminders.Finch)
     send = Application.get_env(:druzhok, :reminders_send, &API.send_message_status/5)
-    # Marked by `send_started/4` when Finch starts writing this request.
-    # Without the handler at both ends of the send, a failure has no phase
-    # to go by: it is maybe delivered (a retry needs proof nothing went out).
-    armed? = ensure_handler()
-    Process.put(@send_finch, finch)
-    Process.delete(@send_started)
-
-    result =
+    # Only the certain pre-request cases (`{:not_sent, _}`, a connection
+    # never opened) retry; any other failure, raise or exit is maybe
+    # delivered: a rare missed reminder, never a double one.
+    outcome =
       try do
         send.(inst.telegram_token, r.chat_id, "⏰ " <> r.text, opts,
           finch: finch,
           pool_timeout: Application.get_env(:druzhok, :reminders_pool_timeout_ms, 5_000)
         )
+        |> outcome()
       rescue
-        e -> {:crashed, crash_class(e)}
+        _ -> {:unknown, "crash"}
       catch
-        kind, _ -> {:crashed, inspect(kind)}
+        _, _ -> {:unknown, "crash"}
       end
-
-    started? = Process.get(@send_started, false)
-    armed? = armed? and handler_attached?()
-    phase = if(not armed?, do: :unknown, else: if(started?, do: :after, else: :before))
-    Process.delete(@send_finch)
-    Process.delete(@send_started)
-    outcome = phase_outcome(result, phase)
 
     # After the send: a retry waits from here, the next time is the first after it.
     now = clock.()
@@ -1038,84 +1111,6 @@ defmodule Druzhok.Reminders do
   end
 
   @never_opened [:econnrefused, :nxdomain, :ehostunreach, :enetunreach]
-
-  @doc """
-  Attach the handler that tells a reminder send whether Finch started writing
-  its request (`[:finch, :send, :start]`, run in the calling process). Called
-  once at boot (`Druzhok.Application`); attaching again is harmless.
-  """
-  def attach_telemetry do
-    case :telemetry.attach(@handler_id, [:finch, :send, :start], &__MODULE__.send_started/4, nil) do
-      :ok ->
-        :ok
-
-      {:error, :already_exists} ->
-        :ok
-
-      other ->
-        Logger.error("[reminders] send telemetry handler not attached: #{inspect(other)}")
-        {:error, other}
-    end
-  rescue
-    e ->
-      Logger.error("[reminders] send telemetry handler not attached: #{crash_class(e)}")
-      {:error, e}
-  end
-
-  @doc false
-  def handler_attached? do
-    :telemetry.list_handlers([:finch, :send, :start]) |> Enum.any?(&(&1.id == @handler_id))
-  rescue
-    _ -> false
-  end
-
-  # Attached, or attached again now (a telemetry restart drops handlers).
-  defp ensure_handler do
-    handler_attached?() or (attach_telemetry() == :ok and handler_attached?())
-  end
-
-  @doc false
-  def send_started(_event, _measurements, %{name: name}, _config) do
-    if name != nil and Process.get(@send_finch) == name, do: Process.put(@send_started, true)
-    :ok
-  end
-
-  def send_started(_, _, _, _), do: :ok
-
-  # By phase: a reply (or a known no-connection case) speaks for itself; any
-  # other error, exception or exit before Finch started writing the request
-  # is certainly not sent (retry); after it, maybe delivered.
-  defp phase_outcome({:ok, _} = r, _), do: outcome(r)
-  defp phase_outcome({:error, {:http, _, _}} = r, _), do: outcome(r)
-  defp phase_outcome({:error, {:not_sent, _}} = r, _), do: outcome(r)
-  defp phase_outcome({:error, :no_token} = r, _), do: outcome(r)
-  defp phase_outcome({:error, %{"error_code" => _}} = r, _), do: outcome(r)
-
-  # Before Finch started writing: certainly not sent.
-  defp phase_outcome({:crashed, class}, :before),
-    do: {:retry, @default_retry_s, "not sent: #{class}"}
-
-  defp phase_outcome({:error, reason}, :before),
-    do: {:retry, @default_retry_s, "not sent: #{error_class(reason)}"}
-
-  defp phase_outcome(_, :before), do: {:retry, @default_retry_s, "not sent: odd reply"}
-
-  # After it: maybe delivered, by class.
-  defp phase_outcome({:crashed, _}, :after), do: {:unknown, "crash"}
-  defp phase_outcome(other, :after), do: outcome(other)
-
-  # No phase known (handler missing): maybe delivered, whatever the error.
-  defp phase_outcome({:error, reason}, :unknown),
-    do: {:unknown, "no phase: #{error_class(reason)}"}
-
-  defp phase_outcome(_, :unknown), do: {:unknown, "no phase"}
-
-  defp error_class(%{__struct__: mod, reason: reason}) when is_atom(reason),
-    do: "#{inspect(mod)} #{reason}"
-
-  defp error_class(%{__struct__: mod}), do: inspect(mod)
-  defp error_class(reason) when is_atom(reason), do: inspect(reason)
-  defp error_class(_), do: "error"
 
   @doc false
   # What a send's result means (spec §5): `:ok`; `{:retry, seconds, why}`,

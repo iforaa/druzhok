@@ -43,7 +43,8 @@ defmodule DruzhokWebWeb.PanelController do
   def bot(conn, _params), do: reply(conn, Panel.bot(conn.assigns.instance))
   def files(conn, _params), do: reply(conn, Panel.files(conn.assigns.instance))
   def file(conn, %{"kind" => kind}), do: content(conn, Panel.file(conn.assigns.instance, kind))
-  def jobs(conn, _params), do: reply(conn, Panel.jobs(conn.assigns.instance))
+  def jobs(conn, _params),
+    do: reply(conn, Panel.jobs(conn.assigns.instance, owner: conn.assigns[:panel_owner]))
 
   def skills(conn, _params) do
     groups = Panel.skills(conn.assigns.instance)
