@@ -269,6 +269,30 @@ defmodule Druzhok.PanelTest do
     assert %{jobs: [], error: "unreadable"} = Panel.jobs(inst)
   end
 
+  test "jobs: druzhok's plain reminders follow the bot's own, read only", %{inst: inst, dir: dir} do
+    put(dir, "cron/jobs.json", Jason.encode!(%{"jobs" => [%{"name" => "Сводка", "schedule" => "0 9 * * *"}]}))
+
+    Druzhok.Repo.insert!(%Druzhok.Reminders.Reminder{
+      instance_id: inst.id,
+      chat_id: 456,
+      text: "Выпить таблетку",
+      kind: "every",
+      schedule: "daily 09:00",
+      timezone: "Europe/Moscow",
+      next_at: ~U[2027-01-11 06:00:00.000000Z],
+      state: "active"
+    })
+
+    assert %{jobs: [own, reminder]} = Panel.jobs(inst)
+    assert own.name == "Сводка"
+    assert reminder.schedule == "напоминание · каждый день в 09:00"
+    assert {reminder.state, reminder.prompt} == {"scheduled", "Выпить таблетку"}
+
+    # No cron file: the reminders alone.
+    File.rm!(Path.join(dir, "cron/jobs.json"))
+    assert %{jobs: [%{kind: "reminder"}]} = Panel.jobs(inst)
+  end
+
   test "job state follows effective_job_state" do
     assert Panel.job_state(%{"enabled" => false}) == "paused"
     assert Panel.job_state(%{"enabled" => false, "state" => "scheduled"}) == "scheduled"

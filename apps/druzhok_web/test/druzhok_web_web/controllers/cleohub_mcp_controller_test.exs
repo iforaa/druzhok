@@ -316,6 +316,72 @@ defmodule DruzhokWebWeb.CleohubMcpControllerTest do
     end
   end
 
+  describe "plain reminders" do
+    setup %{instance: instance} do
+      on_exit(fn ->
+        import Ecto.Query
+        Repo.delete_all(from(r in Druzhok.Reminders.Reminder, where: r.instance_id == ^instance.id))
+      end)
+
+      :ok
+    end
+
+    defp origin(over \\ %{}) do
+      Map.merge(%{"platform" => "telegram", "chat_id" => "#{@owner}", "chat_type" => "dm", "thread_id" => "", "user_id" => "#{@owner}"}, over)
+    end
+
+    defp reminder_args(over \\ %{}) do
+      at = DateTime.utc_now() |> DateTime.add(86_400, :second) |> DateTime.truncate(:second) |> DateTime.to_iso8601()
+
+      Map.merge(
+        %{"text" => "Позвонить маме", "user_request" => "напомни завтра позвонить маме", "at" => at,
+          "_origin" => origin(), "_turn_text" => "напомни завтра позвонить маме"},
+        over
+      )
+    end
+
+    test "tools/list is per bot: the three tools only with the switch on", %{conn: conn, instance: instance} do
+      Repo.update!(Ecto.Changeset.change(instance, reminders_enabled: true))
+      %{"result" => %{"tools" => tools}} = conn |> rpc("tools/list", %{}) |> json_response(200)
+      names = Enum.map(tools, & &1["name"])
+      assert Enum.take(names, -3) == ~w(cleohub_reminder_add cleohub_reminder_list cleohub_reminder_cancel)
+      assert length(names) == 12
+    end
+
+    test "add over JSON-RPC with the plugin's origin: stored after the gateway says fixed",
+         %{conn: conn, stub: stub, instance: instance} do
+      Repo.update!(Ecto.Changeset.change(instance, reminders_enabled: true, timezone: "Europe/Moscow"))
+
+      Bypass.expect_once(stub.bypass, "POST", "/partner/classify/reminder", fn conn ->
+        {:ok, raw, conn} = Plug.Conn.read_body(conn)
+        assert %{"turn_text" => "напомни завтра позвонить маме"} = Jason.decode!(raw)
+        Plug.Conn.resp(conn, 200, ~s({"verdict":"fixed","p_fixed":0.98,"model":"typesafe/jev-1.14"}))
+      end)
+
+      result = call_tool(conn, "cleohub_reminder_add", reminder_args())
+      assert result["isError"] == false
+      assert text(result) =~ "поставлено"
+      assert %{"id" => id} = result["structuredContent"]
+      assert %Druzhok.Reminders.Reminder{chat_id: @owner, state: "active"} = Repo.get!(Druzhok.Reminders.Reminder, id)
+
+      listed = call_tool(conn, "cleohub_reminder_list")
+      assert text(listed) =~ "##{id}"
+      assert text(call_tool(conn, "cleohub_reminder_cancel", %{"id" => id})) =~ "отменено"
+    end
+
+    test "add while the switch is off reaches the tool and is the fallback refusal, not -32602", %{conn: conn} do
+      result = call_tool(conn, "cleohub_reminder_add", reminder_args())
+      assert result["isError"] == true
+      assert text(result) =~ "используй инструмент cronjob для этого напоминания"
+    end
+
+    test "the plugin's _origin and _turn_text are ignored by every other tool", %{conn: conn} do
+      result = call_tool(conn, "cleohub_notices", %{"_origin" => origin(), "_turn_text" => "x"})
+      assert result["isError"] == false
+      assert text(result) =~ "уведомлений нет"
+    end
+  end
+
   describe "cleohub_notices" do
     test "the operator's notice, or none", %{conn: conn} do
       assert text(call_tool(conn, "cleohub_notices")) =~ "Сейчас уведомлений нет"

@@ -19,7 +19,13 @@ defmodule Druzhok.BotSettings do
 
   @restart ~w(model image_model language telegram_token mention_only
               website_hosting_enabled image_gen_enabled group_images_enabled memory_provider trigger_name
-              allowed_telegram_chats owner_telegram_id timezone)a
+              allowed_telegram_chats owner_telegram_id timezone reminders_enabled)a
+
+  # Restart fields applied only at a quiet moment or the next wake, from the CLI
+  # too (`restart: :when_quiet`): turning plain reminders on must never restart
+  # a chatting bot or wake a sleeping one. Saved alone, so a change that does
+  # want the CLI's immediate restart is never mixed with one that must not.
+  @quiet_only ~w(reminders_enabled)a
 
   # Read per request (image_gen_model and tts_model/tts_voice by the proxy), by
   # the lifecycle controller (sleep_enabled) or by druzhok (welcome_message).
@@ -35,6 +41,9 @@ defmodule Druzhok.BotSettings do
   @stored ~w(net_isolated root_image runtime)a
 
   @secret ~w(telegram_token tenant_key ruoc_api_key telegram_webhook_secret)a
+
+  @doc "Restart fields applied only through the quiet path (`update/3`)."
+  def quiet_only, do: @quiet_only
 
   @doc "The fields `update/2` takes."
   def fields, do: @restart ++ @live ++ @stored
@@ -102,10 +111,20 @@ defmodule Druzhok.BotSettings do
       restart_field? =
         Enum.any?(changes, fn {k, v} -> k in @restart and Map.get(inst, k) != v end)
 
+      quiet_change? =
+        Enum.any?(changes, fn {k, v} -> k in @quiet_only and Map.get(inst, k) != v end)
+
+      other_restart? =
+        Enum.any?(changes, fn {k, v} ->
+          k in @restart and k not in @quiet_only and Map.get(inst, k) != v
+        end)
+
       result =
-        case opts[:restart] do
-          :when_quiet -> update_when_quiet(inst, changes, restart_field?)
-          _ -> update_now(inst, changes, inst.active and restart_field?)
+        cond do
+          opts[:restart] == :when_quiet -> update_when_quiet(inst, changes, restart_field?)
+          quiet_change? and other_restart? -> {:error, {:set_alone, @quiet_only}}
+          quiet_change? -> update_when_quiet(inst, changes, restart_field?)
+          true -> update_now(inst, changes, inst.active and restart_field?)
         end
 
       if match?({:ok, _, _}, result), do: sweep_sites(inst, changes)

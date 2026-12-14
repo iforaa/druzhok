@@ -27,7 +27,9 @@ defmodule DruzhokWebWeb.CleohubMcpController do
 
   # A tool call reads ruoc, Telegram and the database; queue mode's drain must
   # not stop the bot under one (`Druzhok.Inflight`).
+  # The request's arrival, for the reminder add's 20 s deadline.
   def action(conn, opts) do
+    conn = put_private(conn, :cleohub_started_ms, System.monotonic_time(:millisecond))
     ref = Druzhok.Inflight.enter(conn.assigns.instance.id)
 
     try do
@@ -48,7 +50,7 @@ defmodule DruzhokWebWeb.CleohubMcpController do
 
       {:ok, id} when is_binary(id) or is_integer(id) ->
         params = Map.get(msg, "params") || %{}
-        reply(conn, handle(conn.assigns.instance, method, params, id))
+        reply(conn, handle(conn.assigns.instance, method, params, id, conn.private[:cleohub_started_ms]))
 
       {:ok, _} ->
         reply(conn, error(nil, -32600, "invalid id"))
@@ -68,6 +70,9 @@ defmodule DruzhokWebWeb.CleohubMcpController do
     |> send_resp(405, "")
   end
 
+  defp handle(inst, "tools/call", params, id, started_ms), do: call(inst, params, id, started_ms)
+  defp handle(inst, method, params, id, _started_ms), do: handle(inst, method, params, id)
+
   defp handle(_inst, "initialize", params, id) when is_map(params) do
     asked = params["protocolVersion"]
     version = if asked in @supported, do: asked, else: @latest
@@ -81,9 +86,14 @@ defmodule DruzhokWebWeb.CleohubMcpController do
 
   defp handle(_inst, "ping", _params, id), do: result(id, %{})
 
-  defp handle(_inst, "tools/list", _params, id), do: result(id, %{tools: Cleohub.tools()})
+  # Per bot: the reminder tools only where Druzhok.Reminders.tools/1 offers them.
+  defp handle(inst, "tools/list", _params, id), do: result(id, %{tools: Cleohub.tools(inst)})
 
-  defp handle(inst, "tools/call", %{"name" => name} = params, id) when is_binary(name) do
+  defp handle(_inst, "initialize", _params, id), do: error(id, -32602, "params must be an object")
+
+  defp handle(_inst, method, _params, id), do: error(id, -32601, "method not found: #{method}")
+
+  defp call(inst, %{"name" => name} = params, id, started_ms) when is_binary(name) do
     args = Map.get(params, "arguments") || %{}
 
     cond do
@@ -95,18 +105,14 @@ defmodule DruzhokWebWeb.CleohubMcpController do
 
       true ->
         started = System.monotonic_time(:millisecond)
-        outcome = Cleohub.call(inst, name, args)
+        outcome = Cleohub.call(inst, name, args, started_ms: started_ms)
         elapsed = System.monotonic_time(:millisecond) - started
         Logger.info("[cleohub] #{inst.name} #{name}: #{elem(outcome, 0)} #{elapsed}ms")
         result(id, tool_result(outcome))
     end
   end
 
-  defp handle(_inst, "tools/call", _params, id), do: error(id, -32602, "tools/call needs a tool name")
-
-  defp handle(_inst, "initialize", _params, id), do: error(id, -32602, "params must be an object")
-
-  defp handle(_inst, method, _params, id), do: error(id, -32601, "method not found: #{method}")
+  defp call(_inst, _params, id, _started_ms), do: error(id, -32602, "tools/call needs a tool name")
 
   defp tool_result({:ok, text, structured}),
     do: %{content: [%{type: "text", text: text}], structuredContent: structured, isError: false}

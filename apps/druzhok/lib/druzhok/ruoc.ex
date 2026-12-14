@@ -171,6 +171,20 @@ defmodule Druzhok.Ruoc do
   defp invite_status("expired"), do: :expired
   defp invite_status("invalid"), do: :invalid
 
+  @doc """
+  The reminder classifier (`POST /partner/classify/reminder`, ruoc-gateway spec
+  `scale-bots/step3a-gateway-classifier.md`) with the main partner token and a
+  `timeout_ms` receive timeout: `{:ok, status, decoded body}` or
+  `{:error, reason}`. `body` is `%{user_request, turn_text, text}`, the owner's
+  words: never logged here. `Druzhok.Reminders.Gate` reads the answer.
+  """
+  def classify_reminder(body, timeout_ms) when is_map(body) do
+    with {:ok, token} <- require_token("main") do
+      Client.post("/partner/classify/reminder", token, Jason.encode!(body), receive_timeout: timeout_ms)
+      |> partner_reply()
+    end
+  end
+
   @doc "Suspend the account so its key stops working; history stays. Already suspended is `:ok`."
   def suspend(account_id, partner \\ "main") do
     case partner_post("/partner/accounts/#{URI.encode(account_id)}/suspend", %{}, partner) do

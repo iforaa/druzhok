@@ -738,4 +738,59 @@ defmodule Druzhok.Runtime.Hermes.VoiceTest do
       assert soul(bot) == "моё"
     end
   end
+
+  describe "plain reminders (Druzhok.Reminders)" do
+    @old_line "напоминания и задачи по расписанию (инструмент cronjob);"
+
+    setup do
+      n = System.unique_integer([:positive])
+
+      inst =
+        Druzhok.Repo.insert!(%Druzhok.Instance{name: "voicerem#{n}", model: "m", workspace: "/tmp/voicerem#{n}"})
+
+      on_exit(fn ->
+        import Ecto.Query
+        Druzhok.Repo.delete_all(from(r in Druzhok.Reminders.Reminder, where: r.instance_id == ^inst.id))
+        Druzhok.Repo.delete_all(from(i in Druzhok.Instance, where: i.id == ^inst.id))
+      end)
+
+      %{inst: inst}
+    end
+
+    test "a bot with the switch off and no reminders keeps today's prompt, byte for byte", %{inst: inst} do
+      # The stored row (the table is read) and the same bot as a bare map (it is not).
+      rules = Voice.product_rules(inst)
+      assert rules == Voice.product_rules(%{inst | id: nil})
+      assert rules == Voice.product_rules(inst |> Map.from_struct() |> Map.drop([:id, :reminders_enabled]))
+      assert rules =~ @old_line
+      refute rules =~ "cleohub_reminder"
+      assert Voice.app_rules(inst) == Voice.app_rules(%{inst | id: nil})
+    end
+
+    test "switch on: the capability line and the rule", %{inst: inst} do
+      rules = Voice.product_rules(%{inst | reminders_enabled: true})
+      assert rules =~ "напоминания: простой текст в нужное время — cleohub_reminder_add; всё, что нужно проверить, найти, собрать или посчитать в момент отправки, — инструмент cronjob;"
+      refute rules =~ @old_line
+      assert rules =~ "смотри и cleohub_reminder_list, и cronjob"
+      assert rules =~ "сначала вызови cleohub_reminder_list"
+    end
+
+    test "switch off with an active reminder left: the rule, not the capability", %{inst: inst} do
+      Druzhok.Repo.insert!(%Druzhok.Reminders.Reminder{
+        instance_id: inst.id,
+        chat_id: 1,
+        text: "x",
+        kind: "once",
+        schedule: "s",
+        timezone: "Europe/Moscow",
+        next_at: DateTime.utc_now(),
+        state: "active"
+      })
+
+      rules = Voice.product_rules(inst)
+      assert rules =~ @old_line
+      assert rules =~ "смотри и cleohub_reminder_list, и cronjob"
+      refute rules =~ "cleohub_reminder_add;"
+    end
+  end
 end

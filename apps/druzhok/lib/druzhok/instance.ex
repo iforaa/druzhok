@@ -28,6 +28,8 @@ defmodule Druzhok.Instance do
     field(:group_shared_memory, :boolean, default: false)
     field(:website_hosting_enabled, :boolean, default: false)
     field(:image_gen_enabled, :boolean, default: false)
+    # Plain reminders sent by druzhok (`Druzhok.Reminders`): the cleohub_reminder_* tools.
+    field(:reminders_enabled, :boolean, default: false)
     field(:image_gen_model, :string)
     # «Картинки в группах»: draw and see photos in approved groups, while image_gen_enabled.
     field(:group_images_enabled, :boolean, default: true)
@@ -169,6 +171,7 @@ defmodule Druzhok.Instance do
       :group_shared_memory,
       :website_hosting_enabled,
       :image_gen_enabled,
+      :reminders_enabled,
       :image_gen_model,
       :group_images_enabled,
       :tts_model,

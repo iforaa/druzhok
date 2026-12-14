@@ -1,0 +1,930 @@
+defmodule Druzhok.Reminders do
+  @moduledoc """
+  Plain reminders druzhok sends itself, without waking the bot (scale-bots step 3
+  spec, `~/Documents/cleo/scale-bots/step3-reminders.md`).
+
+  A bot with `instances.reminders_enabled` gets the CleoHub tool
+  `cleohub_reminder_add`: a text fixed now, sent to the owner's private chat at
+  a time or on a schedule (`Druzhok.Reminders.Schedule`). Nothing that needs
+  the model, a tool or fresh data at send time is stored here: the add passes
+  `Druzhok.Reminders.Gate` (pre-checks, then ruoc-gateway's classifier, only an
+  exact `fixed` passes) and every refusal of any kind tells the bot to use its
+  `cronjob` tool instead, which is today's behaviour. `cleohub_reminder_list`
+  and `cleohub_reminder_cancel` are offered while the switch is on or the bot
+  has an active reminder (`exposed?/1`), so a switch-off never hides one.
+
+  `add` and `list` of one bot hold one `:global` lock (`{Druzhok.Reminders,
+  instance_id}`), and `add` stores nothing once 20 s passed since the request
+  came in (the plugin waits 30 s): a bot whose add got no answer calls `list`
+  first, which then shows exactly whether the row exists.
+
+  `Druzhok.Reminders.Poller` sends due rows (`send_due/1`) with the bot's token
+  through `Druzhok.Telegram.API`: no wake, no relay, no `Druzhok.Inflight`, not
+  in the queue's line. A send that may have reached Telegram is never repeated.
+
+  The text, `user_request` and the turn's text are the owner's: never logged.
+  """
+
+  require Logger
+  import Ecto.Query
+
+  alias Druzhok.{Cleohub, Instance, Repo}
+  alias Druzhok.Reminders.{Gate, Reminder, Schedule}
+  alias Druzhok.Telegram.API
+
+  @fallback "используй инструмент cronjob для этого напоминания"
+  @max_active 50
+  @deadline_ms 20_000
+  @list_wait_ms 25_000
+  @dup_window_s 600
+  @lease_s 120
+  @once_late_s 86_400
+  @catch_up_s 3600
+  @max_tries 5
+  @max_fail_streak 3
+  @default_retry_s 60
+  @batch 200
+  @default_tz "Europe/Moscow"
+  @unknown "не знаем, дошло ли"
+
+  @doc "The fallback every refusal of add ends with."
+  def fallback, do: @fallback
+
+  # --- tools -----------------------------------------------------------------
+
+  @add_tool %{
+    name: "cleohub_reminder_add",
+    description:
+      "Поставить простое напоминание: в нужное время я пришлю владельцу в этот личный чат готовый текст, " <>
+        "слово в слово, даже если ты спишь. Только когда текст известен уже сейчас: «Позвонить маме», " <>
+        "«Выпить таблетку», «Встреча в 15:30». Всё, что в момент отправки нужно проверить, найти, узнать, " <>
+        "собрать, посчитать, сравнить, написать заново (отчёт, сводка, погода, курс, новости, цены, почта) " <>
+        "или что зависит от того, что случится до отправки, — ставь инструментом cronjob, не этим. " <>
+        "Если этот инструмент отказал — поставь через cronjob. Если он не ответил (ошибка связи, таймаут), " <>
+        "сначала вызови cleohub_reminder_list: напоминание там — значит, оно поставлено; нет — ставь через cronjob.",
+    inputSchema: %{
+      type: "object",
+      properties: %{
+        text: %{
+          type: "string",
+          description: "Точный текст, который придёт владельцу, до 1000 символов.",
+          maxLength: 1000
+        },
+        user_request: %{
+          type: "string",
+          description:
+            "Всё, что владелец сказал об этом напоминании, его словами: все сообщения, которые для этого " <>
+              "понадобились, и что было в голосовом. Не пересказ."
+        },
+        at: %{
+          type: "string",
+          description:
+            "Один раз: дата и время ISO 8601, например 2026-12-15T09:00. Без смещения — по часовому поясу " <>
+              "владельца. От 1 минуты до 366 дней вперёд."
+        },
+        every: %{
+          type: "string",
+          description:
+            "Повторять: «daily HH:MM», «weekdays HH:MM» (пн-пт), «weekly mon HH:MM» (mon..sun) " <>
+              "или «every N hours» (N от 1 до 24). Время — по часовому поясу владельца."
+        },
+        times: %{
+          type: "integer",
+          minimum: 1,
+          description: "Сколько раз прислать, только для every. Без него — пока не отменят."
+        }
+      },
+      required: ["text", "user_request"]
+    }
+  }
+
+  @list_tool %{
+    name: "cleohub_reminder_list",
+    description:
+      "Простые напоминания этого бота (поставленные через cleohub_reminder_add): активные, не отправленные " <>
+        "с причиной и последние отправленные. Напоминаний из cronjob здесь нет: когда владелец спрашивает " <>
+        "о напоминаниях, смотри и тут, и в cronjob.",
+    inputSchema: %{type: "object", properties: %{}, required: []}
+  }
+
+  @cancel_tool %{
+    name: "cleohub_reminder_cancel",
+    description:
+      "Отменить простое напоминание по его номеру из cleohub_reminder_list. Задачи cronjob отменяй в cronjob.",
+    inputSchema: %{
+      type: "object",
+      properties: %{id: %{type: "integer", description: "Номер напоминания."}},
+      required: ["id"]
+    }
+  }
+
+  @doc "Every reminder tool, for `Cleohub.tool?/1` (global)."
+  def all_tools, do: [@add_tool, @list_tool, @cancel_tool]
+
+  @doc "Whether `name` is a reminder tool."
+  def tool?(name),
+    do: name in ~w(cleohub_reminder_add cleohub_reminder_list cleohub_reminder_cancel)
+
+  @doc """
+  The reminder tools this bot's `tools/list` offers: add with the switch on;
+  list and cancel while `exposed?/1`.
+  """
+  def tools(%Instance{} = inst) do
+    add = if enabled?(inst), do: [@add_tool], else: []
+    rest = if exposed?(inst), do: [@list_tool, @cancel_tool], else: []
+    add ++ rest
+  end
+
+  @doc "The per-bot switch."
+  def enabled?(inst), do: Map.get(inst, :reminders_enabled) == true
+
+  @doc """
+  Reminder tools exposed: the switch on, or an active reminder left after a
+  switch-off. Reads the table only for a stored bot with the switch off.
+  """
+  def exposed?(inst) do
+    enabled?(inst) or
+      (is_integer(Map.get(inst, :id)) and
+         Repo.exists?(
+           from(r in Reminder, where: r.instance_id == ^inst.id and r.state == "active")
+         ))
+  end
+
+  @doc """
+  Run a reminder tool: `{:ok, text, structured}` or `{:error, text}`. `args`
+  are the call's arguments with the plugin's `_origin` (and, for add,
+  `_turn_text`). `opts[:started_ms]`: `System.monotonic_time(:millisecond)`
+  when the request came in (the add's deadline counts from it).
+  """
+  def call(inst, "cleohub_reminder_add", args, opts), do: add(inst, args, opts)
+  def call(inst, "cleohub_reminder_list", _args, _opts), do: list_tool(inst)
+  def call(inst, "cleohub_reminder_cancel", args, _opts), do: cancel_tool(inst, args["id"])
+
+  # --- add -------------------------------------------------------------------
+
+  @doc false
+  def add(%Instance{} = inst, args, opts \\ []) do
+    try do
+      started = Keyword.get(opts, :started_ms) || System.monotonic_time(:millisecond)
+      deadline = started + Application.get_env(:druzhok, :reminder_deadline_ms, @deadline_ms)
+
+      with :ok <- check_enabled(inst),
+           {:ok, origin} <- origin(inst, args["_origin"]),
+           {:ok, fields} <- fields(args),
+           zone = zone(inst),
+           {:ok, sched} <- Schedule.parse(args, zone, DateTime.utc_now()) do
+        locked(inst.id, deadline, fn ->
+          add_locked(inst, origin, fields, zone, sched, deadline, opts)
+        end)
+        |> case do
+          {:error, :busy} -> refuse(inst, :busy, "не успел")
+          other -> other
+        end
+      else
+        {:refuse, why, text} -> refuse(inst, why, text)
+        {:error, text} when is_binary(text) -> refuse(inst, :schedule, text)
+      end
+    rescue
+      e ->
+        Logger.error("[reminders] #{inst.name} add crashed: #{crash_class(e)}")
+        {:error, "Не поставлено (внутренняя ошибка) — " <> @fallback <> "."}
+    catch
+      kind, reason ->
+        Logger.error("[reminders] #{inst.name} add crashed: #{kind} #{crash_class(reason)}")
+        {:error, "Не поставлено (внутренняя ошибка) — " <> @fallback <> "."}
+    end
+  end
+
+  # A crash message may quote the arguments (the owner's text): the log names
+  # the exception's module, or the reason's shape, only.
+  defp crash_class(%{__struct__: mod}), do: inspect(mod)
+  defp crash_class(reason) when is_atom(reason), do: inspect(reason)
+
+  defp crash_class(reason) when is_tuple(reason),
+    do: "tuple #{inspect(elem(reason, 0)) |> String.slice(0, 40)}"
+
+  defp crash_class(_), do: "term"
+
+  defp refuse(inst, why, text) do
+    Logger.info("[reminders] #{inst.name} add refused: #{reason_tag(why)}")
+    {:error, "Не поставлено (#{text}) — " <> @fallback <> "."}
+  end
+
+  defp reason_tag({:gate, reason}), do: "gate " <> Gate.describe(reason)
+  defp reason_tag(why) when is_atom(why), do: Atom.to_string(why)
+  defp reason_tag(why), do: inspect(why)
+
+  defp check_enabled(inst) do
+    if enabled?(inst), do: :ok, else: {:refuse, :off, "простые напоминания здесь выключены"}
+  end
+
+  # v1: the owner's private Telegram chat only, the one the turn came from.
+  defp origin(%Instance{owner_telegram_id: owner}, %{} = o) when is_integer(owner) do
+    thread = str(o["thread_id"])
+
+    cond do
+      str(o["platform"]) != "telegram" ->
+        {:refuse, :origin, "это не Telegram"}
+
+      str(o["chat_type"]) != "dm" ->
+        {:refuse, :origin, "это не личный чат владельца"}
+
+      str(o["chat_id"]) != Integer.to_string(owner) ->
+        {:refuse, :origin, "это не личный чат владельца"}
+
+      thread != "" and not Regex.match?(~r/\A\d{1,19}\z/, thread) ->
+        {:refuse, :origin, "непонятная тема чата"}
+
+      true ->
+        {:ok, %{chat_id: owner, thread_id: if(thread == "", do: nil, else: thread)}}
+    end
+  end
+
+  defp origin(%Instance{owner_telegram_id: owner}, _) when is_integer(owner),
+    do: {:refuse, :origin, "неизвестно, из какого чата просьба"}
+
+  defp origin(_inst, _), do: {:refuse, :origin, "у бота нет владельца"}
+
+  defp str(v) when is_binary(v), do: v
+  defp str(_), do: ""
+
+  defp fields(args) do
+    text = if is_binary(args["text"]), do: String.trim(args["text"]), else: ""
+    req = if is_binary(args["user_request"]), do: args["user_request"], else: ""
+    turn = if is_binary(args["_turn_text"]), do: args["_turn_text"], else: ""
+    fields = %{text: text, user_request: req, turn_text: turn}
+
+    case Gate.precheck(fields) do
+      :ok -> {:ok, fields}
+      {:error, reason} -> {:refuse, {:gate, reason}, precheck_text(reason)}
+    end
+  end
+
+  defp precheck_text(:text_empty), do: "нет текста"
+  defp precheck_text(:text_too_long), do: "текст длиннее 1000 символов"
+  defp precheck_text(:request_empty), do: "нет слов владельца в user_request"
+  defp precheck_text(:request_too_long), do: "user_request длиннее 4000 символов"
+  defp precheck_text(:turn_too_long), do: "сообщение длиннее 8000 символов"
+  defp precheck_text(:url), do: "в тексте ссылка"
+
+  defp precheck_text({:stem, _}),
+    do: "в момент отправки нужно что-то сделать, а не только прислать текст"
+
+  @doc "The zone a bot's times are in: its own, Moscow when it has none or an unknown one."
+  def zone(inst) do
+    tz = Map.get(inst, :timezone)
+
+    if is_binary(tz) and tz != "" and
+         match?({:ok, _}, DateTime.shift_zone(DateTime.utc_now(), tz)),
+       do: tz,
+       else: @default_tz
+  end
+
+  defp add_locked(inst, origin, fields, zone, sched, deadline, opts) do
+    row = %{
+      instance_id: inst.id,
+      chat_id: origin.chat_id,
+      thread_id: origin.thread_id,
+      text: fields.text,
+      kind: sched.kind,
+      schedule: sched.schedule,
+      timezone: zone,
+      next_at: sched.next_at,
+      times_left: sched.times_left
+    }
+
+    with :ok <- before(deadline),
+         nil <- duplicate(row),
+         :ok <- under_cap(inst),
+         :ok <- gate(inst, fields, deadline, opts),
+         :ok <- still_enabled(inst),
+         :ok <- before(deadline) do
+      # Built before the insert: once the row is stored nothing can turn into a refusal.
+      shape = struct(Reminder, row)
+      insert(inst, row, reply_for(shape), shape)
+    else
+      %Reminder{} = dup ->
+        # A retry after a lost reply: the row it made, not a second one.
+        Logger.info("[reminders] #{inst.name} add: duplicate of ##{dup.id}")
+        {:ok, reply_for(dup).(dup.id), structured(dup, dup.id)}
+
+      {:refuse, why, text} ->
+        refuse(inst, why, text)
+    end
+  end
+
+  defp under_cap(inst) do
+    if active_count(inst.id) < @max_active,
+      do: :ok,
+      else: {:refuse, :cap, "уже #{@max_active} активных напоминаний"}
+  end
+
+  # The switch read again: it may have gone off while the gate ran.
+  defp still_enabled(inst) do
+    case Repo.get(Instance, inst.id) do
+      %Instance{} = fresh -> check_enabled(fresh)
+      nil -> {:refuse, :off, "бота нет"}
+    end
+  end
+
+  defp before(deadline) do
+    if System.monotonic_time(:millisecond) < deadline,
+      do: :ok,
+      else: {:refuse, :deadline, "не успел"}
+  end
+
+  defp gate(inst, fields, deadline, opts) do
+    left = deadline - System.monotonic_time(:millisecond)
+    gate_opts = Keyword.take(opts, [:classify]) |> Keyword.put(:timeout_ms, max(left, 1))
+
+    case Gate.check(fields, gate_opts) do
+      {:ok, p} ->
+        Logger.info("[reminders] #{inst.name} gate: fixed p_fixed=#{inspect(p)}")
+        :ok
+
+      {:error, {:task, _} = reason} ->
+        {:refuse, {:gate, reason}, "это задача, а не простой текст"}
+
+      {:error, reason} ->
+        {:refuse, {:gate, reason}, "проверка не ответила"}
+    end
+  end
+
+  defp insert(inst, row, reply, shape) do
+    changeset = Ecto.Changeset.change(%Reminder{}, row)
+
+    case Repo.insert(changeset) do
+      {:ok, stored} ->
+        log_stored(inst, stored)
+        {:ok, reply.(stored.id), structured(shape, stored.id)}
+
+      {:error, _} ->
+        refuse(inst, :insert, "не сохранилось")
+    end
+  end
+
+  defp log_stored(inst, stored) do
+    Logger.info(
+      "[reminders] #{inst.name} add: stored ##{stored.id} #{stored.kind} chars=#{String.length(stored.text)}"
+    )
+  rescue
+    _ -> :ok
+  end
+
+  defp duplicate(row) do
+    since = DateTime.add(DateTime.utc_now(), -@dup_window_s, :second)
+
+    from(r in Reminder,
+      where:
+        r.instance_id == ^row.instance_id and r.state == "active" and r.created_at >= ^since and
+          r.chat_id == ^row.chat_id and r.text == ^row.text and r.kind == ^row.kind and
+          r.schedule == ^row.schedule and r.timezone == ^row.timezone,
+      order_by: [desc: r.id]
+    )
+    |> Repo.all()
+    |> Enum.find(fn r ->
+      r.thread_id == row.thread_id and times(r) == row.times_left
+    end)
+  end
+
+  defp times(%Reminder{times_left: nil}), do: nil
+  defp times(%Reminder{times_left: left, sent_count: sent}), do: left + (sent || 0)
+
+  defp active_count(instance_id),
+    do:
+      Repo.aggregate(
+        from(r in Reminder, where: r.instance_id == ^instance_id and r.state == "active"),
+        :count
+      )
+
+  # The reply as a function of the id, everything else computed now.
+  defp reply_for(%Reminder{} = r) do
+    when_text = Cleohub.local(r.next_at, r.timezone)
+    sched = if r.kind == "once", do: "один раз", else: Schedule.describe("every", r.schedule)
+    times = if r.times_left, do: ", всего #{r.times_left} раз", else: ""
+    text = r.text
+
+    fn id ->
+      "Напоминание ##{id} поставлено: #{sched}#{times}, следующее — #{when_text}. " <>
+        "Придёт владельцу так: «⏰ #{text}». Отменить — cleohub_reminder_cancel с этим номером."
+    end
+  end
+
+  defp structured(%Reminder{} = r, id) do
+    %{
+      id: id,
+      kind: r.kind,
+      schedule: r.schedule,
+      next_at: Cleohub.local(r.next_at, r.timezone),
+      times_left: r.times_left,
+      text: r.text
+    }
+  end
+
+  # --- lock ------------------------------------------------------------------
+
+  # One add or list of a bot at a time (spec §2). Waits until `until_ms`
+  # (monotonic), else `{:error, :busy}`. A holder that dies releases it.
+  defp locked(instance_id, until_ms, fun) do
+    id = {{__MODULE__, instance_id}, self()}
+
+    if acquire(id, until_ms) do
+      try do
+        fun.()
+      after
+        :global.del_lock(id, [node()])
+      end
+    else
+      {:error, :busy}
+    end
+  end
+
+  defp acquire(id, until_ms) do
+    cond do
+      :global.set_lock(id, [node()], 0) ->
+        true
+
+      System.monotonic_time(:millisecond) >= until_ms ->
+        false
+
+      true ->
+        Process.sleep(20)
+        acquire(id, until_ms)
+    end
+  end
+
+  # --- list / cancel ---------------------------------------------------------
+
+  @doc false
+  def list_tool(%Instance{} = inst) do
+    until = System.monotonic_time(:millisecond) + @list_wait_ms
+
+    case locked(inst.id, until, fn -> list_now(inst) end) do
+      {:error, :busy} -> {:error, "Не удалось прочитать напоминания: попробуй ещё раз."}
+      other -> other
+    end
+  end
+
+  defp list_now(inst) do
+    active = rows(inst.id, "active", [asc: :next_at], @max_active)
+    failed = rows(inst.id, "failed", [desc: :updated_at], 20)
+
+    sent =
+      from(r in Reminder,
+        where: r.instance_id == ^inst.id and not is_nil(r.last_sent_at),
+        order_by: [desc: r.last_sent_at],
+        limit: 20
+      )
+      |> Repo.all()
+
+    lines =
+      case active do
+        [] -> ["Активных простых напоминаний нет."]
+        list -> ["Активные:" | Enum.map(list, &active_line/1)]
+      end ++
+        if(failed == [], do: [], else: ["Не отправлены:" | Enum.map(failed, &failed_line/1)]) ++
+        if(sent == [], do: [], else: ["Последние отправленные:" | Enum.map(sent, &sent_line/1)]) ++
+        ["Напоминания, поставленные через cronjob, смотри в cronjob."]
+
+    {:ok, Enum.join(lines, "\n"),
+     %{
+       active: Enum.map(active, &item/1),
+       failed: Enum.map(failed, &item/1),
+       sent: Enum.map(sent, &item/1)
+     }}
+  end
+
+  defp rows(instance_id, state, order, limit) do
+    from(r in Reminder,
+      where: r.instance_id == ^instance_id and r.state == ^state,
+      order_by: ^order,
+      limit: ^limit
+    )
+    |> Repo.all()
+  end
+
+  defp active_line(r) do
+    left = if r.times_left, do: ", осталось #{r.times_left} раз", else: ""
+
+    "- ##{r.id}: #{human(r)}#{left}; следующее — #{Cleohub.local(r.next_at, r.timezone)}. «#{r.text}»"
+  end
+
+  defp failed_line(r),
+    do: "- ##{r.id}: #{human(r)}; не отправлено: #{r.last_error || "ошибка"}. «#{r.text}»"
+
+  defp sent_line(r) do
+    note = if r.last_error, do: " (#{r.last_error})", else: ""
+    "- ##{r.id}: отправлено #{Cleohub.local(r.last_sent_at, r.timezone)}#{note}. «#{r.text}»"
+  end
+
+  defp human(%Reminder{kind: "once"} = r) do
+    at =
+      case DateTime.from_iso8601(r.schedule) do
+        {:ok, dt, _} -> dt
+        _ -> r.next_at
+      end
+
+    "один раз, " <> Cleohub.local(at, r.timezone)
+  end
+
+  defp human(%Reminder{} = r), do: Schedule.describe("every", r.schedule)
+
+  defp item(r) do
+    %{
+      id: r.id,
+      state: r.state,
+      kind: r.kind,
+      schedule: r.schedule,
+      next_at: if(r.state == "active", do: Cleohub.local(r.next_at, r.timezone)),
+      times_left: r.times_left,
+      sent_count: r.sent_count,
+      last_sent_at: Cleohub.local(r.last_sent_at, r.timezone),
+      last_error: r.last_error,
+      text: r.text
+    }
+  end
+
+  @doc false
+  def cancel_tool(%Instance{} = inst, id) do
+    case int(id) do
+      nil ->
+        {:error, "Нужен номер напоминания (id) из cleohub_reminder_list."}
+
+      n ->
+        case cancel(inst.id, n) do
+          1 ->
+            Logger.info("[reminders] #{inst.name} ##{n} canceled by the bot")
+            {:ok, "Напоминание ##{n} отменено.", %{id: n, canceled: true}}
+
+          0 ->
+            {:error,
+             "Активного напоминания ##{n} нет. Посмотри cleohub_reminder_list (или cronjob)."}
+        end
+    end
+  end
+
+  defp int(n) when is_integer(n), do: n
+  defp int(n) when is_float(n) and n == trunc(n), do: trunc(n)
+
+  defp int(s) when is_binary(s) do
+    case Integer.parse(String.trim_leading(String.trim(s), "#")) do
+      {n, ""} -> n
+      _ -> nil
+    end
+  end
+
+  defp int(_), do: nil
+
+  defp cancel(instance_id, id) do
+    {n, _} =
+      from(r in Reminder,
+        where: r.id == ^id and r.instance_id == ^instance_id and r.state == "active"
+      )
+      |> Repo.update_all(set: [state: "canceled", updated_at: now()])
+
+    n
+  end
+
+  @doc "Cancel every active reminder of a bot (nil: of every bot). The count."
+  def cancel_all(instance_id) do
+    q = from(r in Reminder, where: r.state == "active")
+    q = if instance_id, do: where(q, [r], r.instance_id == ^instance_id), else: q
+    {n, _} = Repo.update_all(q, set: [state: "canceled", updated_at: now()])
+    n
+  end
+
+  # --- panel -----------------------------------------------------------------
+
+  @doc """
+  The bot's reminders for the panel's «Задачи» (`Panel.jobs/1`), in its job
+  shape, read only: active and failed ones, marked «напоминание».
+  """
+  def panel_jobs(%Instance{id: id}) when is_integer(id) do
+    from(r in Reminder,
+      where: r.instance_id == ^id and r.state in ["active", "failed"],
+      order_by: [asc: r.state, asc: r.next_at],
+      limit: 70
+    )
+    |> Repo.all()
+    |> Enum.map(fn r ->
+      %{
+        id: "reminder-#{r.id}",
+        kind: "reminder",
+        origin_platform: "telegram",
+        enabled: r.state == "active",
+        name: "Напоминание: " <> String.slice(r.text, 0, 50),
+        prompt: r.text,
+        schedule: "напоминание · " <> human(r),
+        state: if(r.state == "active", do: "scheduled", else: "error"),
+        next_run_at: if(r.state == "active", do: DateTime.to_iso8601(r.next_at)),
+        last_run_at: r.last_sent_at && DateTime.to_iso8601(r.last_sent_at),
+        last_status: r.last_error,
+        repeat: if(r.times_left, do: %{times: times(r), completed: r.sent_count})
+      }
+    end)
+  end
+
+  def panel_jobs(_), do: []
+
+  # --- sending ---------------------------------------------------------------
+
+  @doc """
+  One poller pass: claim and send every due row of a bot that is active and
+  not being deleted (spec §5). Each row is claimed with its own conditional
+  update, so a row is sent at most once per due time.
+  """
+  def send_due(now \\ DateTime.utc_now()) do
+    now = usec(now)
+    cutoff = DateTime.add(now, -@lease_s, :second)
+
+    from(r in Reminder,
+      join: i in Instance,
+      on: i.id == r.instance_id,
+      where:
+        r.state == "active" and r.next_at <= ^now and
+          (is_nil(r.claimed_at) or r.claimed_at < ^cutoff) and
+          i.active == true and i.delete_requested == false,
+      order_by: r.next_at,
+      limit: @batch,
+      select: {r, i}
+    )
+    |> Repo.all()
+    |> Task.async_stream(fn {r, i} -> process(r, i, now) end,
+      max_concurrency: 8,
+      ordered: false,
+      timeout: :infinity
+    )
+    |> Enum.count()
+  end
+
+  defp process(%Reminder{} = r, %Instance{} = inst, now) do
+    due = due_for(r, now)
+
+    case claim(r, due, now) do
+      {:ok, claimed} -> handle(claimed, r.claimed_at, inst, now)
+      :lost -> :lost
+    end
+  rescue
+    e -> Logger.error("[reminders] #{inst.name} ##{r.id} pass crashed: #{crash_class(e)}")
+  end
+
+  # The occurrence this claim sends: a retry keeps its own; a recurring row
+  # late by more than one period catches up with the latest one only.
+  defp due_for(%Reminder{due_at: %DateTime{} = due}, _now), do: due
+  defp due_for(%Reminder{kind: "once", next_at: next}, _now), do: next
+
+  defp due_for(%Reminder{} = r, now),
+    do: Schedule.latest_by(r.schedule, r.timezone, r.next_at, now)
+
+  defp claim(r, due, now) do
+    bots =
+      from(i in Instance, where: i.active == true and i.delete_requested == false, select: i.id)
+
+    q =
+      from(x in Reminder,
+        where:
+          x.id == ^r.id and x.state == "active" and x.next_at <= ^now and
+            x.instance_id in subquery(bots)
+      )
+
+    q =
+      case r.claimed_at do
+        nil -> where(q, [x], is_nil(x.claimed_at))
+        at -> where(q, [x], x.claimed_at == ^at)
+      end
+
+    case Repo.update_all(q, set: [claimed_at: now, due_at: due, updated_at: now]) do
+      {1, _} -> {:ok, %{r | claimed_at: now, due_at: due}}
+      _ -> :lost
+    end
+  end
+
+  defp handle(r, previous_claim, inst, now) do
+    late = DateTime.diff(now, r.due_at, :second)
+
+    cond do
+      # A lease that expired with no mark: a crash mid-send. Maybe delivered.
+      previous_claim != nil ->
+        log(inst, r, "lease expired, counted as sent")
+        counted(r, now, @unknown)
+
+      r.kind == "once" and late > @once_late_s ->
+        log(inst, r, "missed by #{div(late, 3600)} h")
+        mark(r, failed(r, now, "пропущено"))
+
+      r.kind == "every" and r.tries == 0 and late >= @catch_up_s ->
+        log(inst, r, "missed by #{div(late, 60)} min, skipped")
+        mark(r, advance(r, now, last_error: "пропущено"))
+
+      r.chat_id != inst.owner_telegram_id ->
+        log(inst, r, "owner changed, not sent")
+        mark(r, failed(r, now, "владелец бота сменился"))
+
+      true ->
+        deliver(r, inst, now)
+    end
+  end
+
+  defp deliver(r, inst, now) do
+    opts = if r.thread_id, do: %{message_thread_id: thread(r.thread_id)}, else: %{}
+
+    outcome =
+      try do
+        API.send_message(inst.telegram_token, r.chat_id, "⏰ " <> r.text, opts) |> outcome()
+      rescue
+        _ -> {:unknown, "crash"}
+      catch
+        _, _ -> {:unknown, "crash"}
+      end
+
+    case outcome do
+      :ok ->
+        log(inst, r, "sent")
+
+        mark(
+          r,
+          advance(r, now, sent: true, last_error: nil) ++ [last_sent_at: now, fail_streak: 0]
+        )
+
+      {:retry, after_s, why} ->
+        tries = r.tries + 1
+
+        if tries >= @max_tries do
+          log(inst, r, "#{why}, #{tries} tries, skipped")
+          error = "Telegram не принял #{tries} раз (#{why})"
+
+          mark(
+            r,
+            if(r.kind == "once",
+              do: failed(r, now, error),
+              else: advance(r, now, last_error: error)
+            )
+          )
+        else
+          log(inst, r, "#{why}, retry in #{after_s} s")
+
+          mark(r,
+            tries: tries,
+            next_at: DateTime.add(now, after_s, :second),
+            claimed_at: nil,
+            updated_at: now
+          )
+        end
+
+      {:refused, code} ->
+        error = "Telegram отказал (#{code})"
+        log(inst, r, "refused #{code}")
+
+        cond do
+          r.kind == "once" ->
+            mark(r, failed(r, now, error))
+
+          r.fail_streak + 1 >= @max_fail_streak ->
+            mark(r, failed(r, now, error) ++ [fail_streak: r.fail_streak + 1])
+
+          true ->
+            mark(r, advance(r, now, last_error: error) ++ [fail_streak: r.fail_streak + 1])
+        end
+
+      {:unknown, why} ->
+        log(inst, r, "#{why}, not resent")
+        counted(r, now, @unknown)
+    end
+  end
+
+  # Maybe delivered: counts as sent, never sent again.
+  defp counted(r, now, error),
+    do: mark(r, advance(r, now, sent: true, last_error: error) ++ [last_sent_at: now])
+
+  defp thread(t) do
+    case Integer.parse(t) do
+      {n, ""} -> n
+      _ -> t
+    end
+  end
+
+  @never_opened [:econnrefused, :nxdomain, :ehostunreach, :enetunreach]
+
+  @doc false
+  # What a send's result means (spec §5): `:ok`; `{:retry, seconds, why}`,
+  # nothing was sent; `{:refused, code}` for good (`Cabinet.undeliverable?/1`);
+  # `{:unknown, why}`, which may have been delivered.
+  def outcome({:ok, _}), do: :ok
+  def outcome({:error, :no_token}), do: {:refused, "нет токена"}
+
+  def outcome({:error, %{__struct__: s, reason: reason}})
+      when s in [Mint.TransportError, Finch.TransportError] do
+    cond do
+      reason in @never_opened -> {:retry, @default_retry_s, "connect #{reason}"}
+      match?({:tls_alert, _}, reason) -> {:retry, @default_retry_s, "tls refused"}
+      true -> {:unknown, "transport #{inspect(reason) |> String.slice(0, 60)}"}
+    end
+  end
+
+  def outcome({:error, reason}) do
+    body = telegram_body(reason)
+    code = body && body["error_code"]
+
+    cond do
+      code == 429 ->
+        {:retry, retry_after(body), "429"}
+
+      Druzhok.Cabinet.undeliverable?(reason) ->
+        {:refused, code}
+
+      is_integer(code) ->
+        {:unknown, "http #{code}"}
+
+      true ->
+        {:unknown, "no answer"}
+    end
+  end
+
+  def outcome(_), do: {:unknown, "odd reply"}
+
+  defp telegram_body(%{"error_code" => _} = body), do: body
+
+  defp telegram_body(reason) when is_binary(reason) do
+    case Jason.decode(reason) do
+      {:ok, %{"error_code" => _} = body} -> body
+      _ -> nil
+    end
+  end
+
+  defp telegram_body(_), do: nil
+
+  defp retry_after(%{"parameters" => %{"retry_after" => s}}) when is_integer(s) and s > 0,
+    do: min(s, 3600)
+
+  defp retry_after(_), do: @default_retry_s
+
+  # The fields that move a row past its occurrence: the next one, or done.
+  # `sent: true` counts the occurrence against `times`.
+  defp advance(r, now, opts) do
+    sent? = Keyword.get(opts, :sent, false)
+    times_left = if sent? and r.times_left, do: r.times_left - 1, else: r.times_left
+    sent_count = if sent?, do: r.sent_count + 1, else: r.sent_count
+
+    base = [
+      last_error: Keyword.get(opts, :last_error),
+      sent_count: sent_count,
+      times_left: times_left,
+      due_at: nil,
+      tries: 0,
+      claimed_at: nil,
+      updated_at: now
+    ]
+
+    cond do
+      r.kind == "once" -> base ++ [state: if(sent?, do: "done", else: "failed")]
+      times_left != nil and times_left <= 0 -> base ++ [state: "done"]
+      true -> base ++ [next_at: Schedule.next_after(r.schedule, r.timezone, r.due_at, now)]
+    end
+  end
+
+  defp failed(_r, now, error),
+    do: [
+      state: "failed",
+      last_error: error,
+      due_at: nil,
+      tries: 0,
+      claimed_at: nil,
+      updated_at: now
+    ]
+
+  # Only the claim that is still ours, on a row still active (a cancel wins).
+  defp mark(r, fields) do
+    fields = Keyword.new(fields)
+
+    from(x in Reminder,
+      where: x.id == ^r.id and x.claimed_at == ^r.claimed_at and x.state == "active"
+    )
+    |> Repo.update_all(set: fields)
+  end
+
+  defp log(inst, r, what), do: Logger.info("[reminders] #{inst.name} ##{r.id} #{what}")
+
+  defp now, do: DateTime.utc_now()
+
+  defp usec(%DateTime{microsecond: {us, _}} = dt), do: %{dt | microsecond: {us, 6}}
+
+  # --- operator --------------------------------------------------------------
+
+  @doc "Rows for `ops/druzhok reminders list`: `[{bot name, reminder}]`, active first."
+  def operator_list(instance_id \\ nil) do
+    q =
+      from(r in Reminder,
+        join: i in Instance,
+        on: i.id == r.instance_id,
+        where: r.state in ["active", "failed"],
+        order_by: [asc: i.name, asc: r.state, asc: r.next_at],
+        select: {i.name, r}
+      )
+
+    q = if instance_id, do: where(q, [r], r.instance_id == ^instance_id), else: q
+    Repo.all(q)
+  end
+
+  @doc "How many active reminders a bot has."
+  def active(instance_id), do: active_count(instance_id)
+end
