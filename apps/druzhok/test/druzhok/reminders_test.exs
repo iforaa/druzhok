@@ -707,6 +707,41 @@ defmodule Druzhok.RemindersTest do
       assert DateTime.diff(reload(r).next_at, now, :millisecond) >= 7_400
     end
 
+    test "rows whose claims fail never make a full pass", %{inst: inst, tg: tg} do
+      now = DateTime.utc_now() |> DateTime.add(-30, :second) |> Map.put(:microsecond, {0, 6})
+
+      rows =
+        for _ <- 1..201,
+            do: %{
+              instance_id: inst.id,
+              chat_id: @owner,
+              text: "x",
+              kind: "once",
+              schedule: "s",
+              timezone: "Europe/Moscow",
+              next_at: now,
+              state: "active",
+              tries: 0,
+              fail_streak: 0,
+              sent_count: 0,
+              created_at: now,
+              updated_at: now
+            }
+
+      Repo.insert_all(Reminder, rows)
+
+      # Every claim loses: SQLite skips the update, as a lost race would.
+      Repo.query!("""
+      CREATE TRIGGER reminders_test_lose_claim BEFORE UPDATE OF claimed_at ON reminders
+      WHEN NEW.claimed_at IS NOT NULL BEGIN SELECT RAISE(IGNORE); END
+      """)
+
+      on_exit(fn -> Repo.query!("DROP TRIGGER IF EXISTS reminders_test_lose_claim") end)
+
+      assert Reminders.send_due() == 0
+      assert sends(tg) == []
+    end
+
     test "a pass that takes a whole batch says :full", %{inst: inst} do
       Application.put_env(:druzhok, :reminders_batch, 2)
       on_exit(fn -> Application.delete_env(:druzhok, :reminders_batch) end)
@@ -842,9 +877,15 @@ defmodule Druzhok.RemindersTest do
       assert {:retry, 60, _} =
                Reminders.outcome({:error, %Finch.TransportError{reason: :ehostunreach}})
 
-      assert {:retry, 60, _} =
+      # A TLS alert may come after the message went out: never resent.
+      assert {:unknown, "tls alert"} =
                Reminders.outcome(
                  {:error, %Mint.TransportError{reason: {:tls_alert, {:handshake_failure, ~c"x"}}}}
+               )
+
+      assert {:unknown, "tls alert"} =
+               Reminders.outcome(
+                 {:error, %Finch.TransportError{reason: {:tls_alert, {:bad_record_mac, ~c"x"}}}}
                )
 
       assert {:unknown, _} = Reminders.outcome({:error, %Mint.TransportError{reason: :timeout}})
@@ -1090,6 +1131,24 @@ defmodule Druzhok.RemindersTest do
              end) =~ "no such bot"
 
       assert capture_io(fn -> Druzhok.CLI.main(["help"]) end) =~ "reminders classify"
+    end
+
+    test "ops/druzhok set with the switch unchanged and another restart field restarts now", %{
+      inst: inst
+    } do
+      out =
+        capture_io(fn ->
+          assert Druzhok.CLI.main([
+                   "set",
+                   inst.name,
+                   "reminders_enabled=true",
+                   "timezone=Asia/Almaty"
+                 ]) == 0
+        end)
+
+      assert out =~ "saved; restart requested"
+      refute out =~ "no restart now"
+      assert Repo.get!(Instance, inst.id).start_seq > inst.start_seq
     end
 
     test "ops/druzhok reminders classify prints the pre-check and the model verdict" do

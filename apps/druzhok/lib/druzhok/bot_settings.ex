@@ -9,7 +9,10 @@ defmodule Druzhok.BotSettings do
   druzhok itself apply at once. A stored-only field (`net_isolated`, `root_image`,
   `runtime`) is written and nothing else: it reaches the bot at its next start.
   `runtime=gvisor`, or a new `root_image` on a gvisor bot, is saved only when
-  the host can run it (`Druzhok.BotSandbox.check_change/2`).
+  the host can run it (`Druzhok.BotSandbox.check_change/2`). A quiet-only
+  field (`reminders_enabled`) never restarts the bot immediately, from the CLI
+  either: it bumps `settings_seq` and reaches the bot at a quiet moment or its
+  next wake, and it must be set alone.
   """
 
   require Logger

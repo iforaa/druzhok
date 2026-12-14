@@ -641,7 +641,7 @@ defmodule Druzhok.Reminders do
   One poller pass: claim and send every due row of a bot that is active and
   not being deleted (spec §5). Each row is claimed with its own conditional
   update, so a row is sent at most once per due time. Returns `:full` when the
-  pass took a whole batch (more may be due: the poller runs again at once),
+  pass claimed and handled a whole batch (more may be due: the poller runs again at once),
   else how many rows it took.
   """
   def send_due(now \\ DateTime.utc_now()) do
@@ -673,7 +673,9 @@ defmodule Druzhok.Reminders do
       ordered: false,
       timeout: :infinity
     )
-    |> Enum.count()
+    # Only rows claimed and marked count: a row whose claim was lost, or whose
+    # pass crashed, never makes the poller run again without its pause.
+    |> Enum.count(&match?({:ok, {_n, _}}, &1))
     |> then(&if(&1 >= batch, do: :full, else: &1))
   end
 
@@ -686,7 +688,9 @@ defmodule Druzhok.Reminders do
       :lost -> :lost
     end
   rescue
-    e -> Logger.error("[reminders] #{inst.name} ##{r.id} pass crashed: #{crash_class(e)}")
+    e ->
+      Logger.error("[reminders] #{inst.name} ##{r.id} pass crashed: #{crash_class(e)}")
+      :crashed
   end
 
   # The occurrence this claim sends: a retry keeps its own; a recurring row
@@ -840,7 +844,9 @@ defmodule Druzhok.Reminders do
       when s in [Mint.TransportError, Finch.TransportError] do
     cond do
       reason in @never_opened -> {:retry, @default_retry_s, "connect #{reason}"}
-      match?({:tls_alert, _}, reason) -> {:retry, @default_retry_s, "tls refused"}
+      # Mint does not say whether a TLS alert came in the handshake or while
+      # the reply was read (after the message went out): maybe delivered.
+      match?({:tls_alert, _}, reason) -> {:unknown, "tls alert"}
       true -> {:unknown, "transport #{inspect(reason) |> String.slice(0, 60)}"}
     end
   end
