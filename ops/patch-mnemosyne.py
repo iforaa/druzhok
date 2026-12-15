@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Two independent patches to Mnemosyne's mnemosyne/core/embeddings.py, and a third
-to mnemosyne/__init__.py.
+"""Two independent patches to Mnemosyne's mnemosyne/core/embeddings.py, a third
+to mnemosyne/__init__.py and a fourth to mnemosyne_hermes/__init__.py.
 
 1. Lets Mnemosyne send the tenant key to the bots' proxy on 127.0.0.1 or 10.77.0.1.
 Mnemosyne 4 refuses any credentialed embedding call that is not https, loopback
@@ -30,12 +30,30 @@ instead; run_mcp_server is listed exactly as before when mcp is installed. Check
 written after patches 1 and 2, on its own file; skipped (no line printed) when the
 install has no mnemosyne/__init__.py. --verify prints `lazy mcp: yes|no`, never fails on it.
 
+4. Registers the provider's tools once, not on every agent build. Each build loads the
+memory provider through Hermes's memory collector, and mnemosyne_hermes's register()
+then registers all its tools (~42) into Hermes's global tool registry: every one bumps
+the registry's generation, which is part of the cached agent's signature, so the next
+message builds the agent again, for ever. Mnemosyne assumes the collector drops those
+registrations; Hermes forwards them. The agent already gets the provider's tools through
+the memory manager, so register() now returns before its tool loop when ctx is that
+collector (the only ctx that keeps the registered provider as `.provider`); the
+standalone plugin path registers them as before. A side effect: tool_search no longer
+lists the ~42 Mnemosyne tools that bots were never allowed. Checked and written last, on
+its own file; skipped (no line printed) when the install has no mnemosyne_hermes. --verify
+prints `provider tools once: yes|no` from what the tree does, not from its text: the
+tree's own python, in a throwaway HERMES_HOME, loads the mnemosyne provider twice through
+Hermes's loader and says yes only when the second load left the registry's generation
+alone. Never fails on it.
+
 usage: patch-mnemosyne.py [--verify] <hermes install dir>
 """
 import glob
 import os
 import py_compile
+import subprocess
 import sys
+import tempfile
 
 OLD = '''    return bool(_OPENAI_API_KEY) and not base_url.startswith("https://")
 '''
@@ -193,6 +211,102 @@ def patch_mcp(path, verify=False):
     py_compile.compile(path, doraise=True)
 
 
+# Patch 4. The loop in register() that registers every provider tool into the
+# registry it was given.
+TOOLS_OLD = '''    for _schema in provider.get_tool_schemas():
+'''
+TOOLS_MARK = "# Provider tools once:"
+TOOLS_NEW = "    " + TOOLS_MARK + ''' Hermes's memory collector keeps the provider as
+    # .provider and gives the agent its tools through the memory manager. Registering
+    # them here too changes the tool registry, and so the cached agent, on every build.
+    if getattr(ctx, "provider", None) is provider:
+        return provider
+
+''' + TOOLS_OLD
+
+
+def tools_state(source):
+    """'yes' (patched once), 'no' (upstream as expected), or None (anything else)."""
+    if source.count(TOOLS_MARK) == 1 and source.count(TOOLS_NEW) == 1 and source.count(TOOLS_OLD) == 1:
+        return "yes"
+    if TOOLS_MARK not in source and source.count(TOOLS_OLD) == 1:
+        return "no"
+    return None
+
+
+# Run by the tree's own python with the tree as cwd: two loads of the provider through
+# Hermes's loader, then the registry's generation after each. Prints "<first> <second>".
+TOOLS_CHECK = '''
+import sys
+sys.path.insert(0, ".")
+from plugins.memory import load_memory_provider
+from tools.registry import registry
+if load_memory_provider("mnemosyne") is None:
+    sys.exit("the mnemosyne provider did not load")
+first = registry._generation
+if load_memory_provider("mnemosyne") is None:
+    sys.exit("the mnemosyne provider did not load twice")
+print(first, registry._generation)
+'''
+
+
+def run_tools_check(install):
+    """(first generation, second generation), or raise RuntimeError saying why not."""
+    # Absolute: the check runs with the tree as cwd, where a relative path would point elsewhere.
+    install = os.path.abspath(install)
+    python = os.path.join(install, ".venv", "bin", "python")
+    # The throwaway home's own setup and cleanup are part of the check: a failure there is a "no".
+    try:
+        with tempfile.TemporaryDirectory() as home:
+            env = {"PATH": "/usr/bin:/bin", "HOME": home, "HERMES_HOME": os.path.join(home, "hermes"),
+                   "HF_HUB_OFFLINE": "1"}
+            # -B: no bytecode written into the tree by this check.
+            done = subprocess.run([python, "-I", "-B", "-c", TOOLS_CHECK], cwd=install, env=env,
+                                  capture_output=True, text=True, timeout=180)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise RuntimeError(str(e)) from e
+    lines = done.stdout.strip().splitlines()
+    if done.returncode != 0 or not lines:
+        err = done.stderr.strip().splitlines()
+        raise RuntimeError(err[-1] if err else f"exit {done.returncode}")
+    try:
+        first, second = (int(n) for n in lines[-1].split())
+    except ValueError:
+        raise RuntimeError(f"unexpected output: {lines[-1]}") from None
+    return first, second
+
+
+def tools_once(install, check=run_tools_check):
+    """'yes' when a second provider load left the registry's generation alone, else 'no'."""
+    try:
+        first, second = check(install)
+    except RuntimeError as e:
+        print(f"provider tools once: check failed: {e}", file=sys.stderr)
+        return "no"
+    return "yes" if first == second else "no"
+
+
+def patch_tools(path, install, verify=False, check=run_tools_check):
+    """Patch 4 on mnemosyne_hermes/__init__.py; prints its line."""
+    if not os.path.isfile(path):
+        return
+    if verify:
+        print("provider tools once: " + tools_once(install, check))
+        return
+    with open(path, encoding="utf-8") as f:
+        source = f.read()
+    state = tools_state(source)
+    if state == "yes":
+        print("provider tools once: already patched")
+        return
+    if state is None:
+        sys.exit("the tool loop in mnemosyne_hermes/__init__.py changed upstream: read it and update this patch")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(source.replace(TOOLS_OLD, TOOLS_NEW))
+    print("provider tools once: patched")
+    py_compile.compile(path, doraise=True)
+
+
 def patch_https(source):
     """(new source, message), or exit when the upstream check changed."""
     if NEW in source and marks(source) == 1:
@@ -218,13 +332,15 @@ def patch_lazy(source):
     sys.exit("the fastembed import changed upstream: read it and update this patch")
 
 
-def main(install, verify=False):
+def main(install, verify=False, tools_check=run_tools_check):
     found = glob.glob(os.path.join(
         install, ".venv/lib/python*/site-packages/mnemosyne/core/embeddings.py"))
     if len(found) != 1:
         sys.exit(f"expected one embeddings.py below {install}, found {len(found)}")
     path = found[0]
     init_path = os.path.join(os.path.dirname(os.path.dirname(path)), "__init__.py")
+    hermes_path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(path))),
+                               "mnemosyne_hermes", "__init__.py")
     with open(path, encoding="utf-8") as f:
         source = f.read()
     if verify:
@@ -236,6 +352,7 @@ def main(install, verify=False):
         # Not a failure: a tree from before patch 2 still works, only heavier.
         print("lazy fastembed: " + ("yes" if lazy_state(source) == "yes" else "no"))
         patch_mcp(init_path, verify=True)
+        patch_tools(hermes_path, install, verify=True, check=tools_check)
         return
     # Both checked before anything is written: never half a patch.
     patched, https_msg = patch_https(source)
@@ -248,6 +365,7 @@ def main(install, verify=False):
     # Bots cannot write __pycache__.
     py_compile.compile(path, doraise=True)
     patch_mcp(init_path)
+    patch_tools(hermes_path, install)
 
 
 if __name__ == "__main__":
