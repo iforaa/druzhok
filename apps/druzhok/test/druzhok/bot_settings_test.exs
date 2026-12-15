@@ -483,4 +483,126 @@ defmodule Druzhok.BotSettingsTest do
       assert capture_io(fn -> assert CLI.main(["help"]) == 0 end) =~ "set <bot> key=value"
     end
   end
+
+  describe "clear_history/1" do
+    @describetag :tmp_dir
+
+    setup %{tmp_dir: tmp_dir} do
+      Druzhok.HostStub.use()
+      %{root: tmp_dir}
+    end
+
+    defp clear_bot(root, attrs) do
+      relay_instance(Map.merge(%{workspace: Path.join(root, "workspace")}, attrs))
+    end
+
+    defp request(root), do: Path.join(root, "sessions-reset.request")
+
+    defp assert_request(root) do
+      now = System.os_time(:second)
+      assert {secs, "\n"} = request(root) |> File.read!() |> Integer.parse()
+      assert secs in (now - 5)..now
+    end
+
+    test "an awake bot gets the request and a restart", %{root: root} do
+      inst = clear_bot(root, %{active: true, sleeping: false})
+      Druzhok.HostStub.set_unit(inst.name, :active)
+
+      assert {:ok, :restarting} = BotSettings.clear_history(inst.name)
+      assert_request(root)
+      row = reload(inst)
+      assert row.start_seq == inst.start_seq + 1
+      assert row.active and not row.sleeping
+    end
+
+    test "an asleep bot gets the request only", %{root: root} do
+      inst = clear_bot(root, %{active: true, sleeping: true})
+      Druzhok.HostStub.set_unit(inst.name, :inactive)
+
+      assert {:ok, :next_start} = BotSettings.clear_history(inst.name)
+      assert_request(root)
+      row = reload(inst)
+      assert row.start_seq == inst.start_seq
+      assert row.sleeping
+    end
+
+    test "a stopped bot gets the request only", %{root: root} do
+      inst = clear_bot(root, %{active: false, sleeping: false})
+      Druzhok.HostStub.set_unit(inst.name, :inactive)
+
+      assert {:ok, :next_start} = BotSettings.clear_history(inst.name)
+      assert_request(root)
+      row = reload(inst)
+      assert row.start_seq == inst.start_seq
+      refute row.active
+    end
+
+    test "a bot still stopping is not started again", %{root: root} do
+      inst = clear_bot(root, %{active: false})
+      Druzhok.HostStub.set_unit(inst.name, :active)
+
+      assert {:ok, :next_start} = BotSettings.clear_history(inst.name)
+      assert reload(inst).start_seq == inst.start_seq
+      refute reload(inst).active
+    end
+
+    test "an active bot whose unit is down is left to the controller", %{root: root} do
+      inst = clear_bot(root, %{active: true, sleeping: false})
+      Druzhok.HostStub.set_unit(inst.name, :failed)
+
+      assert {:ok, :next_start} = BotSettings.clear_history(inst.name)
+      assert_request(root)
+      assert reload(inst).start_seq == inst.start_seq
+    end
+
+    test "a second clear overwrites the request", %{root: root} do
+      inst = clear_bot(root, %{active: false})
+      File.write!(request(root), "1\n")
+
+      assert {:ok, :next_start} = BotSettings.clear_history(inst.name)
+      assert_request(root)
+    end
+
+    test "a failed write returns the error and restarts nothing", %{root: root} do
+      inst = clear_bot(root, %{active: true, sleeping: false})
+      Druzhok.HostStub.set_unit(inst.name, :active)
+      File.mkdir_p!(request(root))
+
+      assert {:error, _} = BotSettings.clear_history(inst.name)
+      assert File.dir?(request(root))
+      assert reload(inst).start_seq == inst.start_seq
+      assert Druzhok.HostStub.calls(:status) == []
+    end
+
+    test "a deleting bot is not restarted", %{root: root} do
+      inst = clear_bot(root, %{active: true, sleeping: false, delete_requested: true})
+      Druzhok.HostStub.set_unit(inst.name, :active)
+
+      assert {:ok, :next_start} = BotSettings.clear_history(inst.name)
+      assert reload(inst).start_seq == inst.start_seq
+    end
+
+    test "restart_awake leaves an asleep, stopped or deleting row alone", %{root: root} do
+      for attrs <- [
+            %{active: true, sleeping: true},
+            %{active: false, sleeping: false},
+            %{active: true, sleeping: false, delete_requested: true}
+          ] do
+        inst = clear_bot(root, attrs)
+        assert :not_awake = Druzhok.BotManager.restart_awake(inst.name)
+        row = reload(inst)
+        assert {row.start_seq, row.active, row.sleeping} == {inst.start_seq, inst.active, inst.sleeping}
+      end
+
+      inst = clear_bot(root, %{active: true, sleeping: false})
+      name = inst.name
+      assert {:ok, ^name} = Druzhok.BotManager.restart_awake(name)
+      assert reload(inst).start_seq == inst.start_seq + 1
+    end
+
+    test "an unknown bot" do
+      assert {:error, :not_found} =
+               BotSettings.clear_history("no-such-bot-#{System.unique_integer([:positive])}")
+    end
+  end
 end

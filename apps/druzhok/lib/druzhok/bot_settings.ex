@@ -17,7 +17,7 @@ defmodule Druzhok.BotSettings do
 
   require Logger
 
-  alias Druzhok.{BotManager, I18n, Instance, Reminders, Repo, Telegram}
+  alias Druzhok.{BotManager, I18n, Instance, Lifecycle, Reminders, Repo, Telegram, TenantFiles}
   alias Druzhok.Runtime.Hermes
 
   @restart ~w(model image_model language telegram_token mention_only
@@ -363,13 +363,48 @@ defmodule Druzhok.BotSettings do
     if exit_code == 0 and not failed, do: {:ok, output}, else: {:error, output}
   end
 
-  @doc "Drop the bot's chat sessions (memory stays) and restart it."
+  @doc """
+  Ask the bot to start a new conversation everywhere (memory, files and
+  settings stay): writes `sessions-reset.request` (the current Unix time) into
+  its data root as the bot, which Hermes applies at its next start and then
+  deletes. An awake bot (row active and not asleep, unit running, as
+  `Lifecycle.shown_status/2` reports it) is restarted now; an asleep or
+  stopped one is left alone and applies it when it next starts.
+
+  `{:ok, :restarting}`, `{:ok, :next_start}`, `{:error, :not_found}` or the
+  write's `{:error, reason}` (then nothing else is done).
+  """
   def clear_history(name) do
-    with {:ok, inst} <- fetch(name) do
-      Hermes.clear_sessions(Hermes.data_root(inst))
-      if inst.active, do: BotManager.restart(name)
-      :ok
+    # The row is read again after the write: a bot that woke meanwhile may
+    # have passed its startup check before the file was there.
+    with {:ok, inst} <- fetch(name),
+         :ok <- write_reset_request(inst),
+         {:ok, inst} <- fetch(name) do
+      if awake?(inst) and BotManager.restart_awake(name) == {:ok, name},
+        do: {:ok, :restarting},
+        else: {:ok, :next_start}
     end
+  end
+
+  @reset_request "sessions-reset.request"
+
+  defp write_reset_request(inst) do
+    case Hermes.data_root(inst) do
+      "" ->
+        {:error, :no_data_root}
+
+      root ->
+        TenantFiles.write(root, [@reset_request], "#{System.os_time(:second)}\n")
+    end
+  end
+
+  defp awake?(inst) do
+    inst.active and not inst.sleeping and not inst.delete_requested and
+      Lifecycle.shown_status(inst, BotManager.status(inst.name)) in [
+        "active",
+        "activating",
+        "waking"
+      ]
   end
 
   defp fetch(name) do

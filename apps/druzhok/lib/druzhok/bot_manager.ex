@@ -203,6 +203,30 @@ defmodule Druzhok.BotManager do
   def restart(name, opts \\ []), do: start(name, opts)
 
   @doc """
+  A restart only of an awake bot: one conditional update (`active`, not
+  `sleeping`, not deleting), so it never wakes, starts or puts in the line a
+  bot that went to sleep or was stopped since the caller looked.
+  `{:ok, name}` or `:not_awake`.
+  """
+  def restart_awake(name) do
+    awake = fn q ->
+      from(i in q,
+        where: i.active and not i.sleeping and not i.delete_requested,
+        update: [inc: [start_seq: 1]]
+      )
+    end
+
+    case bump(name, awake, :start_seq) do
+      nil ->
+        :not_awake
+
+      {_id, _seq} ->
+        Druzhok.Lifecycle.Scheduler.poke()
+        {:ok, name}
+    end
+  end
+
+  @doc """
   Ask for the bot to stop and stay stopped (`active = false`). The relay
   holds its updates at once; the controller pauses, drains and stops the unit.
   With `wait: true`, returns `:ok` once the controller has acknowledged it.

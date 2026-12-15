@@ -1424,13 +1424,6 @@ defmodule Druzhok.Runtime.Hermes do
     end
   end
 
-  def clear_sessions(data_root) do
-    case TenantFiles.rm_tree(data_root, ["sessions"]) do
-      :ok -> :ok
-      {:error, reason} -> raise "cannot clear sessions in #{data_root}: #{inspect(reason)}"
-    end
-  end
-
   def read_allowed_users(data_root) do
     segments = ["platforms", "pairing", "telegram-approved.json"]
 
