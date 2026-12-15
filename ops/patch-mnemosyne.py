@@ -46,6 +46,9 @@ tree's own python, in a throwaway HERMES_HOME, loads the mnemosyne provider twic
 Hermes's loader and says yes only when the second load left the registry's generation
 alone. Never fails on it.
 
+Every patched file is written as a new file and renamed over the old one (uv hardlinks
+venv files from its cache: an in-place write would patch every tree made from it).
+
 usage: patch-mnemosyne.py [--verify] <hermes install dir>
 """
 import glob
@@ -205,10 +208,30 @@ def patch_mcp(path, verify=False):
         return
     if state is None:
         sys.exit("the mcp import in mnemosyne/__init__.py changed upstream: read it and update this patch")
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(source.replace(MCP_OLD, MCP_NEW))
+    write_new(path, source.replace(MCP_OLD, MCP_NEW))
     print("lazy mcp: patched")
     py_compile.compile(path, doraise=True)
+
+
+def write_new(path, text):
+    """Replace path by a new file, never an in-place write: uv hardlinks a venv's files
+    from its cache, and an in-place write would change the cache and every other venv
+    made from it (on the server, every hermes tree, the live one included)."""
+    st = os.stat(path)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".patch-mnemosyne-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.chmod(tmp, st.st_mode & 0o7777)
+        try:
+            os.chown(tmp, st.st_uid, st.st_gid)
+        except PermissionError:
+            pass
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
 
 
 # Patch 4. The loop in register() that registers every provider tool into the
@@ -301,8 +324,7 @@ def patch_tools(path, install, verify=False, check=run_tools_check):
         return
     if state is None:
         sys.exit("the tool loop in mnemosyne_hermes/__init__.py changed upstream: read it and update this patch")
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(source.replace(TOOLS_OLD, TOOLS_NEW))
+    write_new(path, source.replace(TOOLS_OLD, TOOLS_NEW))
     print("provider tools once: patched")
     py_compile.compile(path, doraise=True)
 
@@ -358,8 +380,7 @@ def main(install, verify=False, tools_check=run_tools_check):
     patched, https_msg = patch_https(source)
     patched, lazy_msg = patch_lazy(patched)
     if patched != source:
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(patched)
+        write_new(path, patched)
     print(https_msg)
     print(lazy_msg)
     # Bots cannot write __pycache__.
