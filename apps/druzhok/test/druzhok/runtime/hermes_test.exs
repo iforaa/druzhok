@@ -240,18 +240,6 @@ defmodule Druzhok.Runtime.HermesTest do
     end
   end
 
-  describe "clear_sessions/1" do
-    @tag :tmp_dir
-    test "removes the sessions subtree", %{tmp_dir: tmp_dir} do
-      sessions_dir = Path.join(tmp_dir, "sessions")
-      File.mkdir_p!(sessions_dir)
-      File.write!(Path.join(sessions_dir, "alice.jsonl"), "line")
-
-      assert :ok = Hermes.clear_sessions(tmp_dir)
-      refute File.exists?(sessions_dir)
-    end
-  end
-
   describe "read_allowed_users/1" do
     @tag :tmp_dir
     test "parses telegram-approved.json into a list of user ids", %{tmp_dir: tmp_dir} do

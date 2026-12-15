@@ -21,7 +21,9 @@ defmodule Druzhok.CLI do
     disallow <bot> <telegram id>  remove a user (restarts the bot)
     approve <bot> <user id|CODE>  allow a Telegram id and send the welcome,
                                   or approve a hermes pairing code
-    clear-history <bot>           drop chat sessions (memory stays), restart
+    clear-history <bot>           start a new conversation in every chat (memory,
+                                  files, settings stay): an awake bot restarts now,
+                                  an asleep or stopped one at its next start
     ruoc-check [--suspend-orphans]
                                   compare ruoc's partner accounts with the bots;
                                   exits 1 when anything is off. --suspend-orphans
@@ -259,8 +261,13 @@ defmodule Druzhok.CLI do
     end
   end
 
-  defp run(["clear-history", bot]),
-    do: BotSettings.clear_history(bot) |> explain() |> done("cleared")
+  defp run(["clear-history", bot]) do
+    case BotSettings.clear_history(bot) |> explain() do
+      {:ok, :restarting} -> IO.puts("cleared: restarting #{bot}")
+      {:ok, :next_start} -> IO.puts("cleared: applies at #{bot}'s next start")
+      error -> error
+    end
+  end
 
   defp run(["ruoc-check" | flags]) when flags in [[], ["--suspend-orphans"]] do
     with {:ok, main} <- Ruoc.list_accounts() |> explain(),
