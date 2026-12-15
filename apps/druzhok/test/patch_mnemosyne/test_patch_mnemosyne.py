@@ -10,7 +10,7 @@ import sys
 import textwrap
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 
 SCRIPT = os.path.join(os.path.dirname(__file__), "..", "..", "..", "..", "ops", "patch-mnemosyne.py")
 spec = importlib.util.spec_from_file_location("patch_mnemosyne", SCRIPT)
@@ -387,3 +387,243 @@ class PatchMnemosyneMcpTest(unittest.TestCase):
                 sys.modules.pop("mcp", None)
                 if saved is not None:
                     sys.modules["mcp"] = saved
+
+
+HERMES_UPSTREAM = '''registered = []
+
+
+def register_memory_provider(ctx):
+    provider = Provider()
+    ctx.register_memory_provider(provider)
+    return provider
+
+
+class Provider:
+    def get_tool_schemas(self):
+        return [{"name": "mnemosyne_remember"}, {"name": "mnemosyne_recall"}, {"name": "mnemosyne_sync_push"}]
+
+    def handle_tool_call(self, name, args):
+        return name
+
+
+def register(ctx):
+    """Called by Hermes plugin loader to register CLI commands and tools."""
+    provider = register_memory_provider(ctx)
+
+    from functools import partial
+
+''' + patch.TOOLS_OLD + '''        _name = _schema["name"]
+        ctx.register_tool(
+            name=_name,
+            toolset="memory",
+            schema=_schema,
+            handler=partial(provider.handle_tool_call, _name),
+        )
+'''
+
+
+class Collector:
+    """Hermes's memory-provider collector: keeps the provider as .provider, forwards tools."""
+
+    def __init__(self):
+        self.provider = None
+        self.tools = []
+
+    def register_memory_provider(self, provider):
+        self.provider = provider
+
+    def register_tool(self, name, **kwargs):
+        self.tools.append(name)
+
+
+class PluginContext:
+    """Hermes's general plugin context: keeps the provider under another name."""
+
+    def __init__(self):
+        self._memory_provider = None
+        self.tools = []
+
+    def register_memory_provider(self, provider):
+        self._memory_provider = provider
+
+    def register_tool(self, name, **kwargs):
+        self.tools.append(name)
+
+
+# The fake tree's loader and registry for the real check: each load bumps the
+# generation by BUMP (0 = a patched Mnemosyne), or fails when BUMP is None.
+FAKE_MEMORY = '''import os
+from tools.registry import registry
+BUMP = {bump!r}
+
+
+def load_memory_provider(name):
+    # The check must run in a throwaway home, never the caller's.
+    home = os.environ["HERMES_HOME"]
+    assert home.startswith(os.environ["HOME"] + os.sep), home
+    assert os.path.realpath(home).startswith({tmp!r}), home
+    assert os.environ["HOME"] != {real_home!r}, home
+    if BUMP is None:
+        return None
+    registry._generation += BUMP
+    return object()
+'''
+FAKE_REGISTRY = '''class _Registry:
+    _generation = 0
+
+
+registry = _Registry()
+'''
+
+
+class PatchMnemosyneToolsTest(unittest.TestCase):
+    """Patch 4: mnemosyne_hermes's register() leaves the tool loop to the standalone path."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.site = os.path.join(self.dir, ".venv/lib/python3.14/site-packages")
+        os.makedirs(os.path.join(self.site, "mnemosyne/core"))
+        with open(os.path.join(self.site, "mnemosyne/core/embeddings.py"), "w", encoding="utf-8") as f:
+            f.write(lazy(UPSTREAM).replace(patch.OLD, patch.NEW))
+        os.makedirs(os.path.join(self.site, "mnemosyne_hermes"))
+        self.init = os.path.join(self.site, "mnemosyne_hermes/__init__.py")
+        self.write(HERMES_UPSTREAM)
+        self.checks = []
+
+    def tearDown(self):
+        shutil.rmtree(self.dir)
+
+    def write(self, text):
+        with open(self.init, "w", encoding="utf-8") as f:
+            f.write(text)
+
+    def read(self):
+        with open(self.init, encoding="utf-8") as f:
+            return f.read()
+
+    def fake_check(self, result):
+        def check(install):
+            self.checks.append(install)
+            if isinstance(result, Exception):
+                raise result
+            return result
+        return check
+
+    def run_script(self, verify=False, check=None):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            patch.main(self.dir, verify=verify, tools_check=check or self.fake_check((1, 1)))
+        return out.getvalue().strip().splitlines()
+
+    def register(self, ctx):
+        ns = {}
+        exec(compile(self.read(), self.init, "exec"), ns)
+        return ns["register"](ctx)
+
+    def test_upstream_is_patched_once_and_a_rerun_changes_nothing(self):
+        self.assertEqual(self.run_script()[-1], "provider tools once: patched")
+        text = self.read()
+        self.assertEqual(text, HERMES_UPSTREAM.replace(patch.TOOLS_OLD, patch.TOOLS_NEW))
+        self.assertEqual(text.count(patch.TOOLS_MARK), 1)
+        self.assertNotIn("druzhok", text.lower())
+        self.assertEqual(self.run_script()[-1], "provider tools once: already patched")
+        self.assertEqual(self.read(), text)
+        self.assertEqual(self.checks, [])
+
+    def test_a_missing_or_doubled_anchor_is_refused_and_nothing_is_written(self):
+        missing = HERMES_UPSTREAM.replace("provider.get_tool_schemas()", "provider.tool_schemas()")
+        doubled = HERMES_UPSTREAM + "\n\ndef again(ctx, provider):\n" + patch.TOOLS_OLD + "        pass\n"
+        patched_twice = HERMES_UPSTREAM.replace(patch.TOOLS_OLD, patch.TOOLS_NEW.replace(patch.TOOLS_OLD, patch.TOOLS_NEW))
+        for text in (missing, doubled, patched_twice):
+            self.write(text)
+            with self.assertRaises(SystemExit) as cm:
+                self.run_script()
+            self.assertIn("mnemosyne_hermes/__init__.py changed upstream", str(cm.exception))
+            self.assertEqual(self.read(), text)
+
+    def test_the_collector_gets_the_provider_and_no_tools(self):
+        self.run_script()
+        ctx = Collector()
+        provider = self.register(ctx)
+        self.assertIsNotNone(provider)
+        self.assertIs(ctx.provider, provider)
+        self.assertEqual(ctx.tools, [])
+
+    def test_a_plain_plugin_context_still_gets_every_tool(self):
+        self.run_script()
+        ctx = PluginContext()
+        self.register(ctx)
+        self.assertIsNotNone(ctx._memory_provider)
+        self.assertEqual(ctx.tools, ["mnemosyne_remember", "mnemosyne_recall", "mnemosyne_sync_push"])
+
+    def test_verify_says_yes_only_when_the_generation_is_stable_and_never_fails(self):
+        self.run_script()
+        self.assertEqual(self.run_script(verify=True, check=self.fake_check((42, 42)))[-1], "provider tools once: yes")
+        self.assertEqual(self.run_script(verify=True, check=self.fake_check((42, 84)))[-1], "provider tools once: no")
+        err = io.StringIO()
+        with redirect_stderr(err):
+            line = self.run_script(verify=True, check=self.fake_check(RuntimeError("no python")))[-1]
+        self.assertEqual(line, "provider tools once: no")
+        self.assertIn("no python", err.getvalue())
+        # The answer comes from the check, not the text: an unpatched file that behaves says yes.
+        self.write(HERMES_UPSTREAM)
+        self.assertEqual(self.run_script(verify=True, check=self.fake_check((0, 0)))[-1], "provider tools once: yes")
+        self.assertEqual(self.checks, [self.dir] * 4)
+
+    def test_no_mnemosyne_hermes_prints_no_line(self):
+        os.remove(self.init)
+        self.assertFalse(any(l.startswith("provider tools once") for l in self.run_script()))
+        self.assertFalse(any(l.startswith("provider tools once") for l in self.run_script(verify=True)))
+        self.assertEqual(self.checks, [])
+
+    def fake_tree(self, bump):
+        """The real check against a tree whose loader bumps the generation by `bump`."""
+        os.makedirs(os.path.join(self.dir, "plugins/memory"), exist_ok=True)
+        os.makedirs(os.path.join(self.dir, "tools"), exist_ok=True)
+        memory = FAKE_MEMORY.format(bump=bump, real_home=os.path.expanduser("~"),
+                                    tmp=os.path.realpath(tempfile.gettempdir()))
+        for rel, text in (("plugins/__init__.py", ""), ("plugins/memory/__init__.py", memory),
+                          ("tools/__init__.py", ""), ("tools/registry.py", FAKE_REGISTRY)):
+            with open(os.path.join(self.dir, rel), "w", encoding="utf-8") as f:
+                f.write(text)
+        python = os.path.join(self.dir, ".venv/bin/python")
+        os.makedirs(os.path.dirname(python), exist_ok=True)
+        if not os.path.lexists(python):
+            os.symlink(sys.executable, python)
+
+    def test_the_real_check_runs_the_trees_loader_twice(self):
+        self.fake_tree(0)
+        self.assertEqual(patch.run_tools_check(self.dir), (0, 0))
+        self.assertEqual(patch.tools_once(self.dir), "yes")
+        self.fake_tree(42)
+        self.assertEqual(patch.run_tools_check(self.dir), (42, 84))
+        self.assertEqual(patch.tools_once(self.dir), "no")
+        self.fake_tree(None)
+        with self.assertRaises(RuntimeError) as cm:
+            patch.run_tools_check(self.dir)
+        self.assertIn("did not load", str(cm.exception))
+        # No bytecode left in the tree by the check.
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "tools/__pycache__")))
+        # A relative install path works as well as an absolute one.
+        self.fake_tree(0)
+        here = os.getcwd()
+        os.chdir(os.path.dirname(self.dir))
+        try:
+            self.assertEqual(patch.run_tools_check(os.path.basename(self.dir)), (0, 0))
+        finally:
+            os.chdir(here)
+        os.remove(os.path.join(self.dir, ".venv/bin/python"))
+        with self.assertRaises(RuntimeError):
+            patch.run_tools_check(self.dir)
+        # A throwaway home that cannot be made is a "no", never a crash of --verify.
+        def no_tmp(*args, **kwargs):
+            raise OSError("no space left")
+        saved = patch.tempfile.TemporaryDirectory
+        patch.tempfile.TemporaryDirectory = no_tmp
+        try:
+            with self.assertRaises(RuntimeError):
+                patch.run_tools_check(self.dir)
+            with redirect_stderr(io.StringIO()):
+                self.assertEqual(patch.tools_once(self.dir), "no")
+        finally:
+            patch.tempfile.TemporaryDirectory = saved
