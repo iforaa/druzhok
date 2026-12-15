@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Two independent patches to Mnemosyne's mnemosyne/core/embeddings.py, a third
-to mnemosyne/__init__.py and a fourth to mnemosyne_hermes/__init__.py.
+"""Independent patches to Mnemosyne: 1, 2 and 5 to mnemosyne/core/embeddings.py, 3 to
+mnemosyne/__init__.py and 4 to mnemosyne_hermes/__init__.py.
 
 1. Lets Mnemosyne send the tenant key to the bots' proxy on 127.0.0.1 or 10.77.0.1.
 Mnemosyne 4 refuses any credentialed embedding call that is not https, loopback
@@ -18,8 +18,8 @@ stays readable (a module __getattr__ imports fastembed on first access, None if 
 fails), and the availability checks ask importlib.util.find_spec instead of importing.
 Local (fastembed) mode still works for whoever runs it.
 
-Both are applied in one write, or nothing is written: if either upstream text changed
-the script stops. --verify fails only when patch 1 is missing (rollback trees patched
+Both (and patch 5) are applied in one write, or nothing is written: if any upstream text
+changed the script stops. --verify fails only when patch 1 is missing (rollback trees patched
 before patch 2 still pass) and prints a second line `lazy fastembed: yes|no`.
 
 3. Never imports mcp just to see whether it is installed. mnemosyne/__init__.py does
@@ -46,12 +46,32 @@ tree's own python, in a throwaway HERMES_HOME, loads the mnemosyne provider twic
 Hermes's loader and says yes only when the second load left the registry's generation
 alone. Never fails on it.
 
+5. Reads the embedding key per call, from the current profile when one Hermes process
+serves several (profile multiplexing). Upstream reads it once at import, so every
+profile's embeddings would go out under the process's key, and the query cache, keyed on
+the text, would hand one profile another's vector. _key() returns the import-time key
+when multiplexing is off (one bot per process, as today, Mnemosyne's own CLI included) or
+Hermes is not importable: such a process gets exactly today's key. Under multiplexing it asks Hermes's
+get_secret for MNEMOSYNE_EMBEDDING_API_KEY, then OPENAI_API_KEY, else ""; with no profile
+bound (UnscopedSecretError) "", so no credentialed call and keyword recall. Never the
+process key there, nor _cfg, which falls back to os.environ. Every read of the key goes
+through it but patch 1's line, which only asks whether a key exists for a non-https URL
+(the same answer for every bot: same proxy, all with keys) and which patch 1's rerun and
+--verify match byte for byte. The query cache also takes a short hash of the key (never
+the key). Checked with patches 1 and 2, in the same single write; refused when any read
+of the key changed or a new one appeared. --verify prints `scoped key: yes|no` from what
+the tree does: the tree's python, in a throwaway HERMES_HOME with
+MNEMOSYNE_EMBEDDING_API_KEY=host, must give `host` with multiplexing off, "" with it on
+and no profile bound, and the profile's own key inside a profile bound as the gateway
+binds one. Never fails on it.
+
 Every patched file is written as a new file and renamed over the old one (uv hardlinks
 venv files from its cache: an in-place write would patch every tree made from it).
 
 usage: patch-mnemosyne.py [--verify] <hermes install dir>
 """
 import glob
+import json
 import os
 import py_compile
 import subprocess
@@ -273,8 +293,9 @@ print(first, registry._generation)
 '''
 
 
-def run_tools_check(install):
-    """(first generation, second generation), or raise RuntimeError saying why not."""
+def run_in_tree(install, script, extra_env=None):
+    """The last stdout line of `script` run by the tree's own python with the tree as cwd,
+    in a throwaway HERMES_HOME; or raise RuntimeError saying why not."""
     # Absolute: the check runs with the tree as cwd, where a relative path would point elsewhere.
     install = os.path.abspath(install)
     python = os.path.join(install, ".venv", "bin", "python")
@@ -282,9 +303,9 @@ def run_tools_check(install):
     try:
         with tempfile.TemporaryDirectory() as home:
             env = {"PATH": "/usr/bin:/bin", "HOME": home, "HERMES_HOME": os.path.join(home, "hermes"),
-                   "HF_HUB_OFFLINE": "1"}
+                   "HF_HUB_OFFLINE": "1", **(extra_env or {})}
             # -B: no bytecode written into the tree by this check.
-            done = subprocess.run([python, "-I", "-B", "-c", TOOLS_CHECK], cwd=install, env=env,
+            done = subprocess.run([python, "-I", "-B", "-c", script], cwd=install, env=env,
                                   capture_output=True, text=True, timeout=180)
     except (OSError, subprocess.TimeoutExpired) as e:
         raise RuntimeError(str(e)) from e
@@ -292,21 +313,32 @@ def run_tools_check(install):
     if done.returncode != 0 or not lines:
         err = done.stderr.strip().splitlines()
         raise RuntimeError(err[-1] if err else f"exit {done.returncode}")
+    return lines[-1]
+
+
+def behaviour(label, install, check, judge):
+    """'yes' when judge(check(install)) holds, else 'no'; a failed check is a 'no', never a failure."""
     try:
-        first, second = (int(n) for n in lines[-1].split())
+        seen = check(install)
+    except RuntimeError as e:
+        print(f"{label}: check failed: {e}", file=sys.stderr)
+        return "no"
+    return "yes" if judge(seen) else "no"
+
+
+def run_tools_check(install):
+    """(first generation, second generation), or raise RuntimeError saying why not."""
+    line = run_in_tree(install, TOOLS_CHECK)
+    try:
+        first, second = (int(n) for n in line.split())
     except ValueError:
-        raise RuntimeError(f"unexpected output: {lines[-1]}") from None
+        raise RuntimeError(f"unexpected output: {line}") from None
     return first, second
 
 
 def tools_once(install, check=run_tools_check):
     """'yes' when a second provider load left the registry's generation alone, else 'no'."""
-    try:
-        first, second = check(install)
-    except RuntimeError as e:
-        print(f"provider tools once: check failed: {e}", file=sys.stderr)
-        return "no"
-    return "yes" if first == second else "no"
+    return behaviour("provider tools once", install, check, lambda seen: seen[0] == seen[1])
 
 
 def patch_tools(path, install, verify=False, check=run_tools_check):
@@ -327,6 +359,144 @@ def patch_tools(path, install, verify=False, check=run_tools_check):
     write_new(path, source.replace(TOOLS_OLD, TOOLS_NEW))
     print("provider tools once: patched")
     py_compile.compile(path, doraise=True)
+
+
+# Patch 5. The key's import-time definition, after which _key() goes; every other read of
+# it (patch 1's line keeps the process key: it only asks whether a key exists at all); and
+# the query cache, which gets the key's identity.
+KEY_DEF_OLD = '''_OPENAI_API_KEY = (
+    _cfg("embedding_api_key")
+    or os.environ.get("MNEMOSYNE_EMBEDDING_API_KEY")
+    or os.environ.get("OPENAI_API_KEY", "")
+)
+'''
+KEY_MARK = "# Scoped key:"
+KEY_DEF_NEW = KEY_DEF_OLD + '''
+
+''' + KEY_MARK + ''' in a process that serves several profiles the key is the
+# current profile's, read on every call; in a one-profile process it is the one above.
+def _key() -> str:
+    """The embedding key for this call. Under profile multiplexing only the bound
+    profile's secrets count: never _cfg (it falls back to os.environ) nor the value
+    above, the process's own key. No profile bound: "" (no credentialed call)."""
+    try:
+        from agent.secret_scope import UnscopedSecretError, get_secret, is_multiplex_active
+    except ImportError:
+        return _OPENAI_API_KEY
+    if not is_multiplex_active():
+        return _OPENAI_API_KEY
+    try:
+        return (get_secret("MNEMOSYNE_EMBEDDING_API_KEY")
+                or get_secret("OPENAI_API_KEY")
+                or "")
+    except UnscopedSecretError:
+        return ""
+
+
+def _key_id(key: str) -> str:
+    """A short hash of the key for cache keys: the key itself is never stored there."""
+    import hashlib
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
+
+
+'''
+KEY_USES = (
+    '''        if _is_openrouter_url(base_url) and not _OPENAI_API_KEY:
+''',
+    '''    if not is_custom and not _OPENAI_API_KEY:
+''',
+    '''    if _OPENAI_API_KEY:
+        headers["Authorization"] = f"Bearer {_OPENAI_API_KEY}"
+''',
+    '''            if _OPENAI_API_KEY:
+                # Credentialed: refuse redirects''',
+    '''        return bool(_OPENAI_API_KEY)
+    return _FASTEMBED_AVAILABLE
+''',
+    '''    """Check if API-based embeddings are available."""
+    return bool(_OPENAI_API_KEY)
+''',
+)
+KEY_PAIRS = ((KEY_DEF_OLD, KEY_DEF_NEW),) + tuple(
+    (old, old.replace("_OPENAI_API_KEY", "_key()")) for old in KEY_USES) + (
+    ('''    return _embed_query_cached(_get_prefix("query") + text, _embedding_caps())
+''', '''    return _embed_query_cached(_get_prefix("query") + text, _embedding_caps(), _key_id(_key()))
+'''),
+    ('''def _embed_query_cached(prefixed: str, _caps: tuple = (0, 0)) -> Optional[np.ndarray]:
+''', '''def _embed_query_cached(prefixed: str, _caps: tuple = (0, 0), _key_hash: str = "") -> Optional[np.ndarray]:
+'''),
+)
+# Reads of the import-time key left once patched: its definition and _key()'s, and patch 1's
+# line. One more means upstream added a read this patch would leave on the process key.
+KEY_READS = KEY_DEF_NEW.count("_OPENAI_API_KEY") + 1
+
+
+def key_state(source):
+    """'yes' (patched once), 'no' (upstream as expected), or None (anything else)."""
+    n = source.count(KEY_MARK)
+    if (n == 1 and source.count("_OPENAI_API_KEY") == KEY_READS
+            and all(source.count(new) == 1 and source.count(old) == new.count(old) for old, new in KEY_PAIRS)):
+        return "yes"
+    if n == 0 and all(source.count(old) == 1 for old, _ in KEY_PAIRS):
+        unpatched = KEY_DEF_OLD.count("_OPENAI_API_KEY") + 1 + sum(o.count("_OPENAI_API_KEY") for o in KEY_USES)
+        if source.count("_OPENAI_API_KEY") == unpatched:
+            return "no"
+    return None
+
+
+def patch_key(source):
+    """(new source, message), or exit when the key's reads changed upstream."""
+    state = key_state(source)
+    if state == "yes":
+        return source, "scoped key: already patched"
+    if state == "no":
+        for old, new in KEY_PAIRS:
+            source = source.replace(old, new)
+        return source, "scoped key: patched"
+    sys.exit("the embedding key's reads changed upstream: read them and update this patch")
+
+
+# Run by the tree's own python with the tree as cwd and MNEMOSYNE_EMBEDDING_API_KEY=host in
+# the env: _key() with multiplexing off, on with no profile bound, and inside a profile bound
+# the way the gateway binds one (its .env holds the bot's key). Prints them as JSON.
+KEY_CHECK = '''
+import json, os, sys
+sys.path.insert(0, ".")
+from mnemosyne.core import embeddings
+if not hasattr(embeddings, "_key"):
+    print(json.dumps(None))
+    sys.exit(0)
+from agent.runtime_scope import bind_profile_scope
+from agent.secret_scope import set_multiplex_active
+home = os.path.join(os.environ["HERMES_HOME"], "profiles", "bot")
+os.makedirs(home)
+with open(os.path.join(home, ".env"), "w", encoding="utf-8") as f:
+    f.write("MNEMOSYNE_EMBEDDING_API_KEY=bot\\n")
+seen = [embeddings._key()]
+set_multiplex_active(True)
+try:
+    seen.append(embeddings._key())
+    with bind_profile_scope(home):
+        seen.append(embeddings._key())
+finally:
+    set_multiplex_active(False)
+print(json.dumps(seen))
+'''
+KEY_EXPECTED = ["host", "", "bot"]
+
+
+def run_key_check(install):
+    """What _key() gave in the three cases (None: the tree has no _key), or raise RuntimeError."""
+    line = run_in_tree(install, KEY_CHECK, {"MNEMOSYNE_EMBEDDING_API_KEY": "host"})
+    try:
+        return json.loads(line)
+    except ValueError:
+        raise RuntimeError(f"unexpected output: {line}") from None
+
+
+def scoped_key(install, check=run_key_check):
+    """'yes' when _key() gave the host key, "" and the bound key, else 'no'."""
+    return behaviour("scoped key", install, check, lambda seen: seen == KEY_EXPECTED)
 
 
 def patch_https(source):
@@ -354,7 +524,7 @@ def patch_lazy(source):
     sys.exit("the fastembed import changed upstream: read it and update this patch")
 
 
-def main(install, verify=False, tools_check=run_tools_check):
+def main(install, verify=False, tools_check=run_tools_check, key_check=run_key_check):
     found = glob.glob(os.path.join(
         install, ".venv/lib/python*/site-packages/mnemosyne/core/embeddings.py"))
     if len(found) != 1:
@@ -373,16 +543,20 @@ def main(install, verify=False, tools_check=run_tools_check):
         print("patched")
         # Not a failure: a tree from before patch 2 still works, only heavier.
         print("lazy fastembed: " + ("yes" if lazy_state(source) == "yes" else "no"))
+        # Not a failure either: from what the tree does, not from its text.
+        print("scoped key: " + scoped_key(install, key_check))
         patch_mcp(init_path, verify=True)
         patch_tools(hermes_path, install, verify=True, check=tools_check)
         return
-    # Both checked before anything is written: never half a patch.
+    # All checked before anything is written: never half a patch.
     patched, https_msg = patch_https(source)
     patched, lazy_msg = patch_lazy(patched)
+    patched, key_msg = patch_key(patched)
     if patched != source:
         write_new(path, patched)
     print(https_msg)
     print(lazy_msg)
+    print(key_msg)
     # Bots cannot write __pycache__.
     py_compile.compile(path, doraise=True)
     patch_mcp(init_path)
