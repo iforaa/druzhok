@@ -9,7 +9,9 @@ import shutil
 import sys
 import textwrap
 import tempfile
+import types
 import unittest
+from unittest import mock
 from contextlib import redirect_stderr, redirect_stdout
 
 SCRIPT = os.path.join(os.path.dirname(__file__), "..", "..", "..", "..", "ops", "patch-mnemosyne.py")
@@ -17,7 +19,13 @@ spec = importlib.util.spec_from_file_location("patch_mnemosyne", SCRIPT)
 patch = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(patch)
 
-UPSTREAM = '''np = object()  # numpy, upstream imports it in a try
+UPSTREAM = '''from __future__ import annotations
+
+import os
+from functools import lru_cache
+from typing import Optional
+
+np = object()  # numpy, upstream imports it in a try
 
 ''' + patch.LAZY_OLD + '''
 _FASTEMBED_AVAILABLE = _is_fastembed_available()
@@ -36,7 +44,63 @@ def _get_model():
     return _embedding_model
 
 
-_OPENAI_API_KEY = "k"
+def _cfg(key, default=None):
+    """Mnemosyne's config read: config, else os.environ (core/config.peek)."""
+    if key == "embedding_api_key":
+        return "k"
+    return default
+
+
+''' + patch.KEY_DEF_OLD + '''_OPENAI_BASE_URL = "https://openrouter.ai/api/v1"
+CALLS = []
+
+
+def _is_openrouter_url(base_url):
+    return "openrouter.ai" in base_url
+
+
+def _get_prefix(kind):
+    return ""
+
+
+def _embedding_caps():
+    return (0, 0)
+
+
+def _ensure_api_vectors(result, base_url, expected):
+    if result is None:
+''' + patch.KEY_USES[0] + '''            return "no key"
+        return "failed"
+    return None
+
+
+def _embed_api(texts):
+    base_url = _OPENAI_BASE_URL
+    is_custom = not _is_openrouter_url(base_url)
+''' + patch.KEY_USES[1] + '''        return None
+    headers = {}
+''' + patch.KEY_USES[2] + '''    for attempt in range(1):
+        if texts:
+''' + patch.KEY_USES[3] + ''' (Authorization would be forwarded).
+                return headers, "no redirects"
+    return headers, "redirects"
+
+
+def available():
+    if _OPENAI_BASE_URL:
+''' + patch.KEY_USES[4] + '''
+
+def available_api():
+''' + patch.KEY_USES[5] + '''
+
+def embed_query(text: str) -> Optional[np.ndarray]:
+    if not text:
+        return None
+''' + patch.KEY_PAIRS[-2][0] + '''
+
+@lru_cache(maxsize=512)
+''' + patch.KEY_PAIRS[-1][0] + '''    CALLS.append(prefixed)
+    return _embed_api([prefixed])
 
 
 def _refuses(base_url):
@@ -46,6 +110,17 @@ def _refuses(base_url):
 def other():
     return 1
 '''
+
+
+def scoped(seen=None):
+    """A fake of the --verify key check: what _key() gave in its three cases."""
+    return lambda install: patch.KEY_EXPECTED if seen is None else seen
+
+
+def keyed(text):
+    for old, new in patch.KEY_PAIRS:
+        text = text.replace(old, new)
+    return text
 
 
 def lazy(text):
@@ -72,10 +147,10 @@ class PatchMnemosyneTest(unittest.TestCase):
         with open(self.path, encoding="utf-8") as f:
             return f.read()
 
-    def run_script(self, verify=False):
+    def run_script(self, verify=False, key_check=None):
         out = io.StringIO()
         with redirect_stdout(out):
-            patch.main(self.dir, verify=verify)
+            patch.main(self.dir, verify=verify, key_check=key_check or scoped())
         return out.getvalue().strip()
 
     def https_line(self, verify=False):
@@ -99,7 +174,7 @@ class PatchMnemosyneTest(unittest.TestCase):
         text = self.read()
         self.assertEqual(patch.marks(text), 1)
         self.assertNotIn(patch.PREV, text)
-        self.assertEqual(text, lazy(UPSTREAM.replace(patch.OLD, patch.NEW)))
+        self.assertEqual(text, keyed(lazy(UPSTREAM.replace(patch.OLD, patch.NEW))))
 
     def test_the_named_wording_is_upgraded_in_place_and_verifies_either_way(self):
         self.write(UPSTREAM.replace(patch.OLD, patch.NAMED))
@@ -107,7 +182,7 @@ class PatchMnemosyneTest(unittest.TestCase):
         self.assertEqual(self.https_line(verify=True), "patched")
         self.assertEqual(self.https_line(), "patched (was the old wording)")
         text = self.read()
-        self.assertEqual(text, lazy(UPSTREAM.replace(patch.OLD, patch.NEW)))
+        self.assertEqual(text, keyed(lazy(UPSTREAM.replace(patch.OLD, patch.NEW))))
         self.assertNotIn("druzhok", text.lower())
         self.assertEqual(self.https_line(verify=True), "patched")
         self.assertEqual(self.https_line(), "already patched")
@@ -185,29 +260,30 @@ class PatchMnemosyneTest(unittest.TestCase):
 
     def test_upstream_gets_both_patches_and_verify_says_lazy(self):
         self.write(UPSTREAM)
-        self.assertEqual(self.run_script(), "patched\nlazy fastembed: patched")
+        self.assertEqual(self.run_script(), "patched\nlazy fastembed: patched\nscoped key: patched")
         text = self.read()
-        self.assertEqual(text, lazy(UPSTREAM.replace(patch.OLD, patch.NEW)))
+        self.assertEqual(text, keyed(lazy(UPSTREAM.replace(patch.OLD, patch.NEW))))
         self.assertEqual(text.count(patch.LAZY_MARK), 1)
         self.assertEqual(patch.marks(text), 1)
         self.assertNotIn("druzhok", text.lower())
-        self.assertEqual(self.run_script(verify=True), "patched\nlazy fastembed: yes")
-        self.assertEqual(self.run_script(), "already patched\nlazy fastembed: already patched")
+        self.assertEqual(self.run_script(verify=True), "patched\nlazy fastembed: yes\nscoped key: yes")
+        self.assertEqual(self.run_script(), "already patched\nlazy fastembed: already patched\nscoped key: already patched")
         self.assertEqual(self.read(), text)
 
     def test_https_only_gets_the_lazy_patch(self):
         self.write(UPSTREAM.replace(patch.OLD, patch.NEW))
         # A tree patched before this patch existed still verifies, and says so.
-        self.assertEqual(self.run_script(verify=True), "patched\nlazy fastembed: no")
-        self.assertEqual(self.run_script(), "already patched\nlazy fastembed: patched")
-        self.assertEqual(self.read(), lazy(UPSTREAM.replace(patch.OLD, patch.NEW)))
+        self.assertEqual(self.run_script(verify=True, key_check=scoped([])),
+                         "patched\nlazy fastembed: no\nscoped key: no")
+        self.assertEqual(self.run_script(), "already patched\nlazy fastembed: patched\nscoped key: patched")
+        self.assertEqual(self.read(), keyed(lazy(UPSTREAM.replace(patch.OLD, patch.NEW))))
 
     def test_lazy_only_gets_the_https_patch(self):
         self.write(lazy(UPSTREAM))
         with self.assertRaises(SystemExit):
             self.run_script(verify=True)
-        self.assertEqual(self.run_script(), "patched\nlazy fastembed: already patched")
-        self.assertEqual(self.read(), lazy(UPSTREAM.replace(patch.OLD, patch.NEW)))
+        self.assertEqual(self.run_script(), "patched\nlazy fastembed: already patched\nscoped key: patched")
+        self.assertEqual(self.read(), keyed(lazy(UPSTREAM.replace(patch.OLD, patch.NEW))))
 
     def test_lazy_twice_is_refused_and_nothing_is_written(self):
         twice = lazy(UPSTREAM).replace(patch.LAZY_NEW, patch.LAZY_NEW + patch.LAZY_NEW)
@@ -217,7 +293,7 @@ class PatchMnemosyneTest(unittest.TestCase):
         self.assertEqual(self.read(), twice)
         # --verify still judges only the https patch.
         self.write(twice.replace(patch.OLD, patch.NEW))
-        self.assertEqual(self.run_script(verify=True), "patched\nlazy fastembed: no")
+        self.assertEqual(self.run_script(verify=True), "patched\nlazy fastembed: no\nscoped key: yes")
 
     def test_https_twice_is_refused_and_the_lazy_patch_is_not_written(self):
         twice = UPSTREAM.replace(patch.OLD, patch.PREV.replace(patch.OLD, patch.NEW))
@@ -299,6 +375,290 @@ class PatchMnemosyneTest(unittest.TestCase):
         self.assertFalse(mod._is_fastembed_available())
 
 
+# Hermes's agent.secret_scope, as far as _key() and the --verify check use it: a process
+# flag for multiplexing, a context-local bound scope, a raise when multiplexing reads with
+# none bound, os.environ only when multiplexing is off.
+FAKE_SECRET_SCOPE = '''import os
+from contextvars import ContextVar
+
+_ACTIVE = False
+_SCOPE = ContextVar("_SCOPE", default=None)
+
+
+class UnscopedSecretError(RuntimeError):
+    pass
+
+
+def set_multiplex_active(active):
+    global _ACTIVE
+    _ACTIVE = bool(active)
+
+
+def is_multiplex_active():
+    return _ACTIVE
+
+
+def get_secret(name, default=None):
+    scope = _SCOPE.get()
+    if scope is not None:
+        val = scope.get(name)
+        if val is not None:
+            return val
+        return default if _ACTIVE else os.environ.get(name, default)
+    if _ACTIVE:
+        raise UnscopedSecretError(name)
+    return os.environ.get(name, default)
+'''
+FAKE_RUNTIME_SCOPE = '''import os
+from contextlib import contextmanager
+
+from agent.secret_scope import _SCOPE
+
+
+@contextmanager
+def bind_profile_scope(home):
+    with open(os.path.join(home, ".env"), encoding="utf-8") as f:
+        secrets = dict(line.strip().split("=", 1) for line in f if "=" in line)
+    token = _SCOPE.set(secrets)
+    try:
+        yield
+    finally:
+        _SCOPE.reset(token)
+'''
+
+
+class PatchMnemosyneKeyTest(unittest.TestCase):
+    """Patch 5: the embedding key read per call, from the bound profile under multiplexing."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        pkg = os.path.join(self.dir, ".venv/lib/python3.14/site-packages/mnemosyne/core")
+        os.makedirs(pkg)
+        self.path = os.path.join(pkg, "embeddings.py")
+        self.write(UPSTREAM)
+
+    def tearDown(self):
+        shutil.rmtree(self.dir)
+
+    def write(self, text):
+        with open(self.path, "w", encoding="utf-8") as f:
+            f.write(text)
+
+    def read(self):
+        with open(self.path, encoding="utf-8") as f:
+            return f.read()
+
+    def run_script(self, verify=False, key_check=None):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            patch.main(self.dir, verify=verify, key_check=key_check or scoped())
+        return out.getvalue().strip().splitlines()
+
+    def hermes(self, importable=True):
+        """Install a fake agent.secret_scope in sys.modules (None entries: not importable)."""
+        saved = {name: sys.modules.get(name) for name in ("agent", "agent.secret_scope")}
+
+        def restore():
+            for name, mod in saved.items():
+                if mod is None:
+                    sys.modules.pop(name, None)
+                else:
+                    sys.modules[name] = mod
+        self.addCleanup(restore)
+        if not importable:
+            sys.modules["agent"] = None
+            sys.modules["agent.secret_scope"] = None
+            return None
+        agent = types.ModuleType("agent")
+        agent.__path__ = []
+        scope = types.ModuleType("agent.secret_scope")
+        exec(FAKE_SECRET_SCOPE, scope.__dict__)
+        agent.secret_scope = scope
+        sys.modules["agent"] = agent
+        sys.modules["agent.secret_scope"] = scope
+        self.addCleanup(scope.set_multiplex_active, False)
+        return scope
+
+    def load(self):
+        """The patched fake upstream, executed: its import-time key is "k" (from _cfg)."""
+        self.run_script()
+        ns = {}
+        exec(compile(self.read(), self.path, "exec"), ns)
+        return ns
+
+    def bound(self, scope, secrets):
+        token = scope._SCOPE.set(secrets)
+        self.addCleanup(scope._SCOPE.reset, token)
+
+    def test_upstream_is_patched_once_and_a_rerun_changes_nothing(self):
+        self.assertEqual(patch.key_state(UPSTREAM), "no")
+        self.assertIn("scoped key: patched", self.run_script())
+        text = self.read()
+        self.assertEqual(text, keyed(lazy(UPSTREAM.replace(patch.OLD, patch.NEW))))
+        self.assertEqual(text.count(patch.KEY_MARK), 1)
+        self.assertEqual(patch.key_state(text), "yes")
+        self.assertNotIn("druzhok", text.lower())
+        self.assertIn("scoped key: already patched", self.run_script())
+        self.assertEqual(self.read(), text)
+
+    def test_patch_1s_line_is_left_byte_identical_and_still_verifies(self):
+        line = '    return bool(_OPENAI_API_KEY) and not base_url.startswith("https://")\n'
+        self.assertIn(line, patch.OLD)
+        self.run_script()
+        text = self.read()
+        self.assertEqual(text.count(line), 1)
+        self.assertIn(patch.NEW, text)
+        self.assertEqual(patch.patch_https(text), (text, "already patched"))
+        self.assertEqual(self.run_script(verify=True)[0], "patched")
+
+    def test_a_changed_doubled_or_new_read_is_refused_and_nothing_is_written(self):
+        cases = [UPSTREAM.replace(old, old[:-1] + "  " + old[-1:]) for old, _ in patch.KEY_PAIRS]
+        cases.append(UPSTREAM + "\n\ndef again():\n" + patch.KEY_USES[1] + "        pass\n")
+        cases.append(UPSTREAM + "\n\ndef more():\n    return _OPENAI_API_KEY\n")
+        # Patched twice: two _key() definitions.
+        once = keyed(UPSTREAM)
+        cases.append(once.replace(patch.KEY_DEF_NEW, patch.KEY_DEF_NEW + patch.KEY_DEF_NEW[len(patch.KEY_DEF_OLD):]))
+        # Half patched: one read left on the import-time key.
+        cases.append(once.replace(patch.KEY_PAIRS[2][1], patch.KEY_PAIRS[2][0]))
+        for text in cases:
+            self.assertNotEqual(text, UPSTREAM)
+            self.write(text)
+            with self.assertRaises(SystemExit) as cm:
+                self.run_script()
+            self.assertIn("embedding key's reads changed upstream", str(cm.exception))
+            # Patches 1 and 2 were not written either.
+            self.assertEqual(self.read(), text)
+
+    def test_hard_linked_copies_are_never_changed(self):
+        cache = os.path.join(self.dir, "cache-embeddings.py")
+        os.link(self.path, cache)
+        self.run_script()
+        with open(cache, encoding="utf-8") as f:
+            self.assertEqual(f.read(), UPSTREAM)
+        self.assertIn(patch.KEY_MARK, self.read())
+        self.assertEqual(os.stat(self.path).st_nlink, 1)
+
+    def test_multiplex_off_gives_the_import_time_key(self):
+        scope = self.hermes()
+        ns = self.load()
+        with mock.patch.dict(os.environ, {"MNEMOSYNE_EMBEDDING_API_KEY": "env"}):
+            self.assertEqual(ns["_key"](), "k")
+            self.bound(scope, {"MNEMOSYNE_EMBEDDING_API_KEY": "bot"})
+            self.assertEqual(ns["_key"](), "k")
+
+    def test_no_hermes_gives_the_import_time_key(self):
+        self.hermes(importable=False)
+        ns = self.load()
+        self.assertEqual(ns["_key"](), "k")
+        self.assertTrue(ns["available_api"]())
+
+    def test_multiplex_with_a_bound_profile_gives_its_key_in_order(self):
+        scope = self.hermes()
+        ns = self.load()
+        scope.set_multiplex_active(True)
+        self.bound(scope, {"MNEMOSYNE_EMBEDDING_API_KEY": "bot", "OPENAI_API_KEY": "bot-openai"})
+        self.assertEqual(ns["_key"](), "bot")
+        scope._SCOPE.set({"OPENAI_API_KEY": "bot-openai"})
+        self.assertEqual(ns["_key"](), "bot-openai")
+        self.assertEqual(ns["_embed_api"](["x"]),
+                         ({"Authorization": "Bearer bot-openai"}, "no redirects"))
+
+    def test_multiplex_with_no_profile_bound_gives_no_key(self):
+        scope = self.hermes()
+        ns = self.load()
+        scope.set_multiplex_active(True)
+        self.assertEqual(ns["_key"](), "")
+        self.assertFalse(ns["available_api"]())
+        self.assertFalse(ns["available"]())
+        self.assertIsNone(ns["_embed_api"](["x"]))
+        self.assertEqual(ns["_ensure_api_vectors"](None, "https://openrouter.ai/api/v1", 1), "no key")
+
+    def test_multiplex_never_returns_the_host_key_from_the_environment(self):
+        scope = self.hermes()
+        ns = self.load()
+        scope.set_multiplex_active(True)
+        with mock.patch.dict(os.environ, {"MNEMOSYNE_EMBEDDING_API_KEY": "host", "OPENAI_API_KEY": "host"}):
+            self.bound(scope, {})
+            self.assertEqual(ns["_key"](), "")
+            scope._SCOPE.set({"OPENAI_API_KEY": "bot"})
+            self.assertEqual(ns["_key"](), "bot")
+
+    def test_the_query_cache_is_keyed_by_the_key_never_holding_it(self):
+        scope = self.hermes()
+        ns = self.load()
+        scope.set_multiplex_active(True)
+        self.bound(scope, {"MNEMOSYNE_EMBEDDING_API_KEY": "bot-a"})
+        a = ns["embed_query"]("q")
+        self.assertEqual(ns["embed_query"]("q"), a)
+        self.assertEqual(len(ns["CALLS"]), 1)
+        scope._SCOPE.set({"MNEMOSYNE_EMBEDDING_API_KEY": "bot-b"})
+        b = ns["embed_query"]("q")
+        self.assertEqual(len(ns["CALLS"]), 2)
+        self.assertEqual(a[0], {"Authorization": "Bearer bot-a"})
+        self.assertEqual(b[0], {"Authorization": "Bearer bot-b"})
+        scope._SCOPE.set({"MNEMOSYNE_EMBEDDING_API_KEY": "bot-a"})
+        self.assertEqual(ns["embed_query"]("q"), a)
+        self.assertEqual(len(ns["CALLS"]), 2)
+        key_id = ns["_key_id"]("bot-a")
+        self.assertEqual(len(key_id), 16)
+        self.assertNotIn("bot-a", key_id)
+        self.assertNotEqual(key_id, ns["_key_id"]("bot-b"))
+
+    def test_verify_says_yes_only_for_the_three_expected_keys_and_never_fails(self):
+        self.run_script()
+        self.assertEqual(self.run_script(verify=True)[:3], ["patched", "lazy fastembed: yes", "scoped key: yes"])
+        for seen in (None, ["host", "host", "bot"], ["host", "", "host"], ["k", "", "bot"]):
+            self.assertEqual(self.run_script(verify=True, key_check=lambda i, s=seen: s)[2], "scoped key: no")
+        err = io.StringIO()
+
+        def broken(install):
+            raise RuntimeError("no python")
+        with redirect_stderr(err):
+            self.assertEqual(self.run_script(verify=True, key_check=broken)[2], "scoped key: no")
+        self.assertIn("no python", err.getvalue())
+        # Patch 1's rule alone decides the exit: an unpatched key still verifies.
+        self.write(lazy(UPSTREAM.replace(patch.OLD, patch.NEW)))
+        self.assertEqual(self.run_script(verify=True, key_check=lambda i: None)[:3],
+                         ["patched", "lazy fastembed: yes", "scoped key: no"])
+
+    def fake_tree(self, patched=True):
+        """A tree the real check can run: the fake upstream as mnemosyne.core.embeddings and
+        Hermes's two scope modules, at the tree's root, and the test's python as its own."""
+        source = keyed(UPSTREAM) if patched else UPSTREAM
+        files = {"mnemosyne/__init__.py": "", "mnemosyne/core/__init__.py": "",
+                 "mnemosyne/core/embeddings.py": source, "agent/__init__.py": "",
+                 "agent/secret_scope.py": FAKE_SECRET_SCOPE, "agent/runtime_scope.py": FAKE_RUNTIME_SCOPE}
+        for rel, text in files.items():
+            os.makedirs(os.path.join(self.dir, os.path.dirname(rel)), exist_ok=True)
+            with open(os.path.join(self.dir, rel), "w", encoding="utf-8") as f:
+                f.write(text)
+        python = os.path.join(self.dir, ".venv/bin/python")
+        os.makedirs(os.path.dirname(python), exist_ok=True)
+        if not os.path.lexists(python):
+            os.symlink(sys.executable, python)
+
+    def test_the_real_check_runs_the_trees_python(self):
+        # The fake's import-time key comes from _cfg ("k"), not from the env the check sets.
+        self.fake_tree()
+        self.assertEqual(patch.run_key_check(self.dir), ["k", "", "bot"])
+        self.assertEqual(patch.scoped_key(self.dir), "no")
+        emb = os.path.join(self.dir, "mnemosyne/core/embeddings.py")
+        with open(emb, encoding="utf-8") as f:
+            text = f.read()
+        with open(emb, "w", encoding="utf-8") as f:
+            f.write(text.replace('return "k"', 'return os.environ.get("MNEMOSYNE_EMBEDDING_API_KEY")'))
+        self.assertEqual(patch.run_key_check(self.dir), patch.KEY_EXPECTED)
+        self.assertEqual(patch.scoped_key(self.dir), "yes")
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "mnemosyne/core/__pycache__")))
+        self.fake_tree(patched=False)
+        self.assertIsNone(patch.run_key_check(self.dir))
+        os.remove(os.path.join(self.dir, ".venv/bin/python"))
+        with self.assertRaises(RuntimeError):
+            patch.run_key_check(self.dir)
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(patch.scoped_key(self.dir), "no")
+
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -342,7 +702,7 @@ class PatchMnemosyneMcpTest(unittest.TestCase):
     def run_script(self, verify=False):
         out = io.StringIO()
         with redirect_stdout(out):
-            patch.main(self.dir, verify=verify)
+            patch.main(self.dir, verify=verify, key_check=scoped())
         return out.getvalue().strip().splitlines()
 
     def test_upstream_is_patched_once_and_verifies(self):
@@ -512,7 +872,8 @@ class PatchMnemosyneToolsTest(unittest.TestCase):
     def run_script(self, verify=False, check=None):
         out = io.StringIO()
         with redirect_stdout(out):
-            patch.main(self.dir, verify=verify, tools_check=check or self.fake_check((1, 1)))
+            patch.main(self.dir, verify=verify, tools_check=check or self.fake_check((1, 1)),
+                       key_check=scoped())
         return out.getvalue().strip().splitlines()
 
     def register(self, ctx):
