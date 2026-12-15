@@ -530,6 +530,28 @@ class PatchMnemosyneToolsTest(unittest.TestCase):
         self.assertEqual(self.read(), text)
         self.assertEqual(self.checks, [])
 
+    def test_hard_linked_copies_are_never_changed(self):
+        # uv hardlinks every venv's files from its cache: patching one tree must not patch the others.
+        emb = os.path.join(self.site, "mnemosyne/core/embeddings.py")
+        with open(emb, "w", encoding="utf-8") as f:
+            f.write(UPSTREAM)
+        init_mnemo = os.path.join(self.site, "mnemosyne/__init__.py")
+        cache = os.path.join(self.dir, "cache")
+        os.makedirs(cache)
+        links = {}
+        for path in (emb, self.init):
+            link = os.path.join(cache, os.path.basename(os.path.dirname(path)) + "-" + os.path.basename(path))
+            os.link(path, link)
+            with open(link, encoding="utf-8") as f:
+                links[link] = f.read()
+        self.run_script()
+        for link, before in links.items():
+            with open(link, encoding="utf-8") as f:
+                self.assertEqual(f.read(), before, link)
+        self.assertIn(patch.TOOLS_MARK, self.read())
+        self.assertEqual(os.stat(self.init).st_nlink, 1)
+        self.assertFalse(os.path.exists(init_mnemo))
+
     def test_a_missing_or_doubled_anchor_is_refused_and_nothing_is_written(self):
         missing = HERMES_UPSTREAM.replace("provider.get_tool_schemas()", "provider.tool_schemas()")
         doubled = HERMES_UPSTREAM + "\n\ndef again(ctx, provider):\n" + patch.TOOLS_OLD + "        pass\n"
