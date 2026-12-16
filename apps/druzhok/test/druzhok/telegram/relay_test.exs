@@ -523,5 +523,79 @@ defmodule Druzhok.Telegram.RelayTest do
       # The waking cap allows repeated attempts without the normal backoff.
       assert eventually(fn -> Inbox.next_pending(inst.id).attempts >= 5 end)
     end
+
+    defp slow_backoff do
+      Application.put_env(
+        :druzhok,
+        :telegram_relay,
+        Keyword.merge(Application.get_env(:druzhok, :telegram_relay),
+          backoff_min_ms: 5_000,
+          backoff_max_ms: 30_000,
+          waking_backoff_ms: 5_000
+        )
+      )
+    end
+
+    test "ready sends a row waiting out a retry at once; notify does not", %{bypass: bypass, inst: inst, seen: seen} do
+      slow_backoff()
+      Bypass.down(bypass)
+      enqueue(inst, [1])
+      Relay.notify(inst.id)
+      assert eventually(fn -> Inbox.next_pending(inst.id).attempts == 1 end)
+
+      Bypass.up(bypass)
+      ptb(bypass, inst, seen)
+      Relay.notify(inst.id)
+      Process.sleep(300)
+      assert seen(seen) == []
+
+      Relay.ready(inst.id)
+      assert eventually(fn -> seen(seen) == [1] end, 20)
+    end
+
+    test "ready during a POST in flight: its failed retry goes at once, the next waits", %{bypass: bypass, inst: inst} do
+      slow_backoff()
+      test = self()
+      {:ok, calls} = Agent.start_link(fn -> 0 end)
+
+      Bypass.stub(bypass, "POST", "/telegram/webhook/#{inst.name}", fn conn ->
+        n = Agent.get_and_update(calls, &{&1 + 1, &1 + 1})
+        send(test, {:posting, n})
+        if n == 1, do: Process.sleep(300)
+        Plug.Conn.resp(conn, 503, "")
+      end)
+
+      enqueue(inst, [1])
+      Relay.notify(inst.id)
+      assert_receive {:posting, 1}, 2_000
+      Relay.ready(inst.id)
+      # The first 503 retries at once (the ready note), the second waits its backoff.
+      assert_receive {:posting, 2}, 1_000
+      refute_receive {:posting, 3}, 700
+    end
+
+    test "ready never loops on a bot that keeps refusing", %{bypass: bypass, inst: inst} do
+      slow_backoff()
+      Bypass.down(bypass)
+      enqueue(inst, [1])
+      Relay.ready(inst.id)
+      # The worker's own first try and the ready one, then the 5 s backoff.
+      assert eventually(fn -> Inbox.next_pending(inst.id).attempts >= 1 end)
+      Process.sleep(300)
+      n = Inbox.next_pending(inst.id).attempts
+      assert n <= 2
+      Process.sleep(500)
+      assert Inbox.next_pending(inst.id).attempts == n
+    end
+
+    test "ready keeps every pause", %{bypass: bypass, inst: inst, seen: seen} do
+      ptb(bypass, inst, seen)
+      Webhook.pause(inst.id, :wrong_owner, 30)
+      enqueue(inst, [1])
+      Relay.ready(inst.id)
+      Process.sleep(200)
+      assert seen(seen) == []
+      assert Relay.ready(-1) == :ok
+    end
   end
 end
