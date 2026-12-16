@@ -91,6 +91,9 @@ defmodule DruzhokWebWeb.TelegramWebhookController do
       :ok ->
         stored.()
         Relay.notify(instance.id)
+        # Queue mode: a sleeping bot's wake waits for the scheduler's next
+        # look at the line; bring it forward (a no-op outside queue mode).
+        if wakes and instance.sleeping, do: Druzhok.Lifecycle.Scheduler.hurry()
         retry_cabinet_button(instance, update)
         Druzhok.Music.Recordings.note(instance, update)
         send_resp(conn, 200, "")

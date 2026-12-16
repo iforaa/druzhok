@@ -500,6 +500,55 @@ defmodule Druzhok.Runtime.HermesTest do
       assert content =~ ~r/^  systemd_watchdog_seconds: 60$/m
       assert content =~ ~r/^  other: 1$/m
     end
+
+    @tag :tmp_dir
+    test "the boot settle pause is off whatever the config held, once", %{tmp_dir: tmp_dir} do
+      path = Path.join(tmp_dir, "config.yaml")
+
+      for start <- [
+            "model:\n  default: \"x\"\n",
+            "gateway:\n  systemd_watchdog_seconds: 60\n",
+            "gateway:\n  boot_settle_seconds: 1.0\n  other: 1\n"
+          ] do
+        File.write!(path, start)
+        inst = %{name: "b", model: "x", tenant_key: "k"}
+        assert :ok = Hermes.sync_config(inst, tmp_dir)
+        assert :ok = Hermes.sync_config(inst, tmp_dir)
+        content = File.read!(path)
+        assert length(Regex.scan(~r/^  boot_settle_seconds: 0$/m, content)) == 1
+        gateway = YamlElixir.read_from_string!(content)["gateway"]
+        assert gateway["boot_settle_seconds"] == 0
+        assert gateway["systemd_watchdog_seconds"] == 60
+      end
+    end
+
+    @tag :tmp_dir
+    test "a block indented by four keeps its indent and stays valid", %{tmp_dir: tmp_dir} do
+      path = Path.join(tmp_dir, "config.yaml")
+      File.write!(path, "gateway:\n    systemd_watchdog_seconds: 0\n    other: 1\nmodel:\n  default: x\n")
+      assert :ok = Hermes.sync_config(%{name: "b", model: "x", tenant_key: "k"}, tmp_dir)
+      cfg = YamlElixir.read_from_string!(File.read!(path))
+
+      assert cfg["gateway"] == %{
+               "systemd_watchdog_seconds" => 60,
+               "boot_settle_seconds" => 0,
+               "other" => 1
+             }
+    end
+
+    @tag :tmp_dir
+    test "a flow-mapped gateway is left alone", %{tmp_dir: tmp_dir} do
+      path = Path.join(tmp_dir, "config.yaml")
+      File.write!(path, "gateway: {other: 1}\n")
+      assert :ok = Hermes.sync_config(%{name: "b", model: "x", tenant_key: "k"}, tmp_dir)
+      assert File.read!(path) =~ ~r/^gateway: \{other: 1\}$/m
+      assert length(Regex.scan(~r/^gateway:/m, File.read!(path))) == 1
+    end
+
+    test "a new bot's seed has it" do
+      gateway = YamlElixir.read_from_string!(Hermes.build_config_yaml(@instance))["gateway"]
+      assert gateway == %{"systemd_watchdog_seconds" => 60, "boot_settle_seconds" => 0}
+    end
   end
 
   describe "sync_config/2 — the host-events plugin" do
@@ -645,6 +694,7 @@ defmodule Druzhok.Runtime.HermesTest do
       assert plugins["entries"]["host-events"]["allow_gateway_injection"] == true
       refute "platforms/telegram" in plugins["disabled"]
       assert plugins["auto_update_check_hours"] == 0
+      assert plugins["catalog_recovery"] == false
       assert YamlElixir.read_from_string!(Hermes.build_config_yaml(@instance))["dashboard"] == %{
                "warm_on_start" => false
              }
@@ -656,6 +706,7 @@ defmodule Druzhok.Runtime.HermesTest do
       start = """
       plugins:
         auto_update_check_hours: 24
+        catalog_recovery: true
         other_key: x
       dashboard:
         warm_on_start: true
@@ -665,6 +716,7 @@ defmodule Druzhok.Runtime.HermesTest do
       plugins = plugins_after(tmp_dir, start)
       cfg = YamlElixir.read_from_string!(File.read!(Path.join(tmp_dir, "config.yaml")))
       assert plugins["auto_update_check_hours"] == 0
+      assert plugins["catalog_recovery"] == false
       assert plugins["other_key"] == "x"
       assert plugins["disabled"] == @all_disabled
       assert cfg["dashboard"] == %{"warm_on_start" => false, "theme" => "dark"}
@@ -688,6 +740,7 @@ defmodule Druzhok.Runtime.HermesTest do
       plugins = plugins_after(tmp_dir, start)
       cfg = YamlElixir.read_from_string!(File.read!(Path.join(tmp_dir, "config.yaml")))
       assert plugins["auto_update_check_hours"] == 0
+      assert plugins["catalog_recovery"] == false
       assert plugins["disabled"] == @all_disabled
       assert cfg["dashboard"] == %{"warm_on_start" => false}
     end

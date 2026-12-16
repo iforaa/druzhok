@@ -30,7 +30,8 @@ Always use `/my-commit` for committing changes.
   running unit, stop, delete, sleep, `druzhok-ctl`, systemd's `Restart=always`.
 - **Queue mode** (Settings `bot_slots`, unset = off and everything above holds as written): at most `bot_slots` bots hold a slot
   (row active, not deleting, not sleeping, counted together with live `hermes@*` units). One `Lifecycle.Scheduler` keeps a line
-  computed from live data (oldest waking update, due reminder, or first seen) and grants wakes from its head, up to
+  computed from live data (oldest waking update, due reminder, or first seen) and grants wakes from its head (on its 2 s tick, brought
+forward by `Scheduler.hurry/0` when the webhook stores a waking update for a sleeping bot: no sooner than 200 ms after the last pass, a full tick after a dropped grant), up to
   `start_concurrency` in flight, each counted again (with the row write that makes it a holder) under StartGate's admission lock; asleep controllers never wake on their own and stop reading their unit every 30 s (a once-a-minute sweep catches hand
   starts). `BotManager.start` of a stopped bot writes `sleeping` too, so it waits in the line. When the line waits and slots are full,
   one awake bot is switched out (`switch_action`): quiet after 60 s, else at the end of its `slice_minutes` (5, +3 while chatting);
@@ -252,7 +253,9 @@ matches) and every other bundled platform but telegram (`@disabled_plugins`, 20 
 platform at gateway start otherwise, ~25 MB of discord.py/slack_bolt and ~6 MB of the rest a bot never uses.
 The same merge rules as `enabled` (missing entries added, others kept, a flow mapping left alone); new bots get it in the seed.
 Host policy on every start, as `allow_gateway_injection`: `plugins.auto_update_check_hours: 0` (no plugin-update check) and
-`dashboard.warm_on_start: false` (the web dashboard is built on its first request, not after READY, on a fork that reads the key; older trees ignore it).
+`dashboard.warm_on_start: false` (the web dashboard is built on its first request, not after READY, on a fork that reads the key; older trees ignore it),
+`plugins.catalog_recovery: false` (no catalog plugin recovery at gateway start or agent build, and no parse of the in-tree catalog: 1-3 s of a wake;
+`hermes plugins` by hand unchanged) and `gateway.boot_settle_seconds: 0` (no fixed 1 s pause after the adapters connect); both read by the fork from wake-speed, older trees ignore them.
 Only models whose catalogue entry has `reference: true` (Mureka) are listed and accepted. A song «по записи» (`reference` 1–3, lyrics
 required, webhook bots only): the webhook keeps the owner's last 3 private voice/audio/audio-document messages per bot
 (`Druzhok.Music.Recordings`, ETS, by `message_id`, 2 h, lost on restart); the row keeps `reference_file_id`/`reference_message_id`, the

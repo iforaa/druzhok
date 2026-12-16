@@ -359,16 +359,17 @@ defmodule Druzhok.Runtime.Hermes do
   # unit times out on start. 60s heartbeats vs WatchdogSec=120.
   @systemd_watchdog_seconds 60
 
+  # Host policy too: `boot_settle_seconds: 0` drops hermes's fixed 1 s pause
+  # after the adapters connect (it helps Discord threads; bots run Telegram
+  # only), so a wake is ready, and answers, a second sooner. A hermes without
+  # the key (fork before wake-speed) ignores it and pauses as before.
+  @boot_settle_seconds "0"
+
   defp sync_gateway_block(content) do
-    sync_yaml_block(content, "gateway",
-      upsert:
-        &upsert_indented_line(
-          &1,
-          "systemd_watchdog_seconds",
-          to_string(@systemd_watchdog_seconds)
-        ),
-      default: "gateway:\n  systemd_watchdog_seconds: #{@systemd_watchdog_seconds}"
-    )
+    put_block(content, "gateway", [
+      {"systemd_watchdog_seconds", to_string(@systemd_watchdog_seconds)},
+      {"boot_settle_seconds", @boot_settle_seconds}
+    ])
   end
 
   # Hermes wraps cron deliveries in an English "Cronjob Response: <name>
@@ -1060,7 +1061,10 @@ defmodule Druzhok.Runtime.Hermes do
   # plugin source anyway), and a hermes that reads it first skips importing the
   # plugin manager. `dashboard.warm_on_start: false` keeps the web dashboard
   # unbuilt until its first request (~25 MB at idle); a hermes without the key
-  # ignores it.
+  # ignores it. `catalog_recovery: false` skips the catalog plugin recovery a
+  # gateway runs at start (installs for features that left core and catalog
+  # platforms; bots download nothing) and its parse of ~3,000 catalog files,
+  # 1-3 s of every wake; a hermes without the key ignores it.
   @plugin_update_check_hours "0"
 
   defp sync_plugins_block(content) do
@@ -1074,6 +1078,7 @@ defmodule Druzhok.Runtime.Hermes do
 
     put_block(content, "plugins", [
       {"auto_update_check_hours", @plugin_update_check_hours},
+      {"catalog_recovery", "false"},
       {"entries", {:merge, [{@host_events_plugin, {:merge, [{"allow_gateway_injection", "true"}]}}]}}
     ])
   end
@@ -1580,6 +1585,7 @@ defmodule Druzhok.Runtime.Hermes do
       disabled:
     #{Enum.map_join(@disabled_plugins, "\n", &("  - " <> &1))}
       auto_update_check_hours: #{@plugin_update_check_hours}
+      catalog_recovery: false
       entries:
         host-events:
           allow_gateway_injection: true
@@ -1591,6 +1597,7 @@ defmodule Druzhok.Runtime.Hermes do
 
     gateway:
       systemd_watchdog_seconds: #{@systemd_watchdog_seconds}
+      boot_settle_seconds: #{@boot_settle_seconds}
     """
   end
 end

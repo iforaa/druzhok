@@ -221,6 +221,84 @@ defmodule Druzhok.LifecycleQueueTest do
     end
   end
 
+  describe "hurry" do
+    # The tick is a minute off, so only a hurry can bring the next pass.
+    setup do
+      env(queue_tick_ms: 60_000)
+      # The 30 ms tick pending at the change fires once more; after it, a minute.
+      Process.sleep(100)
+      :ok
+    end
+
+    test "an update for a sleeping bot is granted at once, not on the next tick", %{root: root} do
+      a = asleep(root)
+      msg(a, 1)
+      poke(a)
+      Process.sleep(300)
+      refute started?(a)
+
+      Scheduler.hurry()
+      assert eventually(fn -> started?(a) end, 20)
+      refute reload(a).sleeping
+    end
+
+    test "a hurry never grants past the slots", %{root: root} do
+      b = blocker(root)
+      a = asleep(root)
+      msg(a, 1)
+      poke([b, a])
+      Scheduler.hurry()
+      Process.sleep(400)
+      refute started?(a)
+      assert reload(a).sleeping
+      assert [{name, :update}] = Scheduler.line()
+      assert name == a.name
+    end
+
+    test "hurries coalesce: the next pass is no sooner than the gap after the last", %{root: root} do
+      poke(asleep(root))
+      before = :sys.get_state(Scheduler).ran_at
+      Scheduler.hurry()
+      assert eventually(fn -> :sys.get_state(Scheduler).ran_at != before end, 20)
+
+      for _ <- 1..50, do: Scheduler.hurry()
+      state = :sys.get_state(Scheduler)
+      left = Process.read_timer(state.timer)
+      assert is_integer(left)
+      assert left > 0 and left <= Druzhok.Lifecycle.Queue.opt(:queue_hurry_gap_ms)
+    end
+  end
+
+  describe "hurry after a dropped grant" do
+    setup do
+      env(queue_tick_ms: 60_000)
+      Process.sleep(100)
+      :ok
+    end
+
+    test "keeps the full tick before the next attempt", %{root: root} do
+      poke(asleep(root))
+      :sys.replace_state(Scheduler, &%{&1 | dropped_at: System.monotonic_time(:millisecond)})
+      env(queue_tick_ms: 5_000)
+      Scheduler.hurry()
+      left = Process.read_timer(:sys.get_state(Scheduler).timer)
+      assert is_integer(left) and left > 4_000
+    end
+
+    test "a granted controller that died counts as a dropped grant" do
+      victim = spawn(fn -> receive do: (:never -> :ok) end)
+
+      :sys.replace_state(Scheduler, fn state ->
+        ref = Process.monitor(victim)
+        %{state | grants: Map.put(state.grants, -1, %{ref: ref}), dropped_at: nil}
+      end)
+
+      Process.exit(victim, :kill)
+      assert eventually(fn -> :sys.get_state(Scheduler).dropped_at != nil end, 20)
+      refute Map.has_key?(:sys.get_state(Scheduler).grants, -1)
+    end
+  end
+
   describe "queue mode off" do
     test "with bot_slots unset an update wakes the bot by itself and the scheduler does nothing",
          %{root: root} do
