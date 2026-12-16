@@ -264,6 +264,11 @@ Host policy on every start, as `allow_gateway_injection`: `plugins.auto_update_c
 `dashboard.warm_on_start: false` (the web dashboard is built on its first request, not after READY, on a fork that reads the key; older trees ignore it),
 `plugins.catalog_recovery: false` (no catalog plugin recovery at gateway start or agent build, and no parse of the in-tree catalog: 1-3 s of a wake;
 `hermes plugins` by hand unchanged) and `gateway.boot_settle_seconds: 0` (no fixed 1 s pause after the adapters connect); both read by the fork from wake-speed, older trees ignore them.
+An order in the owner's private Telegram chat replaces an unpaid order atomically after a successful quote.
+The old token gives 409 `music_superseded` and the bot edits the old button in the background when its message id is known.
+Before quoting, compare the last song that ran in the past 24 h (gateway id or failed with unknown charge).
+Identical model, normalized lyrics and description or Telegram recording unique id require explicit `repeat: true`.
+Recording songs use lyrics and the recording alone. Drop any description, quote with `reference: true` and submit with `reference_id`.
 Only models whose catalogue entry has `reference: true` (Mureka) are listed and accepted. A song «по записи» (`reference` 1–3, lyrics
 required, webhook bots only): the webhook keeps the owner's last 3 private voice/audio/audio-document messages per bot
 (`Druzhok.Music.Recordings`, ETS, by `message_id`, 2 h, lost on restart); the row keeps `reference_file_id`/`reference_message_id`, the
@@ -273,8 +278,8 @@ was never sent and fails «не началась», with it «возможно �
 `sudo -n /usr/local/lib/druzhok/audio-convert <job>` (`ops/audio-convert`: docs-convert's whole sandbox as `cleo-audio`, MemoryMax 256M,
 60 s, LimitFSIZE 30M; jobs in `/var/lib/cleo-audio/jobs`; format from the magic, mp3 mono 44.1 kHz, first 60 s, looped to 32 s under 31 s),
 then `POST /v1/audio/references` (free). A failure there fails the row «не удалось подготовить запись: …», nothing charged.
-At most 2 conversions at a time (`Convert.Slots`, 60 s wait, `MemAvailable` ≥ 400 MB, else «занята»). **Deploy after the gateway's
-catalogue has `reference: true`** on the Murekas: before that bots see no music model at all.
+At most 2 conversions at a time (`Convert.Slots`, 60 s wait, `MemAvailable` ≥ 400 MB, else «занята»). Without `reference: true` in the catalogue bots see no music model.
+**Deploy after the gateway accepts recording quotes with `reference: true` and submits without `text`.**
 
 Plain reminders (`Druzhok.Reminders`, spec `~/Documents/cleo/scale-bots/step3-reminders.md`): a fixed text druzhok sends to the owner's
 private chat with the bot's token, no wake, no relay, not in `Inflight` or the queue's line (which still counts only Hermes cron jobs). Per bot
@@ -282,7 +287,7 @@ private chat with the bot's token, no wake, no relay, not in `Inflight` or the q
 quiet path, `settings_seq`, even from the CLI, and must be set alone). CleoHub `tools/list` is per bot (`Cleohub.tools/1`; `tool?/1` stays global):
 `cleohub_reminder_add` with the switch on, `cleohub_reminder_list`/`_cancel` while it is on or any reminder is active; `Voice` adds its capability
 line (switch on) and the "look in both lists" rule (exposed), else the prompt is unchanged. The fork's `cleohub` plugin adds `_origin`
-(`platform chat_id chat_type thread_id user_id`, strings) to every call and `_turn_text` to add; `Cleohub.call/4` drops both for every other tool.
+(`platform chat_id chat_type thread_id user_id`, strings) to every call and `_turn_text` to add; `Cleohub.call/4` keeps `_origin` for music replacement and drops both for the remaining non-reminder tools.
 Add, list and cancel accept only `telegram`, chat type `dm` (hermes's name for a private chat), chat id = the current owner; add then `Reminders.Gate`: code-point caps, stem and
 URL pre-checks (refuse only), then ruoc-gateway `POST /partner/classify/reminder` (partner token, 5 s), stored only on `200 {"verdict":"fixed"}`.
 Every refusal, and a crash, is `isError` ending «используй инструмент cronjob для этого напоминания». Add and list share the `:global` lock

@@ -20,6 +20,7 @@ config :logger, :console,
 
 # Use Jason for JSON parsing in Phoenix
 config :phoenix, :json_library, Jason
+config :phoenix, :filter_parameters, ["password", "lyrics", "description"]
 
 # Timezone database (DateTime.shift_zone!, e.g. ManagerBot.Onboarding renewal dates)
 config :elixir, :time_zone_database, Tz.TimeZoneDatabase

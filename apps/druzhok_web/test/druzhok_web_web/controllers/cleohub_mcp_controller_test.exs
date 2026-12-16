@@ -142,8 +142,29 @@ defmodule DruzhokWebWeb.CleohubMcpControllerTest do
       avatar = Enum.find(tools, &(&1["name"] == "cleohub_set_avatar"))
       assert avatar["inputSchema"]["required"] == ["description"]
       music = List.last(tools)
-      assert music["inputSchema"]["required"] == ["description"]
+      assert music["inputSchema"]["required"] == []
+      assert music["inputSchema"]["properties"]["repeat"]["type"] == "boolean"
       assert music["description"] =~ "Оплатить"
+    end
+
+    test "music content stays out of debug request and database logs", %{conn: conn, stub: stub, instance: instance} do
+      Repo.update!(Ecto.Changeset.change(instance, telegram_token: "4242:stub"))
+      Druzhok.AudioStub.start(stub)
+      host = Application.get_env(:druzhok, :public_host)
+      level = Logger.level()
+      on_exit(fn ->
+        Logger.configure(level: level)
+        if host, do: Application.put_env(:druzhok, :public_host, host), else: Application.delete_env(:druzhok, :public_host)
+      end)
+      Application.put_env(:druzhok, :public_host, "panel.test")
+      Logger.configure(level: :debug)
+      log = ExUnit.CaptureLog.capture_log(fn ->
+        result = call_tool(conn, "cleohub_make_music", %{description: "hidden-description", lyrics: "hidden-lyrics"})
+        assert text(result) =~ "Заказ принят"
+      end)
+      assert log =~ "result=accepted"
+      refute log =~ "hidden-description"
+      refute log =~ "hidden-lyrics"
     end
 
     test "an unknown tool or non-object arguments are -32602", %{conn: conn} do

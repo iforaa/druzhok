@@ -1223,6 +1223,18 @@ defmodule DruzhokWebWeb.PanelApiTest do
       assert Repo.get!(Instance, inst.id).tts_model == nil
     end
 
+    test "a superseded recording shows its mode and rejects both decisions", %{inst: inst} do
+      job = song(inst, status: "superseded", reference_file_id: "voice", same_recording: true, same_lyrics: true)
+      path = "/app/api/music/#{job.token}"
+      assert %{"state" => "superseded", "mode" => "recording", "description" => nil,
+               "same_recording" => true, "same_lyrics" => true} = Jason.decode!(api(build_conn(), path).resp_body)
+
+      for action <- ["pay", "cancel"] do
+        c = api(build_conn(), "#{path}/#{action}", post: %{})
+        assert {c.status, error_type(c)} == {409, "music_superseded"}
+      end
+    end
+
     test "GET /music/:token: the bot's own song only", %{conn: conn, inst: inst} do
       job = song(inst)
       c = api(conn, "/app/api/music/#{job.token}")
