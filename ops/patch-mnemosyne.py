@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Independent patches to Mnemosyne: 1, 2 and 5 to mnemosyne/core/embeddings.py, 3 to
-mnemosyne/__init__.py and 4 to mnemosyne_hermes/__init__.py.
+mnemosyne/__init__.py and 4 and 6 to mnemosyne_hermes/__init__.py.
 
 1. Lets Mnemosyne send the tenant key to the bots' proxy on 127.0.0.1 or 10.77.0.1.
 Mnemosyne 4 refuses any credentialed embedding call that is not https, loopback
@@ -64,6 +64,19 @@ the tree does: the tree's python, in a throwaway HERMES_HOME with
 MNEMOSYNE_EMBEDDING_API_KEY=host, must give `host` with multiplexing off, "" with it on
 and no profile bound, and the profile's own key inside a profile bound as the gateway
 binds one. Never fails on it.
+
+6. Gives one chat one session scope whichever Hermes profile serves it. The provider keys
+session-scope memories by Hermes's gateway session key, whose second part is the profile:
+agent:main:telegram:dm:<id> in a one-profile process, agent:<name>:... when one process
+serves several. Recall finds a session-scope memory only under the key it was saved with,
+so a bot moved between the two would lose sight of them. The database is already one per
+profile home (<hermes_home>/mnemosyne/data/mnemosyne.db, with Mnemosyne's profile_isolation
+off, its default: it must stay off), so the profile part separates nothing: both places
+that store the key (init and a session switch) pass it through _fork_chat_key, which
+rewrites the profile part to main. For a one-profile process, every bot today, that is a
+no-op. Keys without the agent: prefix (CLI, cron) and non-strings are left alone. Checked
+with patch 4 and written in the same single write, or neither; refused when either line
+changed upstream or a new read of the key appeared. --verify prints `chat key: yes|no` from the text, never fails on it.
 
 Every patched file is written as a new file and renamed over the old one (uv hardlinks
 venv files from its cache: an in-place write would patch every tree made from it).
@@ -341,23 +354,82 @@ def tools_once(install, check=run_tools_check):
     return behaviour("provider tools once", install, check, lambda seen: seen[0] == seen[1])
 
 
-def patch_tools(path, install, verify=False, check=run_tools_check):
-    """Patch 4 on mnemosyne_hermes/__init__.py; prints its line."""
+# Patch 6. Both places the provider stores Hermes's gateway session key: at init, and on a
+# session switch. Every later use reads the stored attribute, so it follows.
+CHAT_PAIRS = (
+    ('''        self._gateway_session_key = kwargs.get("gateway_session_key") or ""
+''', '''        self._gateway_session_key = _fork_chat_key(kwargs.get("gateway_session_key") or "")
+'''),
+    ('''            callback_gateway_key = kwargs.get("gateway_session_key") or ""
+''', '''            callback_gateway_key = _fork_chat_key(kwargs.get("gateway_session_key") or "")
+'''),
+)
+CHAT_MARK = "# Chat key:"
+# Appended at the end of the module: a module-level function, looked up at call time.
+CHAT_HELPER = '''
+
+''' + CHAT_MARK + ''' one chat keeps one session scope whichever Hermes profile serves it.
+# The gateway key's second part is the profile (agent:main:... in a one-profile process,
+# agent:<name>:... when one process serves several). The database is
+# <hermes_home>/mnemosyne/data/mnemosyne.db, already one per profile home, so that part
+# separates nothing, and it would hide a chat's session-scope memories after the chat moves
+# between processes. Holds only while memory.mnemosyne profile_isolation is off (its
+# default): on, each profile gets its own bank file and this does not help. Keep it off.
+def _fork_chat_key(key):
+    """The gateway session key with main as its profile part; anything else unchanged."""
+    if isinstance(key, str):
+        import re
+        return re.sub(r"^agent:[^:]+:", "agent:main:", key)
+    return key
+'''
+
+
+# Every read of the key from Hermes's kwargs: one more means upstream added a path that would
+# store it with its profile part. The patched lines still contain it, so the count holds.
+CHAT_READ = 'kwargs.get("gateway_session_key")'
+
+
+def chat_state(source):
+    """'yes' (patched once), 'no' (upstream as expected), or None (anything else)."""
+    if source.count(CHAT_READ) != len(CHAT_PAIRS):
+        return None
+    if (source.count(CHAT_MARK) == 1 and source.count(CHAT_HELPER) == 1
+            and all(source.count(new) == 1 and old not in source for old, new in CHAT_PAIRS)):
+        return "yes"
+    if (CHAT_MARK not in source and "_fork_chat_key" not in source
+            and all(source.count(old) == 1 for old, _ in CHAT_PAIRS)):
+        return "no"
+    return None
+
+
+def patch_hermes(path, install, verify=False, check=run_tools_check):
+    """Patches 4 and 6 on mnemosyne_hermes/__init__.py, both checked before one write (or
+    none); prints their lines."""
     if not os.path.isfile(path):
-        return
-    if verify:
-        print("provider tools once: " + tools_once(install, check))
         return
     with open(path, encoding="utf-8") as f:
         source = f.read()
-    state = tools_state(source)
-    if state == "yes":
-        print("provider tools once: already patched")
+    if verify:
+        print("provider tools once: " + tools_once(install, check))
+        # Not a failure: a tree from before patch 6 works for one profile per process.
+        print("chat key: " + ("yes" if chat_state(source) == "yes" else "no"))
         return
-    if state is None:
+    tools, chat = tools_state(source), chat_state(source)
+    if tools is None:
         sys.exit("the tool loop in mnemosyne_hermes/__init__.py changed upstream: read it and update this patch")
-    write_new(path, source.replace(TOOLS_OLD, TOOLS_NEW))
-    print("provider tools once: patched")
+    if chat is None:
+        sys.exit("the gateway session key in mnemosyne_hermes/__init__.py changed upstream: read it and update this patch")
+    patched = source
+    if tools == "no":
+        patched = patched.replace(TOOLS_OLD, TOOLS_NEW)
+    if chat == "no":
+        for old, new in CHAT_PAIRS:
+            patched = patched.replace(old, new)
+        patched = patched.rstrip("\n") + "\n" + CHAT_HELPER
+    if patched != source:
+        write_new(path, patched)
+    print("provider tools once: " + ("already patched" if tools == "yes" else "patched"))
+    print("chat key: " + ("already patched" if chat == "yes" else "patched"))
     py_compile.compile(path, doraise=True)
 
 
@@ -546,7 +618,7 @@ def main(install, verify=False, tools_check=run_tools_check, key_check=run_key_c
         # Not a failure either: from what the tree does, not from its text.
         print("scoped key: " + scoped_key(install, key_check))
         patch_mcp(init_path, verify=True)
-        patch_tools(hermes_path, install, verify=True, check=tools_check)
+        patch_hermes(hermes_path, install, verify=True, check=tools_check)
         return
     # All checked before anything is written: never half a patch.
     patched, https_msg = patch_https(source)
@@ -560,7 +632,7 @@ def main(install, verify=False, tools_check=run_tools_check, key_check=run_key_c
     # Bots cannot write __pycache__.
     py_compile.compile(path, doraise=True)
     patch_mcp(init_path)
-    patch_tools(hermes_path, install)
+    patch_hermes(hermes_path, install)
 
 
 if __name__ == "__main__":
