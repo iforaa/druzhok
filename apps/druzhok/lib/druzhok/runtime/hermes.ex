@@ -133,6 +133,7 @@ defmodule Druzhok.Runtime.Hermes do
     |> Map.merge(net_env(instance))
     |> Map.merge(Druzhok.BotRoot.env(instance))
     |> Map.merge(Druzhok.BotSandbox.env(instance))
+    |> Map.merge(Druzhok.CpuBoost.env(instance))
     |> Map.merge(group_reading_env(instance))
   end
 
