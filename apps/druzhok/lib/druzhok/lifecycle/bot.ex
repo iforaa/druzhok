@@ -521,7 +521,7 @@ defmodule Druzhok.Lifecycle.Bot do
     # A restart is how a rejected_config pause gets fixed; a foreign process
     # on the port is not.
     Webhook.resume_except(inst.id, :wrong_owner)
-    Relay.notify(inst.id)
+    Relay.ready(inst.id)
     # A cast: it cannot block this start or raise into run_start's rescue.
     Druzhok.Cabinet.sync(inst.id)
 

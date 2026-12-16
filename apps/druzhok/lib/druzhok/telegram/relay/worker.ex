@@ -22,7 +22,9 @@ defmodule Druzhok.Telegram.Relay.Worker do
   wakes it (`Inbox.next_waking/1`) the worker pokes the lifecycle controller,
   which wakes it. For a minute after a wake the retry
   backoff is capped at 1 s, so the first update is delivered as soon as the
-  listener is up, long before systemd reports the unit ready. `quiesce/1`
+  listener is up, long before systemd reports the unit ready; and once the
+  controller has the bot started, `Relay.ready/1` sends a row waiting out a
+  retry at once. `quiesce/1`
   answers between delivery steps only, so once it returns no POST is in
   flight.
   """
@@ -54,6 +56,7 @@ defmodule Druzhok.Telegram.Relay.Worker do
        timer: nil,
        notices: %{},
        inflight: nil,
+       ready: false,
        quiescers: []
      }}
   end
@@ -70,6 +73,18 @@ defmodule Druzhok.Telegram.Relay.Worker do
   # A new update must not cut a backoff short: the bot is down either way.
   def handle_info(:notify, %{failing: true} = state), do: {:noreply, state}
   def handle_info(:notify, state), do: step(state)
+
+  # The bot has just started (READY, its listener up): the row waiting out a
+  # retry goes now, once. A POST in flight keeps the note, so its retry, if it
+  # fails, does not wait either. A failure after that backs off as before.
+  def handle_info(:ready, %{inflight: flight} = state) when not is_nil(flight),
+    do: {:noreply, %{state | ready: true}}
+
+  def handle_info(:ready, state) do
+    if state.timer, do: Process.cancel_timer(state.timer)
+    step(%{state | timer: nil, ready: false, backoff: opt(:backoff_min_ms)})
+  end
+
   def handle_info(:work, state), do: step(%{state | timer: nil})
 
   def handle_info({:delivered, instance, row, result}, state) do
@@ -354,7 +369,7 @@ defmodule Druzhok.Telegram.Relay.Worker do
     Inbox.ack(row)
     state = clear_notice_if_drained(state, Druzhok.Lifecycle.Typing.chat_id(row.payload))
     if state.failing, do: Logger.info("[relay] #{instance.name}: delivering again")
-    schedule(%{state | failing: false, backoff: opt(:backoff_min_ms)}, 0)
+    schedule(%{state | failing: false, ready: false, backoff: opt(:backoff_min_ms)}, 0)
   end
 
   defp handle_response(state, instance, row, {:ok, %Finch.Response{status: status}})
@@ -393,10 +408,11 @@ defmodule Druzhok.Telegram.Relay.Worker do
       do: Logger.warning("[relay] #{instance.name}: cannot deliver (#{error}); retrying")
 
     cap = if just_woken?(instance), do: opt(:waking_backoff_ms), else: opt(:backoff_max_ms)
+    wait = if state.ready, do: 0, else: min(state.backoff, cap)
 
     schedule(
-      %{state | failing: true, backoff: min(state.backoff * 2, cap)},
-      min(state.backoff, cap)
+      %{state | failing: true, ready: false, backoff: min(state.backoff * 2, cap)},
+      wait
     )
   end
 

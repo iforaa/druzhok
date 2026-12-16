@@ -44,6 +44,22 @@ defmodule Druzhok.Telegram.Relay do
   end
 
   @doc """
+  The bot has just started (its listener is up): like `notify/1`, and a row
+  waiting out a retry goes at once instead of at the end of its backoff.
+  Only the lifecycle controller calls it, once per successful start.
+  """
+  def ready(instance_id) do
+    if running?() do
+      case ensure_worker(instance_id) do
+        {:ok, pid} -> send(pid, :ready)
+        _ -> :ok
+      end
+    end
+
+    :ok
+  end
+
+  @doc """
   Return once no delivery to the bot is in flight (the lifecycle controller
   calls it after writing a pause, before stopping the unit). No worker, or one
   that does not answer within a minute, is nothing to wait for.
