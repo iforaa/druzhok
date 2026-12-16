@@ -56,7 +56,7 @@ defmodule Druzhok.Ops.DruzhokCtlGvisorTest do
     calls = Path.join(dir, "calls")
     for d <- ~w(envs units netns bin tenants/kot run cg), do: File.mkdir_p!(Path.join(dir, d))
     File.write!(Path.join(dir, "envs/kot.env"), Keyword.get(opts, :env, @gv_env))
-    File.write!(Path.join(dir, "cgroup"), "0::/system.slice/system-hermes.slice/hermes@kot.service\n")
+    File.write!(Path.join(dir, "cgroup"), "0::" <> Keyword.get(opts, :cgroup, "/system.slice/system-hermes.slice/hermes@kot.service") <> "\n")
     if opts[:runsc] != false, do: runsc(dir)
 
     tool(dir, "tenant-fs", """
@@ -95,6 +95,8 @@ defmodule Druzhok.Ops.DruzhokCtlGvisorTest do
       |> String.replace("ROOT_STATE=/var/lib/bot-root", "ROOT_STATE=#{dir}/bot-root")
       |> String.replace("RUNSC=/usr/local/lib/runsc/runsc", "RUNSC=#{dir}/bin/runsc")
       |> String.replace("SANDBOX_DIR=/run/bot-sandbox", "SANDBOX_DIR=#{dir}/run/bot-sandbox")
+      |> String.replace("CPU_BOOST_DIR=/run/bot-cpu-boost", "CPU_BOOST_DIR=#{dir}/run/bot-cpu-boost")
+      |> String.replace("CGROUP_ROOT=/sys/fs/cgroup", "CGROUP_ROOT=#{dir}/cgfs")
       |> String.replace("SANDBOX_STAGE=/data/sandbox-stage", "SANDBOX_STAGE=#{dir}/sandbox-stage")
       |> String.replace("TENANT_FS=/usr/local/lib/druzhok/tenant-fs", "TENANT_FS=#{dir}/bin/tenant-fs")
       |> String.replace("SQLITE_COPY=/usr/local/lib/druzhok/sqlite-copy", "SQLITE_COPY=#{dir}/bin/sqlite-copy")
@@ -150,6 +152,10 @@ defmodule Druzhok.Ops.DruzhokCtlGvisorTest do
     systemctl() {
       echo "systemctl $*" >> #{calls}
       if [ "$1" = is-active ]; then [ -f "#{dir}/active-$3" ]; return; fi
+      # `activating`: the units list-units --state=activating names.
+      if [ "$1" = list-units ]; then cat "#{dir}/activating" 2>/dev/null; return 0; fi
+      # `quota`: the unit's CPUQuotaPerSecUSec (default 1s, CPUQuota=100%).
+      if [ "$1" = show ] && [ "$3" = CPUQuotaPerSecUSec ]; then cat "#{dir}/quota" 2>/dev/null || echo 1s; return 0; fi
       if [ "$1" = show ] && [ "$3" = ActiveState ]; then
         if [ -f "#{dir}/active-$5" ]; then echo active; else echo inactive; fi
       fi
@@ -382,6 +388,194 @@ defmodule Druzhok.Ops.DruzhokCtlGvisorTest do
     end
   end
 
+  describe "start CPU boost (BOT_START_CPU_BOOST)" do
+    @boost_env @gv_env <> ~s(BOT_START_CPU_BOOST="200"\n)
+
+    defp cpu_max(dir, value \\ nil) do
+      f = Path.join(dir, "cgfs/system.slice/system-hermes.slice/hermes@kot.service/cpu.max")
+      if value, do: (File.mkdir_p!(Path.dirname(f)); File.write!(f, value)), else: File.read!(f)
+    end
+
+    test "on: create writes cpu-boost.conf (boost may not fail a start, restore may); off: it goes", %{dir: dir} do
+      image(dir)
+      assert {out, 0, _} = gctl(dir, ~w(create kot), env: @boost_env, stdin: @boost_env)
+      conf = File.read!(Path.join(dropin_dir(dir), "cpu-boost.conf"))
+      assert conf =~ "ExecStartPre=-+/usr/local/sbin/druzhok-ctl cpu-boost %i", out
+      assert conf =~ "ExecStartPost=+/usr/local/sbin/druzhok-ctl cpu-restore %i"
+
+      assert {_, 0, _} = gctl(dir, ~w(create kot), stdin: @gv_env)
+      refute File.exists?(Path.join(dropin_dir(dir), "cpu-boost.conf"))
+      assert File.exists?(Path.join(dropin_dir(dir), "zz-gvisor.conf"))
+    end
+
+    test "switched off while the unit starts or runs: drop-in and record stay until it is down", %{dir: dir} do
+      image(dir)
+      gctl(dir, ~w(create kot), env: @boost_env, stdin: @boost_env)
+      File.mkdir_p!(Path.join(dir, "run/bot-cpu-boost"))
+      File.write!(Path.join(dir, "run/bot-cpu-boost/kot"), "100000 200000 100000\n")
+      File.write!(Path.join(dir, "active-hermes@kot.service"), "")
+      assert {_, 0, _} = gctl(dir, ~w(create kot), stdin: @gv_env)
+      assert File.exists?(Path.join(dropin_dir(dir), "cpu-boost.conf"))
+      assert File.exists?(Path.join(dir, "run/bot-cpu-boost/kot"))
+
+      File.rm!(Path.join(dir, "active-hermes@kot.service"))
+      assert {_, 0, _} = gctl(dir, ~w(create kot), stdin: @gv_env)
+      refute File.exists?(Path.join(dropin_dir(dir), "cpu-boost.conf"))
+      refute File.exists?(Path.join(dir, "run/bot-cpu-boost/kot"))
+    end
+
+    test "a native bot never gets it", %{dir: dir} do
+      image(dir)
+      native = @native_env <> ~s(BOT_START_CPU_BOOST="200"\n)
+      assert {_, 0, _} = gctl(dir, ~w(create kot), env: native, stdin: native)
+      refute File.exists?(Path.join(dropin_dir(dir), "cpu-boost.conf"))
+    end
+
+    test "destroy takes it", %{dir: dir} do
+      image(dir)
+      gctl(dir, ~w(create kot), env: @boost_env, stdin: @boost_env)
+      assert File.exists?(Path.join(dropin_dir(dir), "cpu-boost.conf"))
+      assert {_, 0, _} = gctl(dir, ~w(destroy kot), env: @boost_env)
+      refute File.exists?(Path.join(dropin_dir(dir), "cpu-boost.conf"))
+    end
+
+    test "boost raises the unit's own cpu.max; restore puts it back", %{dir: dir} do
+      cpu_max(dir, "100000 100000\n")
+      File.write!(Path.join(dir, "activating"), "hermes@kot.service loaded activating start x\n")
+      assert {out, 0, _} = gctl(dir, ~w(cpu-boost kot), env: @boost_env)
+      assert out =~ "raised to 200%"
+      assert cpu_max(dir) == "200000 100000\n"
+
+      assert {_, 0, _} = gctl(dir, ~w(cpu-restore kot), env: @boost_env)
+      assert cpu_max(dir) == "100000 100000\n"
+      refute File.exists?(Path.join(dir, "run/bot-cpu-boost/kot"))
+      # Again: nothing raised, nothing to do.
+      assert {_, 0, _} = gctl(dir, ~w(cpu-restore kot), env: @boost_env)
+      assert cpu_max(dir) == "100000 100000\n"
+    end
+
+    test "another bot starting (or waiting to restart): not raised", %{dir: dir} do
+      cpu_max(dir, "100000 100000\n")
+      File.write!(Path.join(dir, "activating"), "hermes@kot.service loaded activating start-pre x\nhermes@mur.service loaded activating start x\n")
+      assert {out, 0, _} = gctl(dir, ~w(cpu-boost kot), env: @boost_env)
+      assert out =~ "1 other bot(s) starting"
+      assert cpu_max(dir) == "100000 100000\n"
+      assert {_, 0, _} = gctl(dir, ~w(cpu-restore kot), env: @boost_env)
+      assert cpu_max(dir) == "100000 100000\n"
+    end
+
+    test "never from outside the unit, never past 400 %, never without a quota", %{dir: dir} do
+      cpu_max(dir, "100000 100000\n")
+      assert {out, 0, _} = gctl(dir, ~w(cpu-boost kot), env: @boost_env, cgroup: "/system.slice/druzhok.service")
+      assert out =~ "runs only in hermes@kot.service's own start"
+      assert cpu_max(dir) == "100000 100000\n"
+
+      assert {_, 0, _} = gctl(dir, ~w(cpu-boost kot), env: @gv_env <> ~s(BOT_START_CPU_BOOST="900"\n))
+      assert cpu_max(dir) == "100000 100000\n"
+
+      cpu_max(dir, "max 100000\n")
+      assert {_, 0, _} = gctl(dir, ~w(cpu-boost kot), env: @boost_env)
+      assert cpu_max(dir) == "max 100000\n"
+    end
+
+    test "a bot in a crash loop (auto-restart) is not starting: the boost still applies", %{dir: dir} do
+      cpu_max(dir, "100000 100000\n")
+      File.write!(Path.join(dir, "activating"), "hermes@mur.service loaded activating auto-restart x\n")
+      assert {_, 0, _} = gctl(dir, ~w(cpu-boost kot), env: @boost_env)
+      assert cpu_max(dir) == "200000 100000\n"
+    end
+
+    test "the unit's quota gone meanwhile: restore writes the value from before the raise, never fails", %{dir: dir} do
+      cpu_max(dir, "100000 100000\n")
+      assert {_, 0, _} = gctl(dir, ~w(cpu-boost kot), env: @boost_env)
+      File.write!(Path.join(dir, "quota"), "infinity\n")
+      assert {_, 0, _} = gctl(dir, ~w(cpu-restore kot), env: @boost_env)
+      assert cpu_max(dir) == "100000 100000\n"
+    end
+
+    test "back to native, even while the unit is up: the drop-in goes with zz-gvisor.conf", %{dir: dir} do
+      image(dir)
+      gctl(dir, ~w(create kot), env: @boost_env, stdin: @boost_env)
+      File.rm!(Path.join(dropin_dir(dir), "zz-gvisor.conf"))
+      File.write!(Path.join(dir, "active-hermes@kot.service"), "")
+      native = @native_env <> ~s(BOT_START_CPU_BOOST="200"\n)
+      assert {_, 0, _} = gctl(dir, ~w(create kot), env: native, stdin: native)
+      refute File.exists?(Path.join(dropin_dir(dir), "cpu-boost.conf"))
+    end
+
+    test "a daemon-reload in between put the quota back already: restore leaves it", %{dir: dir} do
+      cpu_max(dir, "100000 100000\n")
+      assert {_, 0, _} = gctl(dir, ~w(cpu-boost kot), env: @boost_env)
+      cpu_max(dir, "150000 100000\n")
+      assert {_, 0, _} = gctl(dir, ~w(cpu-restore kot), env: @boost_env)
+      assert cpu_max(dir) == "150000 100000\n"
+    end
+
+    test "a raise left on cpu.max is never raised again, and restore puts the unit's own quota back", %{dir: dir} do
+      cpu_max(dir, "200000 100000\n")
+      assert {out, 0, _} = gctl(dir, ~w(cpu-boost kot), env: @boost_env)
+      assert out =~ "cpu.max was 200000, not the unit's 100000: put back"
+      assert cpu_max(dir) == "200000 100000\n"
+      assert {_, 0, _} = gctl(dir, ~w(cpu-restore kot), env: @boost_env)
+      assert cpu_max(dir) == "100000 100000\n"
+
+      # Another bot starting: no raise, but the leftover is still put back.
+      cpu_max(dir, "200000 100000\n")
+      File.write!(Path.join(dir, "activating"), "hermes@mur.service x\n")
+      assert {_, 0, _} = gctl(dir, ~w(cpu-boost kot), env: @boost_env)
+      assert cpu_max(dir) == "100000 100000\n"
+      File.rm!(Path.join(dir, "activating"))
+
+      # The base comes from systemd, whatever the state file says.
+      cpu_max(dir, "150000 100000\n")
+      File.write!(Path.join(dir, "quota"), "1.500000s\n")
+      assert {_, 0, _} = gctl(dir, ~w(cpu-boost kot), env: @boost_env)
+      assert cpu_max(dir) == "300000 100000\n"
+      assert {_, 0, _} = gctl(dir, ~w(cpu-restore kot), env: @boost_env)
+      assert cpu_max(dir) == "150000 100000\n"
+
+      File.write!(Path.join(dir, "quota"), "500ms\n")
+      cpu_max(dir, "50000 100000\n")
+      assert {_, 0, _} = gctl(dir, ~w(cpu-boost kot), env: @boost_env)
+      assert cpu_max(dir) == "100000 100000\n"
+
+      File.write!(Path.join(dir, "quota"), "infinity\n")
+      cpu_max(dir, "max 100000\n")
+      assert {_, 0, _} = gctl(dir, ~w(cpu-boost kot), env: @boost_env)
+      assert cpu_max(dir) == "max 100000\n"
+    end
+
+    test "a run from outside the unit leaves a boost in progress alone", %{dir: dir} do
+      cpu_max(dir, "100000 100000\n")
+      assert {_, 0, _} = gctl(dir, ~w(cpu-boost kot), env: @boost_env)
+      outside = [env: @boost_env, cgroup: "/system.slice/druzhok.service"]
+      assert {_, 0, _} = gctl(dir, ~w(cpu-boost kot), outside)
+      assert {_, 0, _} = gctl(dir, ~w(cpu-restore kot), outside)
+      assert File.exists?(Path.join(dir, "run/bot-cpu-boost/kot"))
+      assert cpu_max(dir) == "200000 100000\n"
+      assert {_, 0, _} = gctl(dir, ~w(cpu-restore kot), env: @boost_env)
+      assert cpu_max(dir) == "100000 100000\n"
+    end
+
+    test "a record restore cannot read fails nothing and changes nothing", %{dir: dir} do
+      cpu_max(dir, "100000 100000\n")
+      File.mkdir_p!(Path.join(dir, "run/bot-cpu-boost"))
+      File.write!(Path.join(dir, "run/bot-cpu-boost/kot"), "")
+      assert {_, 0, _} = gctl(dir, ~w(cpu-restore kot), env: @boost_env)
+      assert cpu_max(dir) == "100000 100000\n"
+      refute File.exists?(Path.join(dir, "run/bot-cpu-boost/kot"))
+    end
+
+    test "restore that cannot write fails the start (never left raised)", %{dir: dir} do
+      cpu_max(dir, "100000 100000\n")
+      assert {_, 0, _} = gctl(dir, ~w(cpu-boost kot), env: @boost_env)
+      f = Path.join(dir, "cgfs/system.slice/system-hermes.slice/hermes@kot.service/cpu.max")
+      File.chmod!(f, 0o444)
+      assert {out, 1, _} = gctl(dir, ~w(cpu-restore kot), env: @boost_env)
+      assert out =~ "could not put back"
+    end
+  end
+
   describe "root-check" do
     test "a gvisor-ready image passes; each missing part is named", %{dir: dir} do
       img = image(dir)
@@ -435,7 +629,8 @@ defmodule Druzhok.Ops.DruzhokCtlGvisorTest do
         {"WATCHDOG_USEC", "120000000"},
         {"WATCHDOG_PID", "4242"},
         {"INVOCATION_ID", "abc"},
-        {"JOURNAL_STREAM", "8:1"}
+        {"JOURNAL_STREAM", "8:1"},
+        {"BOT_START_CPU_BOOST", "200"}
       ]
 
       {out, code, log} = gctl(dir, ~w(sandbox-run kot), Keyword.put(opts, :env_vars, env_vars))
@@ -482,7 +677,7 @@ defmodule Druzhok.Ops.DruzhokCtlGvisorTest do
       assert env["WATCHDOG_USEC"] == "120000000"
       assert env["PATH"] == "/opt/hermes/.venv/bin:/usr/local/bin:/usr/bin:/bin"
       assert env["USER"] == "bot-kot"
-      for k <- ~w(WATCHDOG_PID INVOCATION_ID JOURNAL_STREAM SHLVL PWD _), do: refute(Map.has_key?(env, k), k)
+      for k <- ~w(WATCHDOG_PID INVOCATION_ID JOURNAL_STREAM SHLVL PWD _ BOT_START_CPU_BOOST), do: refute(Map.has_key?(env, k), k)
 
       assert b["linux"]["cgroupsPath"] == "/system.slice/system-hermes.slice/hermes@kot.service"
       assert %{"type" => "network", "path" => "#{dir}/netns/kot"} in b["linux"]["namespaces"]

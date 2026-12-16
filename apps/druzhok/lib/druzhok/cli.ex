@@ -45,6 +45,8 @@ defmodule Druzhok.CLI do
                                   group_reading=on|<bot>,<bot>|(empty): quiet-restarts the
                                   awake bots whose mode changed; on → off drops their
                                   queued group chatter
+                                  start_cpu_boost=on|<bot>,<bot>|(empty): more CPU until READY
+                                  for those gvisor bots, from their next start
     group-privacy-off [--apply] [<bot>]
                                   let each bot (or one) read every group message
                                   (Telegram's privacy mode off); a dry run unless --apply

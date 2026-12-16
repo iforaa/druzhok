@@ -25,6 +25,8 @@ defmodule Druzhok.Settings do
   # group_reading: `on`, or a comma-separated list of bot names, turns group reading
   # on for every bot or those (`Druzhok.GroupReading`); anything else is off. The CLI
   # applies a change at once (`GroupReading.apply_change/2`).
+  # start_cpu_boost: `on`, or a comma-separated list of bot names, gives those gvisor bots
+  # more CPU until READY at their next start (`Druzhok.CpuBoost`); anything else is off.
   # openai_api_key is read by nothing since voice answers moved to ruoc; it goes later.
   # ruoc_admin_host / ruoc_admin_token are read by nothing since partner
   # access (RUOC_PARTNER_TOKEN); they stay listed for a rollback to the
@@ -35,7 +37,7 @@ defmodule Druzhok.Settings do
            group_rate_user_per_min group_rate_chat_per_hour
            app_bot_cap bot_slots start_concurrency slice_minutes max_bots min_free_disk_mb cleohub_notice
            bot_disk_mb bot_disk_files bot_disk_reserve_mb tts_default_model tts_default_voice music_default_model
-           group_reading)
+           group_reading start_cpu_boost)
   @secret ~w(openai_api_key manager_bot_token ruoc_admin_token ruoc_catalog_key
              fetch_secret)
 

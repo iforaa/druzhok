@@ -28,6 +28,14 @@ Always use `/my-commit` for committing changes.
   unreadable `/proc/meminfo` passes). Busy is not a failure: no backoff, the next tick retries, a sleeping bot stays asleep and
   its updates stay held (they expire at 24 h; a warning is logged after 1 h of waiting for memory). Not gated: restart of a
   running unit, stop, delete, sleep, `druzhok-ctl`, systemd's `Restart=always`.
+- **More CPU until READY** (`Druzhok.CpuBoost`, Settings `start_cpu_boost`: `on` or a comma list of bot names, else off; gvisor bots only):
+  the env file gets `BOT_START_CPU_BOOST="200"` and `druzhok-ctl create` the drop-in `cpu-boost.conf`: `cpu-boost` (`ExecStartPre=-+`) writes
+  the raised quota into the unit's own cgroup `cpu.max` (a leftover raise is put back first) unless another `hermes@*` unit is starting
+  (one waiting in `auto-restart` does not count; at most one start above its quota),
+  `cpu-restore` (`ExecStartPost=+`, fails the start rather than leave it raised) puts it back after READY. Nothing is persisted: the cgroup
+  lives for one start, so a failed start, crash or timeout ends at the unit's `CPUQuota`, and a daemon-reload writes it back too.
+  Switched off, the drop-in stays while a gvisor unit is up (its cpu-restore must run) and goes with `zz-gvisor.conf`.
+  A change reaches a bot at its next start; nothing restarts for it.
 - **Queue mode** (Settings `bot_slots`, unset = off and everything above holds as written): at most `bot_slots` bots hold a slot
   (row active, not deleting, not sleeping, counted together with live `hermes@*` units). One `Lifecycle.Scheduler` keeps a line
   computed from live data (oldest waking update, due reminder, or first seen) and grants wakes from its head (on its 2 s tick, brought

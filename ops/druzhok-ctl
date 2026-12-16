@@ -34,6 +34,7 @@
 #   root-check <date>                        whether this host can run a gvisor bot on
 #                                            /data/opt/root-<date>: runsc, tini, every mount point
 #   sandbox-pre|sandbox-run|sandbox-stop|sandbox-post <name>
+#   cpu-boost|cpu-restore <name>   (from cpu-boost.conf only: the unit's own start)
 #                                            a gvisor bot's ExecStartPre, ExecStart, ExecStop
 #                                            and ExecStopPost (the drop-in zz-gvisor.conf)
 #   db-copy <name> <src> <dest>              a consistent copy of the bot's SQLite file <src>
@@ -111,6 +112,9 @@ BOT_RESOLV=/usr/local/share/bot-net/resolv.conf
 RUNSC=/usr/local/lib/runsc/runsc
 RUNSC_ROOT=/run/runsc
 SANDBOX_DIR=/run/bot-sandbox
+# More CPU while a bot starts (BOT_START_CPU_BOOST): what cpu-boost raised, for
+# cpu-restore. In /run: a reboot forgets it, and no start reads another's.
+CPU_BOOST_DIR=/run/bot-cpu-boost
 SANDBOX_STAGE=/data/sandbox-stage
 TENANT_FS=/usr/local/lib/druzhok/tenant-fs
 SQLITE_COPY=/usr/local/lib/druzhok/sqlite-copy
@@ -703,7 +707,9 @@ DROP = {"PWD", "OLDPWD", "SHLVL", "_", "INVOCATION_ID", "JOURNAL_STREAM", "SYSTE
         "MANAGERPID", "MAINPID", "WATCHDOG_PID", "LISTEN_PID", "LISTEN_FDS", "LISTEN_FDNAMES",
         "CREDENTIALS_DIRECTORY", "MEMORY_PRESSURE_WATCH", "MEMORY_PRESSURE_WRITE", "SERVICE_RESULT",
         "EXIT_CODE", "EXIT_STATUS", "RUNTIME_DIRECTORY", "STATE_DIRECTORY", "CACHE_DIRECTORY",
-        "LOGS_DIRECTORY", "CONFIGURATION_DIRECTORY", "FDSTORE"}
+        "LOGS_DIRECTORY", "CONFIGURATION_DIRECTORY", "FDSTORE",
+        # host policy for druzhok-ctl alone (cpu-boost), nothing the bot needs to see
+        "BOT_START_CPU_BOOST"}
 # An exec job is no part of the unit: it has no business with READY or the watchdog.
 EXEC_DROP = {"NOTIFY_SOCKET", "WATCHDOG_USEC", "WATCHDOG_PID"}
 CAPS = ("bounding", "effective", "inheritable", "permitted", "ambient")
@@ -913,6 +919,143 @@ gvisor_conf() {
     "LockPersonality=no" \
     "SystemCallFilter=" \
     "RestrictAddressFamilies="
+}
+
+# More CPU while a bot starts (Druzhok.CpuBoost): BOT_START_CPU_BOOST="<percent>"
+# in the env file of a gvisor bot gets the drop-in cpu-boost.conf. cpu-boost
+# writes the raised quota into the unit's own cgroup (cpu.max) before the
+# sandbox starts; cpu-restore puts the unit's value back after READY. Nothing
+# is persisted: the cgroup is made for one start and goes with it (a failed
+# start, a crash, a timeout), every start begins at the unit's CPUQuota, and a
+# daemon-reload writes the unit's value back too. cpu-boost never fails a start
+# (`-`); cpu-restore does (no `-`) rather than leave a running bot raised.
+# A native bot's `+` helpers do not see /usr/local/sbin: gvisor bots only.
+bot_cpu_boost() {
+  sed -n 's/^BOT_START_CPU_BOOST="\([0-9]*\)"$/\1/p' "$envf" 2>/dev/null | head -n 1 || true
+}
+
+cpu_boost_conf() {
+  printf '%s\n' "[Service]" \
+    "ExecStartPre=-+/usr/local/sbin/druzhok-ctl cpu-boost %i" \
+    "ExecStartPost=+/usr/local/sbin/druzhok-ctl cpu-restore %i"
+}
+
+cpu_boost_dropin() {
+  local dir="$UNIT_DIR/$unit.d" want
+  if is_gvisor && [ -n "$(bot_cpu_boost)" ]; then
+    want=$(cpu_boost_conf)
+    if [ -f "$dir/cpu-boost.conf" ] && [ "$(cat "$dir/cpu-boost.conf")" = "$want" ]; then return 0; fi
+    mkdir -p "$dir"
+    printf '%s\n' "$want" > "$dir/.cpu-boost.conf.tmp"
+    mv -f "$dir/.cpu-boost.conf.tmp" "$dir/cpu-boost.conf"
+    systemctl daemon-reload
+  else
+    remove_cpu_boost_dropin
+  fi
+}
+
+remove_cpu_boost_dropin() {
+  local dir="$UNIT_DIR/$unit.d"
+  # A gvisor start under way keeps its drop-in and record (its cpu-restore must
+  # still run and find them); they go at the first create or start with the unit
+  # down. Without zz-gvisor.conf they go at once: a native start's `+` helpers
+  # cannot run druzhok-ctl, and cpu-restore would fail it.
+  if [ -f "$dir/zz-gvisor.conf" ]; then
+    case "$(systemctl show -p ActiveState --value "$unit" 2>/dev/null || true)" in
+      active|activating|reloading|deactivating) return 0 ;;
+    esac
+  fi
+  rm -f -- "$CPU_BOOST_DIR/$name"
+  [ -f "$dir/cpu-boost.conf" ] || return 0
+  rm -f "$dir/cpu-boost.conf"
+  rmdir "$dir" 2>/dev/null || true
+  systemctl daemon-reload
+}
+
+# The cpu.max of the unit this helper runs in, or nothing: only the bot's own
+# start may change it (druzhok, which may run druzhok-ctl, is in its own cgroup).
+unit_cpu_max() {
+  local cg
+  cg=$(own_cgroup)
+  case "$cg" in */"$unit") echo "$CGROUP_ROOT$cg/cpu.max" ;; esac
+}
+
+# The unit's own quota per period of `p` µs, from systemd (CPUQuotaPerSecUSec:
+# "1s", "1.500000s", "500ms", "infinity"), or nothing. The live cpu.max is
+# never trusted as the base: a raise left on it would be raised again.
+unit_quota() {
+  local p=$1 v us
+  v=$(systemctl show -p CPUQuotaPerSecUSec --value "$unit" 2>/dev/null || true)
+  us=$(printf '%s\n' "$v" | awk '/^[0-9.]+ms$/ {printf "%d", $0 * 1000 + 0.5; next}
+    /^[0-9.]+us$/ {printf "%d", $0 + 0.5; next} /^[0-9.]+s$/ {printf "%d", $0 * 1000000 + 0.5; next}')
+  [[ "$us" =~ ^[1-9][0-9]*$ ]] || return 0
+  echo $(( us * p / 1000000 ))
+}
+
+# Raised only while no other bot starts: at most one start above its quota,
+# whatever start_concurrency says. A start that finds another starts at its
+# quota, as without the switch.
+cpu_boost() {
+  local pct f q p base raised others
+  is_gvisor || return 0
+  pct=$(bot_cpu_boost)
+  [ -n "$pct" ] || return 0
+  f=$(unit_cpu_max)
+  [ -n "$f" ] || { echo "druzhok-ctl: cpu-boost runs only in $unit's own start" >&2; return 0; }
+  # Only now, in the unit's own start: an older start's record goes.
+  rm -f -- "$CPU_BOOST_DIR/$name"
+  if [ "$pct" -le 100 ] || [ "$pct" -gt 400 ]; then
+    echo "druzhok-ctl: $name: BOT_START_CPU_BOOST=$pct is not 101-400; start CPU not raised" >&2; return 0
+  fi
+  read -r q p < "$f" || return 0
+  # "max": no quota to raise.
+  [[ "$q" =~ ^[0-9]+$ ]] && [[ "$p" =~ ^[0-9]+$ ]] || return 0
+  base=$(unit_quota "$p")
+  [ -n "$base" ] || { echo "druzhok-ctl: $name: no CPU quota on the unit; start CPU not raised" >&2; return 0; }
+  if [ "$q" != "$base" ]; then
+    # A raise left over (a cgroup systemd did not set again): the unit's own
+    # quota first, never a raise on a raise.
+    echo "druzhok-ctl: $name: cpu.max was $q, not the unit's $base: put back" >&2
+    echo "$base $p" > "$f" 2>/dev/null || { echo "druzhok-ctl: $name: could not put back the CPU quota" >&2; return 0; }
+    q=$base
+  fi
+  # Columns: UNIT LOAD ACTIVE SUB. A unit waiting to restart (SUB auto-restart, a
+  # crash loop) is not starting: it must not keep every other start at its quota.
+  others=$(systemctl list-units 'hermes@*.service' --state=activating --no-legend --plain 2>/dev/null |
+    awk '$4 != "auto-restart" {print $1}' | grep -cvxF "$unit" || true)
+  if [ "${others:-0}" -gt 0 ]; then
+    echo "druzhok-ctl: $name: $others other bot(s) starting; start CPU not raised" >&2; return 0
+  fi
+  raised=$(( q * pct / 100 ))
+  install -d -m 0700 -o root -g root "$CPU_BOOST_DIR"
+  echo "$p $raised $q" > "$CPU_BOOST_DIR/$name" || { rm -f -- "$CPU_BOOST_DIR/$name"; return 0; }
+  if ! echo "$raised $p" > "$f" 2>/dev/null; then
+    rm -f -- "$CPU_BOOST_DIR/$name"; echo "druzhok-ctl: $name: could not raise the start CPU" >&2; return 0
+  fi
+  echo "druzhok-ctl: $name: start CPU raised to ${pct}% of its quota until READY" >&2
+}
+
+# After READY: the unit's quota again, if cpu.max still holds what cpu-boost
+# wrote (a daemon-reload in between has put the unit's value back already). A
+# record it cannot read raised nothing it knows of: left alone.
+cpu_restore() {
+  local st="$CPU_BOOST_DIR/$name" f p raised orig cur base
+  f=$(unit_cpu_max)
+  [ -n "$f" ] || { echo "druzhok-ctl: cpu-restore runs only in $unit's own start" >&2; return 0; }
+  [ -f "$st" ] || return 0
+  if ! read -r p raised orig < "$st" || ! [[ "$p" =~ ^[0-9]+$ ]] || ! [[ "$raised" =~ ^[0-9]+$ ]] ||
+      ! [[ "$orig" =~ ^[0-9]+$ ]]; then
+    rm -f -- "$st"; return 0
+  fi
+  read -r cur _ < "$f" || die "cannot read the CPU quota of $name"
+  if [ "$cur" = "$raised" ]; then
+    # The unit's quota now; if systemd no longer says one (changed meanwhile),
+    # the value from before the raise.
+    base=$(unit_quota "$p")
+    echo "${base:-$orig} $p" > "$f" || die "could not put back the start CPU of $name"
+  fi
+  rm -f -- "$st"
+  echo "druzhok-ctl: $name: start CPU back to its quota" >&2
 }
 
 gvisor_prereqs() {
@@ -1319,6 +1462,7 @@ case "$cmd" in
     netns_dropin
     root_dropin
     gvisor_dropin
+    cpu_boost_dropin
     if [ -z "$(bot_net_addr)" ] && ! systemctl is-active --quiet "$unit"; then netns_release; fi
     ;;
   start|restart)
@@ -1340,6 +1484,7 @@ case "$cmd" in
     netns_dropin
     root_dropin
     gvisor_dropin
+    cpu_boost_dropin
     if [ -n "$(bot_net_addr)" ]; then
       # bot-netns@ comes up with the unit (Requires=) and outlives its stops.
       systemctl "$cmd" "$unit"
@@ -1490,6 +1635,7 @@ case "$cmd" in
     # Only now: nothing runs as the user any more, so netns-down can delete it.
     # root.conf first: the drop-in dir goes with the last file in it. The
     # unit is down, so the sandbox's lock file and stage dir go too.
+    remove_cpu_boost_dropin
     remove_gvisor_dropin
     rm -f -- "${SANDBOX_DIR:?}/$name.lock"
     if [ -L "$SANDBOX_STAGE/$name" ]; then rm -f -- "$SANDBOX_STAGE/$name"; else rm -rf -- "${SANDBOX_STAGE:?}/$name"; fi
@@ -1551,6 +1697,12 @@ case "$cmd" in
     ;;
   sandbox-post)
     sandbox_post
+    ;;
+  cpu-boost)
+    cpu_boost
+    ;;
+  cpu-restore)
+    cpu_restore
     ;;
   db-copy)
     user_exists || die "no such bot: $name"
