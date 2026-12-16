@@ -8,6 +8,7 @@ defmodule Druzhok.Lifecycle.Queue do
 
   @defaults [
     queue_tick_ms: 2_000,
+    queue_hurry_gap_ms: 200,
     grace_s: 60,
     extension_s: 180,
     drain_check_ms: 5_000,

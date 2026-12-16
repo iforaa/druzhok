@@ -57,6 +57,38 @@ defmodule DruzhokWebWeb.TelegramWebhookControllerTest do
     assert Inbox.next_waking(bot.id).update_id == 502
   end
 
+  describe "queue scheduler hurry" do
+    # Stands in for Lifecycle.Scheduler (not started in these tests).
+    setup do
+      refute Process.whereis(Druzhok.Lifecycle.Scheduler)
+      Process.register(self(), Druzhok.Lifecycle.Scheduler)
+      :ok
+    end
+
+    test "an update that wakes a sleeping bot hurries the scheduler", %{conn: conn, bot: bot} do
+      sleeping = Repo.update!(Ecto.Changeset.change(bot, sleeping: true, active: true))
+      assert response(push(conn, sleeping.name, @update, "sekret"), 200) == ""
+      assert_received :hurry
+    end
+
+    test "an awake bot's update does not", %{conn: conn, bot: bot} do
+      awake = Repo.update!(Ecto.Changeset.change(bot, sleeping: false, active: true))
+      assert response(push(conn, awake.name, @update, "sekret"), 200) == ""
+      refute_received :hurry
+    end
+
+    test "chatter that does not wake a sleeping bot does not", %{conn: conn, bot: bot} do
+      sleeping =
+        Repo.update!(Ecto.Changeset.change(bot, sleeping: true, active: true, mention_only: true))
+
+      Repo.insert!(%GroupChats{instance_id: bot.id, chat_id: -100, status: "approved"})
+      chatter = put_in(@update, ["message", "chat"], %{"id" => -100, "type" => "supergroup"})
+      assert response(push(conn, sleeping.name, chatter, "sekret"), 200) == ""
+      refute Inbox.next_pending(bot.id).wakes
+      refute_received :hurry
+    end
+  end
+
   test "a wrong or missing secret is refused and stores nothing", %{conn: conn, bot: bot} do
     assert response(push(conn, bot.name, @update, "nope"), 401)
     assert response(push(build_conn(), bot.name, @update, nil), 401)

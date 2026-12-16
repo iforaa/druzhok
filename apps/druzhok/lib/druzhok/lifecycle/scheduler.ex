@@ -4,7 +4,8 @@ defmodule Druzhok.Lifecycle.Scheduler do
   "Switch"). Does nothing while `bot_slots` is unset.
 
   A bot holds a slot while its row is active, not being deleted and not
-  sleeping. Every tick (2 s, or a poke) the scheduler reads the rows and:
+  sleeping. Every tick (2 s, or a poke; a webhook update for a sleeping bot
+  brings it forward, `hurry/0`) the scheduler reads the rows and:
 
   1. builds the line from live data, never stored: sleeping bots whose
      backoff is over and that have a `Lifecycle.Wake` reason, oldest first
@@ -43,6 +44,14 @@ defmodule Druzhok.Lifecycle.Scheduler do
 
   @doc "Look at the line now. No-op where the scheduler does not run."
   def poke, do: tell_self(:poke)
+
+  @doc """
+  A new update may have put a sleeping bot in the line: bring the next tick
+  forward, to no sooner than `queue_hurry_gap_ms` after the last pass. Only
+  the tick's time changes, never what a pass does; any number of hurries
+  before that tick are one. No-op where the scheduler does not run.
+  """
+  def hurry, do: tell_self(:hurry)
 
   @doc """
   The line as last computed: `[{bot name, wake reason}]`, head first. Exits
@@ -135,7 +144,9 @@ defmodule Druzhok.Lifecycle.Scheduler do
        summary: nil,
        warned: false,
        line: [],
-       timer: nil
+       timer: nil,
+       ran_at: nil,
+       dropped_at: nil
      }}
   end
 
@@ -150,11 +161,17 @@ defmodule Druzhok.Lifecycle.Scheduler do
     {:noreply, state |> run() |> schedule()}
   end
 
+  def handle_info(:hurry, state) do
+    flush(:hurry)
+    {:noreply, hurry_tick(state)}
+  end
+
   def handle_info({:grant_done, id, used?}, %{grants: grants} = state)
       when is_map_key(grants, id) do
     Process.demonitor(grants[id].ref, [:flush])
     if used?, do: send(self(), :poke)
-    {:noreply, %{state | grants: Map.delete(grants, id)}}
+    dropped_at = if used?, do: state.dropped_at, else: System.monotonic_time(:millisecond)
+    {:noreply, %{state | grants: Map.delete(grants, id), dropped_at: dropped_at}}
   end
 
   def handle_info({:switch_done, id}, %{switch: %{id: id, ref: ref}} = state) do
@@ -166,10 +183,17 @@ defmodule Druzhok.Lifecycle.Scheduler do
   def handle_info({:DOWN, ref, :process, _, _}, state) do
     grants = Map.reject(state.grants, fn {_id, g} -> g.ref == ref end)
 
+    # A granted controller that died counts as a dropped grant: hurries wait
+    # the full tick before granting again.
+    dropped_at =
+      if map_size(grants) < map_size(state.grants),
+        do: System.monotonic_time(:millisecond),
+        else: state.dropped_at
+
     state =
       case state do
-        %{switch: %{ref: ^ref}} -> %{state | switch: nil, grants: grants}
-        _ -> %{state | grants: grants}
+        %{switch: %{ref: ^ref}} -> %{state | switch: nil, grants: grants, dropped_at: dropped_at}
+        _ -> %{state | grants: grants, dropped_at: dropped_at}
       end
 
     {:noreply, state}
@@ -187,7 +211,32 @@ defmodule Druzhok.Lifecycle.Scheduler do
 
   defp schedule(state) do
     if state.timer, do: Process.cancel_timer(state.timer)
-    %{state | timer: Process.send_after(self(), :tick, Queue.opt(:queue_tick_ms))}
+
+    %{
+      state
+      | timer: Process.send_after(self(), :tick, Queue.opt(:queue_tick_ms)),
+        ran_at: System.monotonic_time(:millisecond)
+    }
+  end
+
+  # The tick moves only earlier: one already due sooner than the gap allows
+  # stays as it is. A grant dropped lately (a busy StartGate) keeps its full
+  # tick before the next attempt, as grant_done/2 wants: hurries never make
+  # the scheduler and a refused controller spin.
+  defp hurry_tick(state) do
+    now = System.monotonic_time(:millisecond)
+    after_pass = if state.ran_at, do: state.ran_at + Queue.opt(:queue_hurry_gap_ms), else: now
+    after_drop = if state.dropped_at, do: state.dropped_at + Queue.opt(:queue_tick_ms), else: now
+    wait = max(0, max(after_pass, after_drop) - now)
+
+    left = if state.timer, do: Process.read_timer(state.timer), else: false
+
+    if is_integer(left) and left <= wait do
+      state
+    else
+      if state.timer, do: Process.cancel_timer(state.timer)
+      %{state | timer: Process.send_after(self(), :tick, wait)}
+    end
   end
 
   # A bug here must not take the lifecycle supervisor down with it: the
