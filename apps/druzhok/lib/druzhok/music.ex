@@ -123,21 +123,28 @@ defmodule Druzhok.Music do
   """
   def request_tool(%Instance{} = inst, args) do
     with :ok <- can_send?(inst),
-         {:ok, description} <- description(args["description"]),
-         {:ok, recording} <- recording(inst, args["reference"]),
-         :ok <- no_unfinished(inst),
+         {:ok, old} <- unfinished(inst, args["_origin"]),
          :ok <- under_daily_cap(inst),
+         {:ok, recording} <- recording(inst, args["reference"]),
+         {:ok, description} <- if(recording, do: {:ok, nil}, else: description(args["description"])),
          {:ok, entry} <- pick_model(args["model"]),
          {:ok, request} <- normalize(entry, description, args),
          :ok <- lyrics_for(recording, request),
+         {:ok, flags} <- compare(inst, {request, recording, args["repeat"] == true}),
          {:ok, kopecks} <- price(inst, request),
-         {:ok, job} <- insert(inst, entry, request, kopecks, description, recording) do
+         {:ok, job} <- insert(inst, entry, request, kopecks, recording, flags, old) do
       by = if recording, do: " по записи владельца", else: ""
 
-      {:ok,
-       "Заказ принят: «#{job.caption}»#{by}, #{entry["name"] || entry["id"]}, #{Audio.rub(kopecks)}. " <>
-         "Кнопка «Оплатить» придёт владельцу сразу после твоего ответа. " <>
-         "Не повторяй текст песни: он есть в панели. Ответь коротко.",
+      notes = [
+        if(recording && args["description"] != nil, do: "Описание не используется: с записью звучание задаёт сама запись. Если нужно другое звучание — закажи без записи и опиши его."),
+        flags.note,
+        if(old, do: "Прошлый неоплаченный заказ заменён этим.")
+      ]
+
+      reply = "Заказ принят: «#{song_title(job)}»#{by}, #{entry["name"] || entry["id"]}, #{Audio.rub(kopecks)}. " <>
+        "Кнопка «Оплатить» придёт владельцу сразу после твоего ответа. Ответь коротко."
+
+      {:ok, Enum.join(Enum.reject([reply | notes], &is_nil/1), " "),
        %{pay_message_after_reply: true, price_kopecks: kopecks, model: entry["id"], reference: recording != nil}}
     end
   end
@@ -149,9 +156,10 @@ defmodule Druzhok.Music do
 
   defp recording(inst, n) when n in 1..3 do
     if Druzhok.Telegram.Webhook.webhook?(inst) do
-      case Recordings.get(inst.id, n) do
+      recordings = Enum.filter(Recordings.list(inst.id), &(&1.owner == inst.owner_telegram_id))
+      case Enum.at(recordings, n - 1) do
         nil ->
-          case length(Recordings.list(inst.id)) do
+          case length(recordings) do
             0 -> {:error, @no_recording}
             have -> {:error, "Записей владельца сейчас #{have}: укажите reference от 1 до #{have}. " <> @no_recording}
           end
@@ -172,6 +180,8 @@ defmodule Druzhok.Music do
   defp lyrics_for(_rec, %{"lyrics" => l}) when is_binary(l) and l != "", do: :ok
   defp lyrics_for(_rec, _request), do: {:error, "Для песни по записи нужен текст песни (lyrics)."}
 
+  defp can_send?(%Instance{cabinet_off: true}), do: {:error, "Панель бота недоступна."}
+
   defp can_send?(%Instance{telegram_token: t, ruoc_api_key: k, owner_telegram_id: o} = inst)
        when is_binary(t) and is_binary(k) and is_integer(o) do
     if Panel.url(inst), do: :ok, else: {:error, "Панель бота недоступна, песню сейчас не заказать."}
@@ -191,13 +201,82 @@ defmodule Druzhok.Music do
 
   defp description(_), do: {:error, "Опишите, какую песню сочинить."}
 
-  defp no_unfinished(inst) do
-    expire_stale(inst.id)
-    drop_refused(inst.id)
+  @busy "Предыдущая песня ещё ждёт подтверждения владельца или делается. Новую можно заказать после неё."
 
-    if Repo.exists?(from(j in Job, where: j.instance_id == ^inst.id and j.status in ^Job.unfinished())),
-      do: {:error, "Предыдущая песня ещё ждёт подтверждения владельца или делается. Новую можно заказать после неё."},
-      else: :ok
+  defp unfinished(inst, origin) do
+    expire_stale(inst.id)
+
+    case Repo.one(from(j in Job, where: j.instance_id == ^inst.id and j.status in ^Job.unfinished())) do
+      nil -> {:ok, nil}
+      %Job{status: "awaiting_owner", id: id} ->
+        if owner_origin?(origin, inst.owner_telegram_id), do: {:ok, id}, else: {:error, @busy}
+      _ -> {:error, "Предыдущая песня ещё делается. Новую можно заказать после неё."}
+    end
+  end
+
+  defp owner_origin?(%{"platform" => "telegram", "chat_type" => "dm", "chat_id" => chat}, owner),
+    do: chat == Integer.to_string(owner)
+
+  defp owner_origin?(_, _), do: false
+
+  defp latest_run(instance_id) do
+    cutoff = DateTime.add(now(), -86_400, :second)
+    from(j in Job,
+      where: j.instance_id == ^instance_id and j.inserted_at >= ^cutoff and
+        (not is_nil(j.gateway_job_id) or (j.status == "failed" and j.error == ^@unknown)),
+      order_by: [desc: j.inserted_at, desc: j.id], limit: 1)
+  end
+
+  defp compare(inst, {request, recording, repeat}) do
+    last = Repo.one(latest_run(inst.id))
+    previous = if last, do: last.request, else: %{}
+    unique = recording && recording.file_unique_id
+    same_recording = last != nil and present?(unique) and unique == last.reference_unique_id
+    lyrics = lyrics_key(request["lyrics"])
+    same_lyrics = last != nil and lyrics == lyrics_key(previous["lyrics"])
+    text = request["text"]
+    old_text = if last && !last.reference_file_id, do: previous["text"]
+    same_text = present?(text) and text == old_text
+    refuse = not repeat and same_lyrics and (same_recording or same_text) and request["model"] == previous["model"]
+
+    Logger.info("[music] #{inst.name} compare: same_recording=#{same_recording} same_lyrics=#{same_lyrics} " <>
+      "same_text=#{same_text} repeat=#{repeat} result=#{if refuse, do: "refused", else: "accepted"}")
+
+    if refuse do
+      {:error, "Это тот же заказ, что и прошлая песня: модель получит то же самое и звучание повторится. Если владелец хочет другое — убери reference и опиши звучание заново (и новый текст). Если он просит ещё вариант того же — repeat: true."}
+    else
+      note = cond do
+        same_recording and not same_lyrics -> "Запись та же, что в прошлой песне: звучание будет похожим."
+        extended?(text, old_text) -> "Описание — это прошлое плюс дописки. Лучше коротко заново, что нужно."
+        true -> nil
+      end
+      {:ok, %{last_id: last && last.id, same_recording: same_recording, same_lyrics: same_lyrics and present?(lyrics), note: note}}
+    end
+  end
+
+  defp extended?(text, old) when is_binary(text) and is_binary(old) do
+    size = String.length(old)
+    String.length(text) > size and String.starts_with?(text, String.slice(old, 0, div(size * 4 + 4, 5)))
+  end
+
+  defp extended?(_, _), do: false
+
+  @doc false
+  # fal_audio.go tagsOnOwnLines splits every leading tag, leaving inline tags alone.
+  def lyrics_key(nil), do: nil
+  def lyrics_key(lyrics) do
+    lyrics
+    |> String.trim()
+    |> String.split("\n")
+    |> Enum.flat_map(&split_tags/1)
+    |> Enum.map_join("\n", fn line -> line |> String.replace(~r/\s+/u, " ") |> String.trim() end)
+  end
+
+  defp split_tags(line) do
+    case Regex.run(~r/^[ \t]*(\[[^\]]*\])(.*)$/u, line) do
+      [_, tag, rest] -> if String.trim(rest) == "", do: [tag], else: [tag | split_tags(String.trim(rest))]
+      nil -> [line]
+    end
   end
 
   defp under_daily_cap(inst) do
@@ -243,14 +322,16 @@ defmodule Druzhok.Music do
   end
 
   @doc false
-  # The request as the gateway takes it: text, lyrics only on a model that
+  # Recording: model and lyrics only. Add reference for the quote, reference_id
+  # for the submit. By description: text, lyrics only on a model that
   # sings, duration only on a timed model (its default when none is asked,
   # wav/flac at most 4 min so the file fits Telegram).
   def normalize(entry, description, args) do
-    request = %{"model" => entry["id"], "text" => description}
+    request = %{"model" => entry["id"]}
+    request = if args["reference"], do: request, else: Map.put(request, "text", description)
 
     with {:ok, request} <- put_lyrics(request, entry, args["lyrics"]) do
-      put_duration(request, entry, args["duration"])
+      if args["reference"], do: {:ok, request}, else: put_duration(request, entry, args["duration"])
     end
   end
 
@@ -298,13 +379,14 @@ defmodule Druzhok.Music do
 
   defp price(inst, request) do
     # hermes gives an MCP call 30 s; the catalogue is cached, so this is most of it.
+    request = if Map.has_key?(request, "text"), do: request, else: Map.put(request, "reference", true)
     case Audio.quote_price(inst.ruoc_api_key, request, receive_timeout: 15_000) do
       {:ok, kopecks} ->
         {:ok, kopecks}
 
       {:status, status, _headers, body} ->
         {_type, message} = Audio.error_of(body)
-        Logger.warning("[music] #{inst.name} quote: HTTP #{status} #{message}")
+        Logger.warning("[music] #{inst.name} quote: HTTP #{status}")
         {:error, "Не получилось посчитать цену" <> if(message, do: ": #{message}", else: ".")}
 
       {:error, reason} ->
@@ -313,8 +395,11 @@ defmodule Druzhok.Music do
     end
   end
 
-  defp insert(inst, entry, request, kopecks, description, recording) do
+  defp insert(inst, entry, request, kopecks, recording, flags, old) do
     job = %Job{
+      same_recording: flags.same_recording,
+      same_lyrics: flags.same_lyrics,
+      reference_unique_id: recording && recording.file_unique_id,
       reference_file_id: recording && recording.file_id,
       reference_message_id: recording && recording.message_id,
       instance_id: inst.id,
@@ -324,14 +409,63 @@ defmodule Druzhok.Music do
       quoted_kopecks: kopecks,
       model: entry["id"],
       format: entry["format"],
-      caption: caption(description)
+      caption: caption(request["text"] || lyric_caption(request["lyrics"]))
     }
 
-    {:ok, Repo.insert!(job)}
+    result = Repo.transaction(fn ->
+      case Repo.get(Instance, inst.id) do
+        %Instance{cabinet_off: true} -> Repo.rollback("Панель бота недоступна.")
+        %Instance{delete_requested: false, owner_telegram_id: owner} when owner == inst.owner_telegram_id -> :ok
+        _ -> Repo.rollback("У этого бота нет владельца, песню заказать нельзя.")
+      end
+
+      previous = if old, do: supersede(inst.id, old)
+      # A first order can be placed, paid and finished while our quote is out.
+      latest_id = latest_run(inst.id) |> select([j], j.id) |> Repo.one()
+      if latest_id != flags.last_id, do: Repo.rollback(:changed)
+      with {:error, why} <- under_daily_cap(inst), do: Repo.rollback(why)
+      job = Repo.insert!(job, log: false)
+      if previous, do: Repo.update!(Ecto.Changeset.change(previous, superseded_by_id: job.id))
+      {job, previous}
+    end, mode: :immediate)
+
+    case result do
+      {:ok, {job, previous}} ->
+        if previous, do: edit_replaced(inst, previous)
+        {:ok, job}
+
+      {:error, :changed} ->
+        case old && Repo.get(Job, old) do
+          %Job{status: s} when s in ["submitting", "pending"] ->
+            {:error, "Владелец уже оплачивает прошлую песню, новую можно заказать после неё."}
+          _ -> {:error, "Прошлый заказ только что изменился. Закажи снова."}
+        end
+
+      error -> error
+    end
   rescue
-    # The partial unique index: another request of this bot got in first.
-    _e in Ecto.ConstraintError ->
-      {:error, "Предыдущая песня ещё ждёт подтверждения владельца или делается. Новую можно заказать после неё."}
+    _e in Ecto.ConstraintError -> {:error, @busy}
+  end
+
+  defp supersede(instance_id, id) do
+    query = from j in Job,
+      where: j.id == ^id and j.instance_id == ^instance_id and j.status == "awaiting_owner",
+      update: [set: [note_acked_seq: j.note_seq]]
+
+    case Repo.update_all(query, set: [status: "superseded", superseded_by_id: nil, finished_at: now(), updated_at: now()]) do
+      {1, _} -> Repo.get!(Job, id)
+      _ -> Repo.rollback(:changed)
+    end
+  end
+
+  @doc false
+  # Pre-migration recording orders have a description-derived caption.
+  def song_title(%Job{reference_file_id: nil} = job), do: job.caption
+  def song_title(%Job{} = job), do: caption(lyric_caption(job.request["lyrics"] || ""))
+
+  defp lyric_caption(lyrics) do
+    lyrics |> lyrics_key() |> String.split("\n")
+    |> Enum.find("по вашей записи", &(&1 != "" and not Regex.match?(~r/^\[[^\]]*\]$/, &1)))
   end
 
   defp caption(description) do
@@ -394,7 +528,7 @@ defmodule Druzhok.Music do
   Claims the row's pay message (one conditional update, so the turn-complete
   and the fallback never both send) and sends it. `:sent`, `:taken` (already
   claimed, or no longer awaiting the owner) or `:failed` (the row is
-  cancelled and the bot hears `not_sent`). A crash between the claim and the
+  cancelled and the bot hears `not_sent` only if still awaiting payment). A crash between the claim and the
   send leaves the row unsent; it expires at 30 min.
   """
   def send_pay_message(%Job{id: id}) do
@@ -454,8 +588,12 @@ defmodule Druzhok.Music do
       end
 
     url = Panel.url(inst, [{"music", job.token}])
-    by = if job.reference_message_id, do: " по этой записи", else: ""
-    text = "Песня#{by}: #{job.caption}, #{entry["name"] || job.model}, #{Audio.rub(job.quoted_kopecks)}"
+    mode = if job.reference_file_id, do: "Песня по вашей записи (звучание задаёт запись)", else: "Песня по описанию"
+    text = [
+      "#{mode}: #{song_title(job)}, #{entry["name"] || job.model}, #{Audio.rub(job.quoted_kopecks)}",
+      if(job.same_recording, do: "Та же запись, что в прошлой песне."),
+      if(job.same_lyrics, do: "Тот же текст, что в прошлой песне.")
+    ] |> Enum.reject(&is_nil/1) |> Enum.join("\n")
     markup = %{inline_keyboard: [[%{text: "Оплатить", web_app: %{url: url}}]]}
 
     # A reply to the recording, so the owner sees which one; sent anyway if it was deleted.
@@ -470,8 +608,11 @@ defmodule Druzhok.Music do
         else: {:error, :no_owner_or_panel}
 
     case result do
-      {:ok, _} ->
+      {:ok, %{"message_id" => id}} ->
+        remember_message(inst, job, id)
         :ok
+
+      {:ok, _} -> :ok
 
       {:error, why} ->
         Logger.warning("[music] #{inst.name} job #{job.id}: owner not asked: #{inspect(why) |> String.slice(0, 200)}")
@@ -479,6 +620,40 @@ defmodule Druzhok.Music do
         {:error, :not_sent}
     end
   end
+
+  # Telegram already accepted the message. Losing its id must never cancel the order.
+  defp remember_message(inst, job, id) do
+    ids = [pay_chat_id: inst.owner_telegram_id, pay_message_id: id]
+    {n, _} = Repo.update_all(from(j in Job, where: j.id == ^job.id and j.status == "awaiting_owner"), set: ids)
+
+    if n == 0 and match?(%Job{status: "superseded"}, Repo.get(Job, job.id)),
+      do: edit_replaced(inst, struct(job, ids))
+  catch
+    _, _ -> Logger.warning("[music] job #{job.id}: could not save pay message id")
+  end
+
+  defp edit_replaced(_, %Job{pay_message_id: nil}), do: :ok
+
+  defp edit_replaced(inst, job) do
+    case in_background(fn -> edit_message(inst, job) end) do
+      {:error, _} -> edit_failed(job)
+      _ -> :ok
+    end
+  catch
+    _, _ -> edit_failed(job)
+  end
+
+  defp edit_message(inst, job) do
+    case API.edit_message_text(inst.telegram_token, job.pay_chat_id, job.pay_message_id,
+           "Заказ заменён новым, денег не списано.", %{reply_markup: %{inline_keyboard: []}}) do
+      {:ok, _} -> :ok
+      _ -> edit_failed(job)
+    end
+  catch
+    _, _ -> edit_failed(job)
+  end
+
+  defp edit_failed(job), do: Logger.warning("[music] job #{job.id}: pay message edit failed")
 
   # --- the owner's panel -----------------------------------------------------
 
@@ -508,8 +683,6 @@ defmodule Druzhok.Music do
 
         result =
           Repo.transaction(fn ->
-            if submitted_today(inst.id) >= @per_day, do: Repo.rollback(:daily_cap)
-
             {n, _} =
               Repo.update_all(
                 from(j in Job,
@@ -521,7 +694,8 @@ defmodule Druzhok.Music do
               )
 
             if n != 1, do: Repo.rollback(:not_awaiting)
-          end)
+            if submitted_today(inst.id) > @per_day, do: Repo.rollback(:daily_cap)
+          end, mode: :immediate)
 
         case result do
           {:ok, _} ->
@@ -532,7 +706,7 @@ defmodule Druzhok.Music do
             {:error, 429, "music_daily_cap", "Лимит: #{@per_day} песен в день. Попробуйте завтра."}
 
           {:error, :not_awaiting} ->
-            {:error, 409, "music_not_awaiting", "уже неактуально"}
+            conflict(job)
         end
     end
   end
@@ -552,7 +726,14 @@ defmodule Druzhok.Music do
 
         if n == 1,
           do: {:ok, describe(Repo.get!(Job, job.id))},
-          else: {:error, 409, "music_not_awaiting", "уже неактуально"}
+          else: conflict(job)
+    end
+  end
+
+  defp conflict(job) do
+    case Repo.get(Job, job.id) do
+      %Job{status: "superseded"} -> {:error, 409, "music_superseded", "Этот заказ заменён новым."}
+      _ -> {:error, 409, "music_not_awaiting", "уже неактуально"}
     end
   end
 
@@ -573,7 +754,10 @@ defmodule Druzhok.Music do
     %{
       id: job.id,
       state: job.status,
-      description: job.request["text"],
+      mode: if(job.reference_file_id, do: "recording", else: "description"),
+      same_recording: job.same_recording,
+      same_lyrics: job.same_lyrics,
+      description: if(!job.reference_file_id, do: job.request["text"]),
       lyrics: job.request["lyrics"],
       duration: job.request["duration"],
       model: job.model,
@@ -619,7 +803,7 @@ defmodule Druzhok.Music do
             # Prepared again at every submit (a second «Оплатить» after a 402 too):
             # the gateway keeps a reference 1 h, and nothing of it is stored here.
             case Reference.prepare(inst, job.reference_file_id) do
-              {:ok, ref} -> send_paid(inst, job, Map.put(job.request, "reference_id", ref))
+              {:ok, ref} -> send_paid(inst, job, job.request |> Map.take(["model", "lyrics"]) |> Map.put("reference_id", ref))
               {:error, why} -> {:not_prepared, why}
             end
 
@@ -639,7 +823,7 @@ defmodule Druzhok.Music do
           late = if n == 1, do: 0, else: revive(id, gateway_id)
 
           # Money moves only now that the gateway took the job (never at «Оплатить»).
-          if n == 1 or late == 1, do: Notes.write(job, "paid")
+          if n == 1 or late == 1, do: Notes.write(job, "paid", %{}, status: "pending")
 
           cond do
             n == 1 -> Logger.info("[music] #{inst.name} job #{id}: submitted as #{gateway_id}")
@@ -716,8 +900,8 @@ defmodule Druzhok.Music do
   end
 
   defp refused_before_start(job, inst, {:status, status, _headers, body}) do
-    {type, message} = Audio.error_of(body)
-    Logger.warning("[music] #{inst.name} job #{job.id}: refused HTTP #{status} #{type} #{message}")
+    {type, _message} = Audio.error_of(body)
+    Logger.warning("[music] #{inst.name} job #{job.id}: refused HTTP #{status} #{type}")
 
     if status == 402 or (status == 429 and type == "usage_limit_reached"),
       do: Druzhok.Cabinet.out_of_money(inst.id)
@@ -738,10 +922,11 @@ defmodule Druzhok.Music do
     money? = status == 402 or type == "usage_limit_reached"
 
     if money? and seconds_left(job) > 0 and back_to_owner(job, why) do
-      Notes.write(job, "refused", %{why: why, charge: :none})
-
-      tell(inst, "Песня «#{job.caption}» не оплачена: #{why}. Денег не списано. " <>
-        "Заказ ждёт ещё #{minutes_left(job)} мин: пополните баланс и нажмите «Оплатить» в том же сообщении ещё раз.")
+      if Repo.exists?(from j in Job, where: j.id == ^job.id and j.status == "awaiting_owner" and
+           j.note_kind == "refused" and j.note_seq == ^(job.note_seq + 1)) do
+        tell(inst, "Песня «#{song_title(job)}» не оплачена: #{why}. Денег не списано. " <>
+          "Если заказ ещё ждёт оплаты, пополните баланс и нажмите «Оплатить» в том же сообщении в течение #{minutes_left(job)} мин.")
+      end
     else
       fail(job, inst, why, :not_started)
     end
@@ -752,13 +937,18 @@ defmodule Druzhok.Music do
   # owner, and the same «Оплатить» works after a top-up until the request
   # expires. `submitted_at` is cleared so it does not count toward the daily cap.
   defp back_to_owner(job, why) do
-    {n, _} =
-      Repo.update_all(
-        from(j in Job, where: j.id == ^job.id and j.status == "submitting" and is_nil(j.gateway_job_id)),
-        set: [status: "awaiting_owner", submitted_at: nil, sent_at: nil, error: why, updated_at: now()]
-      )
+    {:ok, restored} = Repo.transaction(fn ->
+      {n, _} =
+        Repo.update_all(
+          from(j in Job, where: j.id == ^job.id and j.status == "submitting" and is_nil(j.gateway_job_id)),
+          set: [status: "awaiting_owner", submitted_at: nil, sent_at: nil, error: why, updated_at: now()]
+        )
 
-    n == 1
+      if n == 1, do: Notes.write(job, "refused", %{why: why, charge: :none}, status: "awaiting_owner", wake: false)
+      n == 1
+    end, mode: :immediate)
+    if restored, do: Notes.wake(job.instance_id)
+    restored
   end
 
   defp seconds_left(job), do: DateTime.diff(DateTime.add(job.inserted_at, @awaiting_ttl_s, :second), now(), :second)
@@ -779,13 +969,6 @@ defmodule Druzhok.Music do
     |> Repo.all()
     |> Task.async_stream(&follow/1, max_concurrency: 4, timeout: 600_000, on_timeout: :kill_task)
     |> Stream.run()
-  end
-
-  # A song refused for money waits for the owner's second «Оплатить»; a new
-  # request from the bot replaces it instead of being refused by the lock.
-  defp drop_refused(instance_id) do
-    from(j in Job, where: j.instance_id == ^instance_id and j.status == "awaiting_owner" and not is_nil(j.error))
-    |> Repo.update_all(set: [status: "expired", finished_at: now(), updated_at: now()])
   end
 
   # `instance_id` nil: every bot's.
@@ -857,18 +1040,18 @@ defmodule Druzhok.Music do
   end
 
   defp too_big(job, inst) do
-    tell(inst, "Песня «#{job.caption}» готова, но файл больше 50 МБ: Telegram не принимает такие от ботов. Номер для поддержки: music-#{job.id}.")
+    tell(inst, "Песня «#{song_title(job)}» готова, но файл больше 50 МБ: Telegram не принимает такие от ботов. Номер для поддержки: music-#{job.id}.")
     mark(job, "failed", "файл больше 50 МБ", charge: :charged)
   end
 
   defp upload(job, inst, bytes, type) do
     format = job.format || "mp3"
     file = {:upload, bytes, "song-#{job.id}.#{format}", content_type(format, type)}
-    caption = "Песня: #{job.caption}"
+    caption = "Песня: #{song_title(job)}"
 
     result =
       if format in ["mp3", "m4a"],
-        do: API.send_audio(inst.telegram_token, inst.owner_telegram_id, file, %{caption: caption, title: job.caption}),
+        do: API.send_audio(inst.telegram_token, inst.owner_telegram_id, file, %{caption: caption, title: song_title(job)}),
         else: API.send_document(inst.telegram_token, inst.owner_telegram_id, file, %{caption: caption})
 
     case result do
@@ -883,7 +1066,7 @@ defmodule Druzhok.Music do
         if transient?(why) and not overdue?(job) do
           :ok
         else
-          tell(inst, "Песня «#{job.caption}» готова, но Telegram не принял файл. Номер для поддержки: music-#{job.id}.")
+          tell(inst, "Песня «#{song_title(job)}» готова, но Telegram не принял файл. Номер для поддержки: music-#{job.id}.")
           mark(job, "failed", "Telegram не принял файл", charge: :charged)
         end
     end
@@ -920,10 +1103,10 @@ defmodule Druzhok.Music do
     if mark(job, "failed", why, Keyword.put(opts, :charge, charge)) do
       text =
         case kind do
-          :not_started -> "Песня «#{job.caption}» не началась: #{why}. Денег не списано."
-          :unknown -> "Песня «#{job.caption}»: неизвестно, началась ли она, возможно, деньги списаны. Номер для поддержки: music-#{job.id}."
-          :ended -> "Песня «#{job.caption}» не получилась: #{why}. Денег не списано."
-          :charged -> "Песня «#{job.caption}»: #{why}, а оплата прошла. Номер для поддержки: music-#{job.id}."
+          :not_started -> "Песня «#{song_title(job)}» не началась: #{why}. Денег не списано."
+          :unknown -> "Песня «#{song_title(job)}»: неизвестно, началась ли она, возможно, деньги списаны. Номер для поддержки: music-#{job.id}."
+          :ended -> "Песня «#{song_title(job)}» не получилась: #{why}. Денег не списано."
+          :charged -> "Песня «#{song_title(job)}»: #{why}, а оплата прошла. Номер для поддержки: music-#{job.id}."
         end
 
       tell(inst, text)
@@ -952,7 +1135,7 @@ defmodule Druzhok.Music do
 
     {n, _} = Repo.update_all(q, set: [status: status, error: error, finished_at: now(), updated_at: now()])
 
-    if n == 1 and status == "failed", do: Notes.write(job, "failed", %{why: error, charge: opts[:charge] || :none})
+    if n == 1 and status == "failed", do: Notes.write(job, "failed", %{why: error, charge: opts[:charge] || :none}, status: "failed")
 
     n == 1
   end

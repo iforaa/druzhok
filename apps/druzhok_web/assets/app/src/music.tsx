@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react"
-import { explain, panelApi, type MusicJob, type MusicState } from "./api"
+import { APIError, explain, panelApi, type MusicJob, type MusicState } from "./api"
 import { closePanel, hapticNotice } from "./telegram"
 import { ErrorNote, Skeleton } from "./ui"
 
@@ -18,6 +18,7 @@ const stateText: Record<MusicState, string> = {
   done: "Готово: песня отправлена в чат с ботом.",
   failed: "Не получилось",
   cancelled: "Отменено. Деньги не списаны.",
+  superseded: "Этот заказ заменён новым. Денег не списано. Новая кнопка «Оплатить» — в последнем сообщении бота.",
   expired: "Уже неактуально: попросите бота ещё раз.",
 }
 
@@ -41,7 +42,7 @@ export default function Music({ token, onClose }: { token: string; onClose: () =
   const load = () =>
     panelApi.music(token).then(
       (j) => {
-        setJob(j)
+        setJob((current) => current?.id === j.id && current.state === "superseded" ? current : j)
         setError(null)
       },
       (err) => setError(explain(err)),
@@ -69,14 +70,17 @@ export default function Music({ token, onClose }: { token: string; onClose: () =
     try {
       const next = await (pay ? panelApi.payMusic(token) : panelApi.cancelMusic(token))
       setJob(next)
-      // «Оплатить» answers once the order is on its way (submitting); 404, 409
-      // and 429 are errors and stay on screen below.
+      // Close only after a successful payment decision.
       if (pay && following.includes(next.state)) {
         setSent(true)
         hapticNotice("success")
         closeTimer.current = window.setTimeout(closePanel, closeAfterPayMs)
       }
     } catch (err) {
+      if (err instanceof APIError && err.kind === "music_superseded") {
+        setJob((current) => current && { ...current, state: "superseded" })
+        return
+      }
       const why = explain(err)
       // The song may have moved on (paid elsewhere, expired): show what it is now,
       // and keep the refusal (an «open the panel again» must stay on screen).
@@ -103,12 +107,14 @@ export default function Music({ token, onClose }: { token: string; onClose: () =
 
   return (
     <>
-      <h1 className="screen-title">{job.reference ? "Песня по вашей записи" : "Песня"}</h1>
+      <h1 className="screen-title">{job.mode === "recording" ? "Песня по вашей записи" : "Песня по описанию"}</h1>
       <section className="card">
+        {job.same_recording && <p>Та же запись, что в прошлой песне.</p>}
+        {job.same_lyrics && <p>Тот же текст, что в прошлой песне.</p>}
         <dl className="pairs">
           <div>
             <dt>Что</dt>
-            <dd>{job.description}</dd>
+            <dd>{job.mode === "recording" ? "Звучание задаёт ваша запись" : job.description}</dd>
           </div>
           {job.lyrics ? (
             <div>
@@ -146,7 +152,7 @@ export default function Music({ token, onClose }: { token: string; onClose: () =
       {job.state === "awaiting_owner" && job.error ? (
         <p className="note-error">Не оплачено: {job.error}. Пополните баланс и нажмите «Оплатить» ещё раз.</p>
       ) : null}
-      {error ? <p className="note-error">{error}</p> : null}
+      {error && job.state !== "superseded" ? <p className="note-error">{error}</p> : null}
 
       {job.state === "awaiting_owner" ? (
         <div className="buttons">

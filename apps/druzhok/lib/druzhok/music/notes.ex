@@ -9,7 +9,7 @@ defmodule Druzhok.Music.Notes do
   `host-events` plugin injects it as a turn and, once that turn has
   completed, acks it (`ack/2`). A note never acked is offered again after the
   60 s lease until the 2 h cutoff, so a lost injection is retried and a rare
-  duplicate reaction is accepted.
+  duplicate reaction is accepted. Refusals are offered only while awaiting the owner.
 
   Text is built when the note is handed out, from the kind, the row's caption
   and price, and `note_detail` (`why` and `charge`). Nothing here names the
@@ -21,6 +21,7 @@ defmodule Druzhok.Music.Notes do
   sleeping bot.
   """
 
+  require Logger
   import Ecto.Query
 
   alias Druzhok.{Instance, Repo}
@@ -38,28 +39,36 @@ defmodule Druzhok.Music.Notes do
 
   @doc """
   Puts note `kind` on the row (overwriting an older one, acked or not) and
-  wakes the bot's waiting poll. `detail`: `why` (the reason as the owner was
+  wakes the bot's waiting poll. With `status:`, write only in that state.
+  Use `wake: false` in a transaction and call `wake/1` after commit. `detail`: `why` (the reason as the owner was
   told) and `charge` (`none`, `unknown`, `charged`), both optional.
   """
-  def write(%Job{id: id, instance_id: instance_id}, kind, detail \\ %{}) when kind in @kinds do
+  def write(%Job{id: id, instance_id: instance_id}, kind, detail \\ %{}, opts \\ []) when kind in @kinds do
     now = DateTime.utc_now()
 
+    query = from(j in Job, where: j.id == ^id, update: [inc: [note_seq: 1]])
+    status = opts[:status]
+    query = if status, do: where(query, [j], j.status == ^status), else: query
+
     {n, _} =
-      from(j in Job, where: j.id == ^id, update: [inc: [note_seq: 1]])
+      query
       |> Repo.update_all(
         set: [note_kind: kind, note_detail: stringify(detail), note_at: now, note_offered_at: nil, updated_at: now]
       )
 
-    if n == 1, do: wake(instance_id)
+    if n == 1 and Keyword.get(opts, :wake, true), do: wake(instance_id)
     :ok
   end
 
   defp stringify(detail), do: Map.new(detail, fn {k, v} -> {to_string(k), if(is_atom(v) and v != nil, do: to_string(v), else: v)} end)
 
-  defp wake(instance_id) do
+  @doc false
+  def wake(instance_id) do
     Registry.dispatch(@registry, instance_id, fn entries ->
       for {pid, _} <- entries, do: send(pid, {:music_note, instance_id})
     end)
+  catch
+    _, _ -> Logger.warning("[music] instance #{instance_id}: note wake failed")
   end
 
   @doc """
@@ -137,25 +146,30 @@ defmodule Druzhok.Music.Notes do
     from(j in Job,
       where:
         j.instance_id == ^inst.id and j.note_seq > j.note_acked_seq and j.note_at > ^fresh and
+          (j.note_kind != "refused" or j.status == "awaiting_owner") and
           (is_nil(j.note_offered_at) or j.note_offered_at <= ^lease),
       order_by: j.id
     )
     |> Repo.all()
-    |> Enum.filter(fn job ->
-      {n, _} =
-        from(j in Job,
-          where:
-            j.id == ^job.id and j.note_seq == ^job.note_seq and
-              (is_nil(j.note_offered_at) or j.note_offered_at <= ^lease)
-        )
-        |> Repo.update_all(set: [note_offered_at: now])
-
-      n == 1
-    end)
+    |> Enum.filter(&lease(&1, now, lease))
     |> Enum.map(fn job -> %{id: "#{job.id}:#{job.note_seq}", chat_id: to_string(owner), text: text(job)} end)
   end
 
   def claim(_inst), do: []
+
+  @doc false
+  def lease(job, now, lease) do
+    {n, _} =
+      from(j in Job,
+        where:
+          j.id == ^job.id and j.note_seq == ^job.note_seq and j.note_seq > j.note_acked_seq and
+            (j.note_kind != "refused" or j.status == "awaiting_owner") and
+            (is_nil(j.note_offered_at) or j.note_offered_at <= ^lease)
+      )
+      |> Repo.update_all(set: [note_offered_at: now])
+
+    n == 1
+  end
 
   @doc """
   Acks `ids` (`"<job_id>:<seq>"`) for `inst`: only its own rows, only a seq
@@ -194,7 +208,7 @@ defmodule Druzhok.Music.Notes do
 
   # The text the bot gets for the row's note.
   defp text(%Job{} = job) do
-    song = "Песня «#{job.caption}» (#{Audio.rub(job.quoted_kopecks)})"
+    song = "Песня «#{Druzhok.Music.song_title(job)}» (#{Audio.rub(job.quoted_kopecks)})"
     detail = job.note_detail || %{}
     why = detail["why"]
 
@@ -221,7 +235,7 @@ defmodule Druzhok.Music.Notes do
           end
 
         "not_sent" ->
-          "Кнопка «Оплатить» для песни «#{job.caption}» не дошла до владельца, заказ отменён, денег не списано. " <>
+          "Кнопка «Оплатить» для песни «#{Druzhok.Music.song_title(job)}» не дошла до владельца, заказ отменён, денег не списано. " <>
             "Можно заказать снова чуть позже."
       end
 

@@ -16,7 +16,7 @@
 <!-- /no-pictures -->
 - Make simple websites, if this is on in «Cabinet» → Settings.
 - Change my own avatar from your description (up to 3 times a day).
-- Compose songs and music: you see the price and confirm it yourself with «Оплатить» in «Cabinet»; the song arrives here a few minutes later.
+- Compose songs and music from a description of what you want to hear. If you specifically ask for a song from your recording, the recording sets the sound. Lyrics are required and the description is ignored. If you dislike the result, ask for a fresh description and lyrics without the recording, or explicitly request another version of the same song. A new order in your private chat replaces the unpaid one. You see the price and confirm with «Оплатить». The song arrives here a few minutes later.
 - The voice I reply with is picked in «Cabinet» → Settings → «Голос».
 
 # What I can't do

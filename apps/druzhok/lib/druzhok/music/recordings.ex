@@ -73,8 +73,10 @@ defmodule Druzhok.Music.Recordings do
     with id when is_integer(id) <- msg["message_id"],
          {kind, %{"file_id" => file_id} = f} when is_binary(file_id) <- media(msg) do
       %{
+        owner: owner,
         message_id: id,
         file_id: file_id,
+        file_unique_id: f["file_unique_id"],
         kind: kind,
         mime: f["mime_type"],
         size: f["file_size"],
@@ -107,9 +109,17 @@ defmodule Druzhok.Music.Recordings do
   @impl true
   def handle_call({:put, id, rec}, _from, state) do
     # A redelivery is ignored even after it expired: it never comes back to life.
-    unless Enum.any?(stored(id), &(&1.message_id == rec.message_id)) do
+    entries = stored(id)
+    same_owner = Enum.filter(entries, &(&1.owner == rec.owner))
+    # Only a change of owner needs a lookup. A delayed webhook from the old
+    # owner must not evict the new owner's recordings.
+    stale = entries != [] and same_owner == [] and
+      not match?(%{owner_telegram_id: owner} when owner == rec.owner, Druzhok.Repo.get(Druzhok.Instance, id))
+
+    unless stale or Enum.any?(same_owner, &(&1.message_id == rec.message_id)) do
+      cutoff = now() - ttl_s()
       kept =
-        [rec | list(id)]
+        [rec | Enum.filter(same_owner, &(&1.at > cutoff))]
         |> Enum.sort_by(& &1.message_id, :desc)
         |> Enum.take(@keep)
 

@@ -9,6 +9,7 @@ defmodule Druzhok.MusicTest do
 
   @token "123:abc"
   @owner 456
+  @dm %{"platform" => "telegram", "chat_type" => "dm", "chat_id" => "456"}
 
   setup do
     stub = RuocStub.start() |> AudioStub.start()
@@ -51,6 +52,7 @@ defmodule Druzhok.MusicTest do
     bypass = Bypass.open()
     {:ok, calls} = Agent.start(fn -> [] end)
     {:ok, fail} = Agent.start(fn -> MapSet.new() end)
+    {:ok, handlers} = Agent.start(fn -> %{} end)
     {:ok, files} = Agent.start(fn -> %{} end)
     prev = Application.get_env(:druzhok, :telegram_api_base)
     Application.put_env(:druzhok, :telegram_api_base, "http://localhost:#{bypass.port}")
@@ -59,6 +61,7 @@ defmodule Druzhok.MusicTest do
       Agent.stop(calls)
       Agent.stop(fail)
       Agent.stop(files)
+      Agent.stop(handlers)
       if prev, do: Application.put_env(:druzhok, :telegram_api_base, prev), else: Application.delete_env(:druzhok, :telegram_api_base)
     end)
 
@@ -68,6 +71,8 @@ defmodule Druzhok.MusicTest do
       Agent.update(calls, &[{method, raw} | &1])
 
       cond do
+        handler = Agent.get(handlers, & &1[method]) -> handler.(conn, raw)
+
         Agent.get(fail, &MapSet.member?(&1, method)) ->
           Plug.Conn.resp(conn, 400, ~s({"ok":false,"error_code":400,"description":"Bad Request"}))
 
@@ -99,8 +104,10 @@ defmodule Druzhok.MusicTest do
       end
     end)
 
-    %{calls: calls, fail: fail, files: files}
+    %{calls: calls, fail: fail, files: files, handlers: handlers}
   end
+
+  defp handle_tg(tg, method, handler), do: Agent.update(tg.handlers, &Map.put(&1, method, handler))
 
   defp tg_calls(%{calls: calls}, method),
     do: calls |> Agent.get(& &1) |> Enum.reverse() |> Enum.filter(&(elem(&1, 0) == method)) |> Enum.map(&elem(&1, 1))
@@ -147,7 +154,8 @@ defmodule Druzhok.MusicTest do
     test "quotes and stores the request awaiting the owner; the panel button goes only after the bot's reply",
          %{inst: inst, stub: stub, tg: tg} do
       assert {:ok, text, %{price_kopecks: 7, pay_message_after_reply: true}} = ask(inst, %{"lyrics" => "мяу"})
-      assert text =~ "сразу после твоего ответа" and text =~ "Не повторяй текст песни"
+      assert text =~ "сразу после твоего ответа"
+      refute text =~ "Не повторяй текст песни"
       assert messages(tg) == []
       assert only_job(inst).pay_sent_at == nil
       :ok = Music.turn_complete(inst, to_string(@owner))
@@ -162,7 +170,7 @@ defmodule Druzhok.MusicTest do
       assert byte_size(job.token) >= 40 and job.pay_sent_at
 
       assert [%{"chat_id" => @owner, "text" => msg, "reply_markup" => markup}] = messages(tg)
-      assert msg == "Песня: весёлая песня про кота, Mureka, 0,07 ₽"
+      assert msg == "Песня по описанию: весёлая песня про кота, Mureka, 0,07 ₽"
       assert [[%{"text" => "Оплатить", "web_app" => %{"url" => url}}]] = markup["inline_keyboard"]
       assert url == "https://panel.test/app/?bot=123&music=#{job.token}"
       assert submits(stub) == []
@@ -196,6 +204,143 @@ defmodule Druzhok.MusicTest do
       job = only_job(inst)
       assert {:ok, %{state: "cancelled"}} = Music.cancel(inst, job.token)
       assert {:ok, _, _} = ask(inst)
+    end
+
+    test "compare only the last recent run, including an unknown charge, independent of notes", %{inst: inst} do
+      assert {:ok, _, _} = ask(inst)
+      job = only_job(inst)
+
+      for state <- ~w(cancelled expired failed) do
+        Repo.update!(Ecto.Changeset.change(Repo.reload!(job), status: state, note_kind: "paid"))
+        assert {:ok, _, _} = ask(inst)
+        Repo.delete_all(from j in Job, where: j.instance_id == ^inst.id and j.id != ^job.id)
+      end
+
+      job = Repo.update!(Ecto.Changeset.change(Repo.reload!(job), error: "неизвестно, возможно списано", note_kind: nil))
+      assert {:error, "Это тот же заказ" <> _} = ask(inst)
+      assert {:ok, note, _} = ask(inst, %{"description" => job.request["text"] <> " и собаку"})
+      assert note =~ "прошлое плюс дописки"
+      assert {:ok, note, _} = ask(inst, %{"description" => "джаз", "_origin" => @dm})
+      refute note =~ "дописки"
+      assert {:error, "Это тот же заказ" <> _} = ask(inst, %{"_origin" => @dm})
+      Repo.update!(Ecto.Changeset.change(job, inserted_at: DateTime.add(DateTime.utc_now(), -86_401)))
+      assert {:ok, _, _} = ask(inst, %{"_origin" => @dm})
+    end
+
+    test "a first order that runs during the quote invalidates the comparison", %{inst: inst, stub: stub} do
+      Bypass.expect_once(stub.bypass, "POST", "/v1/audio/quote", fn conn ->
+        Repo.insert!(%Job{instance_id: inst.id, status: "done", gateway_job_id: "ran",
+          token: "ran-#{inst.id}", quoted_kopecks: 7, model: "ruoc-mureka",
+          request: %{"model" => "ruoc-mureka", "text" => "весёлая песня про кота"}})
+        RuocStub.reply(conn, 200, %{"kopecks" => 7})
+      end)
+      assert {:error, "Прошлый заказ только что изменился." <> _} = ask(inst)
+      assert only_job(inst).status == "done"
+      assert {:error, "Это тот же заказ" <> _} = ask(inst)
+    end
+
+    test "only the most recent qualifying run of this bot counts", %{inst: inst} do
+      assert {:ok, _, _} = ask(inst)
+      first = Repo.update!(Ecto.Changeset.change(only_job(inst), status: "done", gateway_job_id: "one"))
+      assert {:ok, _, _} = ask(inst, %{"description" => "джаз"})
+      second = Repo.get_by!(Job, instance_id: inst.id, status: "awaiting_owner")
+      Repo.update!(Ecto.Changeset.change(second, status: "failed", gateway_job_id: "two"))
+      assert {:error, "Это тот же заказ" <> _} = ask(inst, %{"description" => "джаз"})
+      assert {:ok, _, _} = ask(inst)
+      current = Repo.get_by!(Job, instance_id: inst.id, status: "awaiting_owner")
+      Music.cancel(inst, current.token)
+      other = Repo.insert!(%Instance{name: "music-other#{System.unique_integer([:positive])}", model: "m", workspace: "/tmp/x",
+        ruoc_api_key: "k#{System.unique_integer([:positive])}", active: false})
+      on_exit(fn ->
+        Repo.delete_all(from(j in Job, where: j.instance_id == ^other.id))
+        Repo.delete(other)
+      end)
+      Repo.insert!(%Job{instance_id: other.id, status: "done", gateway_job_id: "other", token: "other-#{other.id}",
+        request: first.request, model: first.model, quoted_kopecks: 7})
+      assert {:ok, _, _} = ask(inst)
+    end
+
+    test "only owner DM replaces, the edit can finish later and fail", %{inst: inst, tg: tg} do
+      assert {:ok, _, _} = ask(inst)
+      Music.turn_complete(inst, "456")
+      assert %Job{pay_chat_id: 456, pay_message_id: 1} = job = only_job(inst)
+      for origin <- [%{@dm | "chat_type" => "group"}, %{@dm | "chat_id" => "999"}, %{@dm | "platform" => "x"}] do
+        assert {:error, _} = ask(inst, %{"_origin" => origin})
+      end
+
+      parent = self()
+      Application.put_env(:druzhok, :music_submit, :async)
+      handle_tg(tg, "editMessageText", fn conn, raw ->
+        send(parent, {:editing, self(), Jason.decode!(raw)})
+        receive do
+          :finish -> Plug.Conn.resp(conn, 400, ~s({"ok":false}))
+        after
+          3000 -> flunk("edit delayed the tool")
+        end
+      end)
+
+      log = ExUnit.CaptureLog.capture_log(fn ->
+        args = %{"_origin" => @dm, "description" => "новая"}
+        assert {:ok, reply, _} = Druzhok.Cleohub.call(inst, "cleohub_make_music", args)
+        assert reply =~ "Прошлый неоплаченный заказ заменён этим."
+        assert_receive {:editing, pid, %{"message_id" => 1, "reply_markup" => %{"inline_keyboard" => []}}}, 1000
+        children = Task.Supervisor.children(Druzhok.Music.TaskSup)
+        refs = Enum.map(children, &Process.monitor/1)
+        send(pid, :finish)
+        for ref <- refs, do: assert_receive({:DOWN, ^ref, _, _, _}, 2000)
+      end)
+
+      assert log =~ "pay message edit failed"
+      next = Repo.one!(from j in Job, where: j.instance_id == ^inst.id and j.status in ^Job.unfinished())
+      assert next.status == "awaiting_owner" and next.token != job.token and is_nil(next.pay_sent_at)
+      assert Repo.reload!(job).superseded_by_id == next.id
+      assert {:error, 409, "music_superseded", _} = Music.pay(inst, job.token)
+      assert {:error, 409, "music_superseded", _} = Music.cancel(inst, job.token)
+    end
+
+    test "a pay message in flight at replacement is edited after send", %{inst: inst, tg: tg} do
+      assert {:ok, _, _} = ask(inst)
+      handle_tg(tg, "sendMessage", fn conn, _ ->
+        assert {:ok, _, _} = ask(inst, %{"_origin" => @dm})
+        Plug.Conn.resp(conn, 200, ~s({"ok":true,"result":{"message_id":88}}))
+      end)
+      Music.turn_complete(inst, "456")
+      assert [edit] = tg_calls(tg, "editMessageText")
+      assert Jason.decode!(edit)["message_id"] == 88
+    end
+
+    for change <- ~w(submitting pending done cancelled expired owner) do
+      @change change
+      test "during quote the old order changes to #{change}", %{inst: inst, stub: stub} do
+        assert {:ok, _, _} = ask(inst)
+        job = only_job(inst)
+        Bypass.expect_once(stub.bypass, "POST", "/v1/audio/quote", fn conn ->
+          case @change do
+            "owner" -> Repo.update!(Ecto.Changeset.change(inst, owner_telegram_id: 777))
+            "pending" -> Music.pay(inst, job.token)
+            "cancelled" -> Music.cancel(inst, job.token)
+            "done" -> Repo.update!(Ecto.Changeset.change(job, status: "done", gateway_job_id: "ran"))
+            state -> Repo.update!(Ecto.Changeset.change(job, status: state))
+          end
+          RuocStub.reply(conn, 200, %{"kopecks" => 7})
+        end)
+
+        args = %{"_origin" => @dm}
+        assert {:error, message} = ask(inst, args)
+        assert only_job(inst).id == job.id
+        case @change do
+          "owner" ->
+            assert message =~ "нет владельца"
+            assert Repo.reload!(job).status == "awaiting_owner"
+          state when state in ["submitting", "pending"] ->
+            assert message =~ "уже оплачивает"
+            assert {:error, "Предыдущая песня ещё делается" <> _} = ask(inst, args)
+          "done" ->
+            assert message =~ "Закажи снова"
+            assert {:error, "Это тот же заказ" <> _} = ask(inst, args)
+          _ -> assert message =~ "Закажи снова"
+        end
+      end
     end
 
     test "the partial unique index holds the lock even past the check", %{inst: inst} do
@@ -334,12 +479,37 @@ defmodule Druzhok.MusicTest do
       AudioStub.set(stub, :submits, [{402, %{"error" => %{"type" => "insufficient_quota", "message" => "x"}}}])
       Music.pay(inst, job.token)
       assert Repo.get!(Job, job.id).status == "awaiting_owner"
-      assert {:ok, _, _} = ask(inst)
-      assert Repo.get!(Job, job.id).status == "expired"
+      assert {:error, _} = ask(inst, %{"_origin" => @dm, "description" => ""})
+      AudioStub.set(stub, :quotes, [{400, %{}}])
+      assert {:error, _} = ask(inst, %{"_origin" => @dm})
+      assert %Job{status: "awaiting_owner", note_kind: "refused"} = selected = Repo.reload!(job)
+      assert {:ok, _, _} = ask(inst, %{"_origin" => @dm})
+      assert Repo.reload!(job).status == "superseded"
+      assert Repo.reload!(job).note_acked_seq == selected.note_seq
+      Notes.write(job, "refused", %{}, status: "awaiting_owner")
+      now = DateTime.utc_now()
+      assert Repo.reload!(job).note_seq == selected.note_seq
+      refute Notes.lease(selected, now, DateTime.add(now, -60))
+      assert Notes.claim(inst) == []
       assert {:error, 409, _, _} = Music.pay(inst, job.token)
     end
 
-    test "a 402 after the request's 30 min fails it instead of offering a retry", %{inst: inst, job: job, stub: stub, tg: tg} do
+    test "acknowledging a selected note prevents a lease without a status change", %{inst: inst, job: job} do
+      Notes.write(job, "paid")
+      selected = Repo.reload!(job)
+      Notes.ack(inst, ["#{job.id}:#{selected.note_seq}"])
+      now = DateTime.utc_now()
+      refute Notes.lease(selected, now, DateTime.add(now, -60))
+    end
+
+    test "a refusal cannot be leased after cancellation", %{inst: inst, job: job, stub: stub} do
+      AudioStub.set(stub, :submits, [{402, %{"error" => %{"type" => "insufficient_quota"}}}])
+      Music.pay(inst, job.token)
+      assert {:ok, _} = Music.cancel(inst, job.token)
+      assert Notes.claim(inst) == []
+    end
+
+    test "a 402 after the request's 30 min fails it instead of offering a retry", %{job: job, stub: stub, tg: tg} do
       old = DateTime.add(DateTime.utc_now(), -31 * 60, :second)
       Repo.update_all(from(j in Job, where: j.id == ^job.id), set: [status: "submitting", submitted_at: DateTime.utc_now(), inserted_at: old])
       AudioStub.set(stub, :submits, [{402, %{"error" => %{"type" => "insufficient_quota", "message" => "x"}}}])
@@ -359,7 +529,7 @@ defmodule Druzhok.MusicTest do
     end
 
     test "a submitting row never marked sent: after 8 min failed as not started (a restart mid-preparation)",
-         %{inst: inst, job: job, tg: tg} do
+         %{job: job, tg: tg} do
       old = DateTime.add(DateTime.utc_now(), -9 * 60, :second)
       Repo.update_all(from(j in Job, where: j.id == ^job.id), set: [status: "submitting", submitted_at: old])
       Music.sweep()
@@ -528,13 +698,60 @@ defmodule Druzhok.MusicTest do
       Recordings.note(inst, %{
         "update_id" => message_id,
         "message" => %{"message_id" => message_id, "from" => %{"id" => @owner}, "chat" => %{"id" => @owner, "type" => "private"},
-          "voice" => %{"file_id" => file_id, "duration" => 8}}
+          "voice" => %{"file_id" => file_id, "file_unique_id" => "stable", "duration" => 8}}
       })
     end
 
     defp ask_ref(inst, n \\ 1, args \\ %{}), do: ask(inst, Map.merge(%{"reference" => n, "lyrics" => "мяу мяу"}, args))
 
     defp references(stub), do: RuocStub.calls(stub, "POST /v1/audio/references") |> Enum.map(& &1.params)
+
+    test "gateway tag examples and whitespace" do
+      input = "[Verse] Утро\n  [Chorus]Клео\n[Bridge]\nДень\n[Intro] [Outro] Конец"
+      assert Music.lyrics_key(input) == "[Verse]\nУтро\n[Chorus]\nКлео\n[Bridge]\nДень\n[Intro]\n[Outro]\nКонец"
+      assert Music.lyrics_key("  Hello\u00a0  [Verse]  world ") == "Hello [Verse] world"
+    end
+
+    test "stable recording id and normalized lyrics block an accidental repeat before quote", %{inst: inst, stub: stub, tg: tg} do
+      record(inst, 1, "first")
+      args = %{"reference" => 1, "lyrics" => "[Verse] тайные слова"}
+      assert {:ok, _, _} = Music.request_tool(inst, args)
+      job = only_job(inst)
+      assert job.caption == "тайные слова"
+      assert job.reference_unique_id == "stable"
+      Repo.update!(Ecto.Changeset.change(job, status: "done", gateway_job_id: "ran"))
+      record(inst, 2, "second")
+      args = %{args | "lyrics" => "[Verse]\nтайные   слова"}
+
+      level = Logger.level()
+      on_exit(fn -> Logger.configure(level: level) end)
+      Logger.configure(level: :info)
+      log = ExUnit.CaptureLog.capture_log(fn ->
+        assert {:error, "Это тот же заказ" <> _} = ask(inst, args)
+        assert only_job(inst).id == job.id
+        assert [_] = RuocStub.calls(stub, "POST /v1/audio/quote")
+        assert {:ok, _, _} = ask(inst)
+        assert {:ok, _, _} = ask(inst, Map.merge(args, %{"repeat" => true, "_origin" => @dm}))
+      end)
+      assert log =~ "compare: same_recording=true same_lyrics=true same_text=false repeat=false result=refused"
+      assert log =~ "repeat=true result=accepted"
+      refute log =~ "тайные"
+      refute log =~ "весёлая"
+      Music.turn_complete(inst, "456")
+      assert [%{"text" => text}] = messages(tg)
+      assert text =~ "Та же запись, что в прошлой песне.\nТот же текст, что в прошлой песне."
+    end
+
+    test "different words warn, a legacy row with no unique id never matches", %{inst: inst} do
+      record(inst, 1, "file")
+      assert {:ok, _, _} = ask_ref(inst)
+      job = Repo.update!(Ecto.Changeset.change(only_job(inst), status: "done", gateway_job_id: "ran"))
+      assert {:ok, note, _} = ask_ref(inst, 1, %{"lyrics" => "[Verse]"})
+      assert note =~ "Запись та же"
+      Repo.update!(Ecto.Changeset.change(job, reference_unique_id: nil))
+      assert {:ok, note, _} = ask_ref(inst, 1, %{"_origin" => @dm})
+      refute note =~ "Запись та же"
+    end
 
     test "the request keeps the recording, quotes without it and replies to it", %{inst: inst, stub: stub, tg: tg} do
       record(inst, 10, "hum")
@@ -548,10 +765,12 @@ defmodule Druzhok.MusicTest do
       assert job.reference_file_id == "hum" and job.reference_message_id == 10
       refute Map.has_key?(job.request, "reference_id")
       assert [q] = RuocStub.calls(stub, "POST /v1/audio/quote") |> Enum.map(& &1.params)
-      refute Map.has_key?(q, "reference_id")
+      assert text =~ "Описание не используется"
+      assert job.request == %{"model" => "ruoc-mureka", "lyrics" => "мяу мяу"}
+      assert q == Map.put(job.request, "reference", true)
 
       assert [%{"text" => msg, "reply_parameters" => reply}] = messages(tg)
-      assert msg == "Песня по этой записи: весёлая песня про кота, Mureka, 0,07 ₽"
+      assert msg == "Песня по вашей записи (звучание задаёт запись): мяу мяу, Mureka, 0,07 ₽"
       assert reply == %{"message_id" => 10, "allow_sending_without_reply" => true}
       assert {:ok, %{reference: true}} = Music.view(inst, job.token)
       assert references(stub) == []
@@ -570,6 +789,35 @@ defmodule Druzhok.MusicTest do
       assert Repo.all(from(j in Job, where: j.instance_id == ^inst.id)) == []
     end
 
+    test "recordings of a previous owner are unavailable", %{inst: inst} do
+      record(inst, 10, "old")
+      next = Repo.update!(Ecto.Changeset.change(inst, owner_telegram_id: 998))
+      assert {:error, "Пришлите голосовое" <> _} = ask_ref(next)
+      Recordings.note(next, %{"message" => %{"message_id" => 1, "from" => %{"id" => 998},
+        "chat" => %{"type" => "private"}, "voice" => %{"file_id" => "new"}}})
+      record(inst, 11, "late")
+      assert [%{file_id: "new"}] = Recordings.list(inst.id)
+    end
+
+    test "a legacy recording never sends or advertises the old description", %{inst: inst, tg: tg, stub: stub} do
+      record(inst, 10, "hum")
+      assert {:ok, _, _} = ask_ref(inst)
+      job = only_job(inst)
+      Repo.update!(Ecto.Changeset.change(job, request: Map.put(job.request, "text", "old"), caption: "old"))
+      Music.turn_complete(inst, "456")
+      assert [%{"text" => text}] = messages(tg)
+      assert text =~ "мяу мяу"
+      refute text =~ "old"
+      assert {:ok, _} = Music.pay(inst, job.token)
+      assert [params] = submits(stub)
+      refute Map.has_key?(params, "text")
+      assert [%{text: event}] = Notes.claim(inst)
+      assert event =~ "мяу мяу"
+      Music.sweep()
+      assert [audio] = tg_calls(tg, "sendAudio")
+      assert audio =~ "Песня: мяу мяу"
+    end
+
     test "pay downloads, converts, uploads, then submits JSON with reference_id", %{inst: inst, stub: stub, tg: tg} do
       record(inst, 10, "hum")
       {:ok, _, _} = ask_ref(inst)
@@ -578,8 +826,7 @@ defmodule Druzhok.MusicTest do
       assert {:ok, %{state: "pending"}} = Music.pay(inst, job.token)
       assert [%{"raw" => "MP3:OGG:hum", "content_type" => "audio/mpeg"}] = references(stub)
 
-      assert [%{"reference_id" => "aref_1", "lyrics" => "мяу мяу", "max_kopecks" => 7, "model" => "ruoc-mureka"}] =
-               submits(stub)
+      assert submits(stub) == [%{"reference_id" => "aref_1", "lyrics" => "мяу мяу", "max_kopecks" => 7, "model" => "ruoc-mureka"}]
 
       assert tg_calls(tg, "getFile") |> Enum.map(&Jason.decode!/1) == [%{"file_id" => "hum"}]
       assert tg_calls(tg, "download") == ["hum"]
@@ -726,7 +973,7 @@ defmodule Druzhok.MusicTest do
 
       backdate(job, 21)
       Music.send_due()
-      assert [%{"text" => "Песня: весёлая песня про кота, Mureka, 0,07 ₽"}] = messages(tg)
+      assert [%{"text" => "Песня по описанию: весёлая песня про кота, Mureka, 0,07 ₽"}] = messages(tg)
     end
 
     test "the turn-complete and the fallback racing: exactly one message", %{inst: inst, job: job, tg: tg} do

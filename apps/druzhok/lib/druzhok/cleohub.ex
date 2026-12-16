@@ -95,38 +95,33 @@ defmodule Druzhok.Cleohub do
     },
     %{
       name: "cleohub_make_music",
-      description:
-        "Сочинить песню или музыку для владельца, в том числе по его записи (голосовое или аудиофайл с напетой " <>
-          "мелодией). Это платно: ты только отправляешь заказ, а цену видит и оплату " <>
-          "подтверждает сам владелец кнопкой «Оплатить» в панели бота. Кнопка придёт владельцу сразу после твоего " <>
-          "ответа: ответь коротко и не повторяй текст песни, он есть в панели. Что стало с песней (оплачена, готова, " <>
-          "не получилась), ты узнаешь отдельным событием от сервиса. Готовая песня придёт владельцу отдельным " <>
-          "сообщением через несколько минут после оплаты. Одна песня за раз.",
+      description: """
+      Сочинить песню или музыку для владельца. Два способа:
+      1. **По описанию** (по умолчанию): description — жанр, темп, инструменты, голос, настроение; lyrics — текст, если
+         нужна песня со словами (без текста получится музыка без слов).
+      2. **По записи владельца** — только если владелец прямо попросил в этом запросе сделать по его записи. Звучание,
+         голос и стиль задаёт сама запись; модель получает только запись и lyrics, description не нужен. Голосовое,
+         в котором владелец просит или жалуется, — не запись для песни.
+
+      Если владельцу не понравилась песня: не повторяй прошлый заказ. Убери reference, напиши новое короткое описание
+      того, что он хочет услышать (100–300 символов), и новый текст, если он не просил оставить слова. Не называй
+      исполнителей и стили, которые не понравились, даже с «без» или «не» — модель от этого делает их сильнее.
+
+      Это платно: цену видит и оплату подтверждает владелец кнопкой «Оплатить». Кнопка придёт сразу после твоего
+      ответа. Ответь коротко. Что стало с песней, ты узнаешь отдельным событием. Одна песня за раз; новый заказ
+      заменяет прошлый неоплаченный.
+      """,
       inputSchema: %{
         type: "object",
         properties: %{
-          description: %{
-            type: "string",
-            description: "Какая музыка: жанр, настроение, инструменты, о чём песня. До 1000 символов.",
-            maxLength: 1000
-          },
-          lyrics: %{
-            type: "string",
-            description: "Текст песни, если модель поёт слова (см. cleohub_music_models). Без него — как решит модель."
-          },
-          reference: %{
-            type: "integer",
-            minimum: 1,
-            maximum: 3,
-            description:
-              "Песня по записи владельца: 1 — последняя присланная голосовая или аудио, 2 — перед ней, " <>
-                "3 — ещё раньше. Если последним голосовым владелец попросил песню, а мелодию прислал до этого, " <>
-                "бери 2. Запись задаёт стиль, голос и настроение. Нужен текст песни (lyrics)."
-          },
+          description: %{type: "string", maxLength: 1000, description: "Только для песни по описанию: жанр, темп, инструменты, голос, настроение. Пиши, что нужно, а не чего не нужно. До 1000 символов."},
+          lyrics: %{type: "string", description: "Текст песни. Без него — музыка без слов. Для песни по записи обязателен."},
+          reference: %{type: "integer", minimum: 1, maximum: 3, description: "Только если владелец прямо просит песню по своей записи. 1 — последняя голосовая или аудио, 2 — перед ней, 3 — ещё раньше. Голосовое с просьбой или жалобой — не запись."},
+          repeat: %{type: "boolean", description: "true — владелец просит ещё вариант того же самого (та же запись или описание и тот же текст)."},
           model: %{type: "string", description: "id модели из cleohub_music_models. Без него — лучшая."},
           duration: %{type: "integer", description: "Длина в секундах, только для моделей с выбором длины."}
         },
-        required: ["description"]
+        required: []
       }
     }
   ]
@@ -146,7 +141,7 @@ defmodule Druzhok.Cleohub do
   def tool?(name),
     do: Enum.any?(@tools ++ @music_tools ++ Druzhok.Reminders.all_tools(), &(&1.name == name))
 
-  # Added by the fork's cleohub plugin to every call; only the reminder tools read them.
+  # Added by the fork's cleohub plugin to every call; music needs only the origin for replacements.
   @origin_keys ["_origin", "_turn_text"]
 
   @doc """
@@ -157,12 +152,15 @@ defmodule Druzhok.Cleohub do
   def call(inst, name, args, opts \\ [])
 
   def call(%Instance{} = inst, name, args, opts) when is_map(args) do
-    if Druzhok.Reminders.tool?(name),
-      do: Druzhok.Reminders.call(inst, name, args, opts),
-      else: call_tool(inst, name, Map.drop(args, @origin_keys))
+    cond do
+      Druzhok.Reminders.tool?(name) -> Druzhok.Reminders.call(inst, name, args, opts)
+      name == "cleohub_make_music" -> call_tool(inst, name, Map.delete(args, "_turn_text"))
+      true -> call_tool(inst, name, Map.drop(args, @origin_keys))
+    end
   rescue
     e ->
-      Logger.error("[cleohub] #{inst.name} #{name} crashed: #{Exception.message(e) |> String.slice(0, 200)}")
+      reason = if name == "cleohub_make_music", do: inspect(e.__struct__), else: String.slice(Exception.message(e), 0, 200)
+      Logger.error("[cleohub] #{inst.name} #{name} crashed: #{reason}")
       {:error, "Не получилось, попробуйте позже."}
   end
 

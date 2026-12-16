@@ -252,13 +252,16 @@ export interface VoiceModel {
   default_voice?: string
 }
 
-export type MusicState = "awaiting_owner" | "cancelled" | "expired" | "submitting" | "pending" | "done" | "failed"
+export type MusicState = "superseded" | "awaiting_owner" | "cancelled" | "expired" | "submitting" | "pending" | "done" | "failed"
 
 /** A song the bot asked for, waiting for the owner's «Оплатить» or on its way. */
 export interface MusicJob {
   id: number
   state: MusicState
-  description: string
+  mode: "description" | "recording"
+  same_recording: boolean
+  same_lyrics: boolean
+  description: string | null
   lyrics: string | null
   duration: number | null
   model: string
@@ -581,6 +584,8 @@ export function explain(err: unknown, me?: Pick<Me, "topup"> | null): string {
     case "mail_failed":
     case "mail_unavailable":
       return "Не получилось отправить письмо. Попробуйте чуть позже."
+    case "music_superseded":
+      return "Этот заказ заменён новым. Денег не списано."
     case "price_changed":
       return "Цена изменилась. Посмотрите тарифы ещё раз."
     case "link_changed":

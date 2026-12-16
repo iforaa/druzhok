@@ -4,6 +4,7 @@ defmodule Druzhok.Music.Job do
 
       awaiting_owner ─pay→ submitting ─gateway id→ pending ─→ done | failed
             │                  └─ refused / unknown ─→ failed
+            ├─replace→ superseded
             ├─cancel→ cancelled
             └─30 min→ expired
 
@@ -33,6 +34,12 @@ defmodule Druzhok.Music.Job do
     field(:model, :string)
     field(:format, :string)
     field(:caption, :string)
+    field(:reference_unique_id, :string)
+    field(:same_recording, :boolean, default: false)
+    field(:same_lyrics, :boolean, default: false)
+    field(:pay_chat_id, :integer)
+    field(:pay_message_id, :integer)
+    field(:superseded_by_id, :integer)
     field(:reference_file_id, :string)
     field(:reference_message_id, :integer)
     field(:gateway_job_id, :string)
