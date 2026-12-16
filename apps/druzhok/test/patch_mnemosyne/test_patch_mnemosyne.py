@@ -759,6 +759,13 @@ def register_memory_provider(ctx):
 
 
 class Provider:
+    def initialize(self, session_id, **kwargs):
+''' + patch.CHAT_PAIRS[0][0] + '''
+    def on_session_switch(self, new_session_id, **kwargs):
+        if True:
+''' + patch.CHAT_PAIRS[1][0] + '''            if callback_gateway_key:
+                self._gateway_session_key = callback_gateway_key
+
     def get_tool_schemas(self):
         return [{"name": "mnemosyne_remember"}, {"name": "mnemosyne_recall"}, {"name": "mnemosyne_sync_push"}]
 
@@ -780,6 +787,20 @@ def register(ctx):
             handler=partial(provider.handle_tool_call, _name),
         )
 '''
+
+
+def chat(text):
+    """Patch 6 as the script writes it: both lines, then the helper at the end."""
+    for old, new in patch.CHAT_PAIRS:
+        text = text.replace(old, new)
+    return text.rstrip("\n") + "\n" + patch.CHAT_HELPER
+
+
+def line(lines, prefix):
+    """The one printed line that starts with prefix."""
+    found = [l for l in lines if l.startswith(prefix)]
+    assert len(found) == 1, (prefix, lines)
+    return found[0]
 
 
 class Collector:
@@ -882,12 +903,12 @@ class PatchMnemosyneToolsTest(unittest.TestCase):
         return ns["register"](ctx)
 
     def test_upstream_is_patched_once_and_a_rerun_changes_nothing(self):
-        self.assertEqual(self.run_script()[-1], "provider tools once: patched")
+        self.assertEqual(line(self.run_script(), "provider tools once"), "provider tools once: patched")
         text = self.read()
-        self.assertEqual(text, HERMES_UPSTREAM.replace(patch.TOOLS_OLD, patch.TOOLS_NEW))
+        self.assertEqual(text, chat(HERMES_UPSTREAM.replace(patch.TOOLS_OLD, patch.TOOLS_NEW)))
         self.assertEqual(text.count(patch.TOOLS_MARK), 1)
         self.assertNotIn("druzhok", text.lower())
-        self.assertEqual(self.run_script()[-1], "provider tools once: already patched")
+        self.assertEqual(line(self.run_script(), "provider tools once"), "provider tools once: already patched")
         self.assertEqual(self.read(), text)
         self.assertEqual(self.checks, [])
 
@@ -941,16 +962,16 @@ class PatchMnemosyneToolsTest(unittest.TestCase):
 
     def test_verify_says_yes_only_when_the_generation_is_stable_and_never_fails(self):
         self.run_script()
-        self.assertEqual(self.run_script(verify=True, check=self.fake_check((42, 42)))[-1], "provider tools once: yes")
-        self.assertEqual(self.run_script(verify=True, check=self.fake_check((42, 84)))[-1], "provider tools once: no")
+        self.assertEqual(line(self.run_script(verify=True, check=self.fake_check((42, 42))), "provider tools once"), "provider tools once: yes")
+        self.assertEqual(line(self.run_script(verify=True, check=self.fake_check((42, 84))), "provider tools once"), "provider tools once: no")
         err = io.StringIO()
         with redirect_stderr(err):
-            line = self.run_script(verify=True, check=self.fake_check(RuntimeError("no python")))[-1]
-        self.assertEqual(line, "provider tools once: no")
+            seen = line(self.run_script(verify=True, check=self.fake_check(RuntimeError("no python"))), "provider tools once")
+        self.assertEqual(seen, "provider tools once: no")
         self.assertIn("no python", err.getvalue())
         # The answer comes from the check, not the text: an unpatched file that behaves says yes.
         self.write(HERMES_UPSTREAM)
-        self.assertEqual(self.run_script(verify=True, check=self.fake_check((0, 0)))[-1], "provider tools once: yes")
+        self.assertEqual(line(self.run_script(verify=True, check=self.fake_check((0, 0))), "provider tools once"), "provider tools once: yes")
         self.assertEqual(self.checks, [self.dir] * 4)
 
     def test_no_mnemosyne_hermes_prints_no_line(self):
@@ -1010,3 +1031,127 @@ class PatchMnemosyneToolsTest(unittest.TestCase):
                 self.assertEqual(patch.tools_once(self.dir), "no")
         finally:
             patch.tempfile.TemporaryDirectory = saved
+
+
+class PatchMnemosyneChatKeyTest(unittest.TestCase):
+    """Patch 6: the provider stores the gateway session key with main as its profile part."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.site = os.path.join(self.dir, ".venv/lib/python3.14/site-packages")
+        os.makedirs(os.path.join(self.site, "mnemosyne/core"))
+        with open(os.path.join(self.site, "mnemosyne/core/embeddings.py"), "w", encoding="utf-8") as f:
+            f.write(lazy(UPSTREAM).replace(patch.OLD, patch.NEW))
+        os.makedirs(os.path.join(self.site, "mnemosyne_hermes"))
+        self.init = os.path.join(self.site, "mnemosyne_hermes/__init__.py")
+        self.write(HERMES_UPSTREAM)
+
+    def tearDown(self):
+        shutil.rmtree(self.dir)
+
+    def write(self, text):
+        with open(self.init, "w", encoding="utf-8") as f:
+            f.write(text)
+
+    def read(self):
+        with open(self.init, encoding="utf-8") as f:
+            return f.read()
+
+    def run_script(self, verify=False):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            patch.main(self.dir, verify=verify, tools_check=lambda install: (1, 1), key_check=scoped())
+        return out.getvalue().strip().splitlines()
+
+    def module(self):
+        ns = {}
+        exec(compile(self.read(), self.init, "exec"), ns)
+        return ns
+
+    def test_upstream_is_patched_once_and_a_rerun_changes_nothing(self):
+        self.assertEqual(line(self.run_script(), "chat key"), "chat key: patched")
+        text = self.read()
+        self.assertEqual(text.count(patch.CHAT_MARK), 1)
+        self.assertEqual(text.count("_fork_chat_key("), 3)
+        for old, new in patch.CHAT_PAIRS:
+            self.assertNotIn(old, text)
+            self.assertEqual(text.count(new), 1)
+        self.assertIn("profile_isolation", text)
+        self.assertNotIn("druzhok", text.lower())
+        self.assertEqual(line(self.run_script(), "chat key"), "chat key: already patched")
+        self.assertEqual(self.read(), text)
+
+    def test_either_patch_alone_is_completed_by_a_rerun(self):
+        # A tree patched by the previous script (patch 4 only) gets patch 6, and the reverse.
+        tools_only = HERMES_UPSTREAM.replace(patch.TOOLS_OLD, patch.TOOLS_NEW)
+        both = chat(tools_only)
+        for start, tools_line, chat_line in ((tools_only, "already patched", "patched"),
+                                             (chat(HERMES_UPSTREAM), "patched", "already patched")):
+            self.write(start)
+            lines = self.run_script()
+            self.assertEqual(line(lines, "provider tools once"), "provider tools once: " + tools_line)
+            self.assertEqual(line(lines, "chat key"), "chat key: " + chat_line)
+            self.assertEqual(self.read(), both)
+
+    def test_the_helper_rewrites_only_the_profile_part_of_a_gateway_key(self):
+        self.run_script()
+        key = self.module()["_fork_chat_key"]
+        self.assertEqual(key("agent:alpha:telegram:dm:1"), "agent:main:telegram:dm:1")
+        self.assertEqual(key("agent:main~:telegram:dm:1"), "agent:main:telegram:dm:1")
+        for same in ("agent:main:telegram:dm:1", "", None, "20261216_101010_abcd", "cron_job_1", 7):
+            self.assertEqual(key(same), same)
+
+    def test_init_and_a_session_switch_store_the_main_key(self):
+        self.run_script()
+        provider = self.module()["Provider"]()
+        provider.initialize("s1", gateway_session_key="agent:alpha:telegram:dm:1")
+        self.assertEqual(provider._gateway_session_key, "agent:main:telegram:dm:1")
+        provider.initialize("s1")
+        self.assertEqual(provider._gateway_session_key, "")
+        provider.on_session_switch("s2", gateway_session_key="agent:beta:telegram:dm:2")
+        self.assertEqual(provider._gateway_session_key, "agent:main:telegram:dm:2")
+        # No key on a switch keeps the stored one, as upstream does.
+        provider.on_session_switch("s3")
+        self.assertEqual(provider._gateway_session_key, "agent:main:telegram:dm:2")
+
+    def test_a_changed_source_is_refused_and_nothing_is_written(self):
+        first, second = (old for old, _ in patch.CHAT_PAIRS)
+        missing = HERMES_UPSTREAM.replace(first, first.replace(' or ""', ""))
+        missing_switch = HERMES_UPSTREAM.replace(second, second.replace("callback_gateway_key", "gateway_key"))
+        doubled = HERMES_UPSTREAM + "\n\nclass Other:\n    def initialize(self, **kwargs):\n" + first
+        half = HERMES_UPSTREAM.replace(*patch.CHAT_PAIRS[0])
+        named = HERMES_UPSTREAM + "\n\ndef _fork_chat_key(key):\n    return key\n"
+        patched_twice = chat(chat(HERMES_UPSTREAM).replace(patch.CHAT_PAIRS[0][1], first))
+        # A third read of the key: a path this patch would leave on the profile's key.
+        third = ("\n\nclass Other:\n    def on_session_start(self, **kwargs):\n"
+                 "        self.key = " + patch.CHAT_READ + "\n")
+        new_read = HERMES_UPSTREAM + third
+        new_read_patched = chat(HERMES_UPSTREAM) + third
+        for text in (missing, missing_switch, doubled, half, named, patched_twice, new_read, new_read_patched):
+            self.write(text)
+            with self.assertRaises(SystemExit) as cm:
+                self.run_script()
+            self.assertIn("gateway session key in mnemosyne_hermes/__init__.py changed upstream", str(cm.exception))
+            # Patch 4 is not written either: never half the file's patches.
+            self.assertEqual(self.read(), text)
+            self.assertEqual(line(self.run_script(verify=True), "chat key"), "chat key: no")
+
+    def test_verify_says_yes_only_when_patched(self):
+        self.assertEqual(line(self.run_script(verify=True), "chat key"), "chat key: no")
+        self.assertEqual(self.read(), HERMES_UPSTREAM)
+        self.run_script()
+        self.assertEqual(line(self.run_script(verify=True), "chat key"), "chat key: yes")
+
+    def test_hard_linked_copies_are_never_changed(self):
+        link = os.path.join(self.dir, "cache-init.py")
+        os.link(self.init, link)
+        self.run_script()
+        with open(link, encoding="utf-8") as f:
+            self.assertEqual(f.read(), HERMES_UPSTREAM)
+        self.assertIn(patch.CHAT_MARK, self.read())
+        self.assertEqual(os.stat(self.init).st_nlink, 1)
+
+    def test_no_mnemosyne_hermes_prints_no_line(self):
+        os.remove(self.init)
+        self.assertFalse(any(l.startswith("chat key") for l in self.run_script()))
+        self.assertFalse(any(l.startswith("chat key") for l in self.run_script(verify=True)))
